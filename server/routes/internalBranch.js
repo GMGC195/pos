@@ -153,6 +153,10 @@ function isSuperUser(user) {
   return role === 'admin' || role === 'developer';
 }
 
+function hasMinimumReasonWords(reason) {
+  return String(reason || '').trim().split(/\s+/).filter(Boolean).length >= 3;
+}
+
 // Activity logging helper
 async function logTransferActivity(client, { transferId, action, fromBranch, toBranch, user, details, userRole, previousValue, newValue, reason, metadata = {} }) {
   try {
@@ -573,8 +577,8 @@ router.post('/transfers', authenticateToken, async (req, res) => {
       if (itemIdStr) seenItemIds.add(itemIdStr);
       seenNames.add(cleanName);
 
-      const qty = parseFloat(item.requested_qty);
-      if (isNaN(qty) || qty <= 0) {
+      const qty = Number(item.requested_qty);
+      if (!Number.isFinite(qty) || qty <= 0) {
         return res.status(400).json({ error: `Requested quantity for "${item.dish_name}" must be a positive number.` });
       }
       if (!item.uom) {
@@ -653,8 +657,8 @@ router.post('/transfers', authenticateToken, async (req, res) => {
         item.item_id || null,
         item.dish_name.trim(),
         item.uom.trim(),
-        parseFloat(item.requested_qty),
-        parseFloat(item.requested_qty), // Default confirmed_qty equals requested_qty
+        Number(item.requested_qty),
+        Number(item.requested_qty), // Default confirmed_qty equals requested_qty
         item.remarks ? item.remarks.trim() : null,
         item.image_url || null,
         item.price ? parseFloat(item.price) : null,
@@ -705,6 +709,112 @@ router.post('/transfers', authenticateToken, async (req, res) => {
     await client.query('ROLLBACK');
     console.error('Error creating transfer request:', err);
     res.status(500).json({ error: err.message || 'Failed to create transfer request' });
+  } finally {
+    client.release();
+  }
+});
+
+// PUT /api/internal-branch/transfers/:id/admin-status - Admin/developer audited status override
+router.put('/transfers/:id/admin-status', authenticateToken, async (req, res) => {
+  if (!isSuperUser(req.user)) {
+    return res.status(403).json({ error: 'Only admins and developers can override transfer status.' });
+  }
+
+  const { status } = req.body;
+  const reason = String(req.body.reason || '').trim();
+  const allowedStatuses = ['Pending', 'Accepted', 'Ready to Process', 'Dispatched', 'Received', 'Completed', 'Cancelled', 'Rejected'];
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({ error: 'Select a valid transfer status.' });
+  }
+  if (!hasMinimumReasonWords(reason)) {
+    return res.status(400).json({ error: 'A reason of at least three words is required.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const transferRes = await client.query('SELECT * FROM internal_branch_transfers WHERE id = $1 FOR UPDATE', [req.params.id]);
+    if (transferRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Transfer not found.' });
+    }
+
+    const transfer = transferRes.rows[0];
+    if (transfer.status === status) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Transfer is already in that status.' });
+    }
+
+    const previousItems = await client.query(`
+      SELECT id, dish_name, item_status, accepted_qty, confirmed_qty, sent_qty, dispatched_qty,
+             received_qty, pending_receive_qty, rejected_qty, variance_qty
+      FROM internal_branch_transfer_items WHERE transfer_id = $1 ORDER BY id
+    `, [transfer.id]);
+    const beforeDispatch = ['Pending', 'Accepted', 'Ready to Process'].includes(status);
+    const itemStatus = status === 'Received' || status === 'Completed' ? 'Fully Received' : status;
+    const editorName = req.user.name || req.user.username || 'Admin';
+
+    await client.query(`
+      UPDATE internal_branch_transfer_items
+      SET item_status = $1,
+          accepted_qty = CASE WHEN $2 = 'Pending' THEN NULL WHEN $2 IN ('Accepted', 'Ready to Process') THEN COALESCE(accepted_qty, requested_qty) ELSE accepted_qty END,
+          confirmed_qty = CASE WHEN $2 = 'Pending' THEN NULL WHEN $2 IN ('Accepted', 'Ready to Process') THEN COALESCE(confirmed_qty, accepted_qty, requested_qty) ELSE confirmed_qty END,
+          rejected_qty = CASE WHEN $2 = 'Pending' THEN 0 ELSE rejected_qty END,
+              sent_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE sent_qty END,
+              dispatched_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE dispatched_qty END,
+              pending_dispatch_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN 0 ELSE pending_dispatch_qty END,
+              received_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN 0 WHEN $2 IN ('Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE received_qty END,
+              pending_receive_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) WHEN $2 IN ('Received', 'Completed') THEN 0 ELSE pending_receive_qty END,
+          variance_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' OR $2 IN ('Received', 'Completed') THEN 0 ELSE variance_qty END,
+              rejected_receive_qty = CASE WHEN $3 THEN NULL ELSE rejected_receive_qty END,
+              dispatched_by_name = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
+              dispatched_at = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
+              received_by_name = CASE WHEN $3 OR $2 = 'Dispatched' THEN NULL WHEN $2 IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
+              received_at = CASE WHEN $3 OR $2 = 'Dispatched' THEN NULL WHEN $2 IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END
+      WHERE transfer_id = $4
+            `, [itemStatus, status, beforeDispatch, transfer.id, editorName]);
+
+    const updatedRes = await client.query(`
+      UPDATE internal_branch_transfers
+      SET status = $1,
+          dispatched_at = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
+          received_at = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END,
+              dispatched_by_user_id = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_by_user_id, $4) ELSE dispatched_by_user_id END,
+              dispatched_by_name = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
+              received_by_user_id = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_by_user_id, $4) ELSE received_by_user_id END,
+              received_by_name = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $3 RETURNING *
+            `, [status, beforeDispatch, transfer.id, req.user.id || null, editorName]);
+
+    await logTransferActivity(client, {
+      transferId: transfer.id,
+      action: 'ADMIN_STATUS_OVERRIDE',
+      fromBranch: transfer.from_branch,
+      toBranch: transfer.to_branch,
+      user: req.user,
+      userRole: req.user.role,
+      previousValue: transfer.status,
+      newValue: status,
+      reason,
+      details: `Transfer status changed from "${transfer.status}" to "${status}" by ${editorName} (${req.user.role}). Reason: ${reason}`,
+      metadata: { previousItems: previousItems.rows }
+    });
+
+    await createBranchNotification(client, {
+      targetBranch: transfer.from_branch,
+      message: `Transfer #${transfer.transfer_id} status changed from ${transfer.status} to ${status} by ${editorName} (${req.user.role}). Reason: ${reason}`,
+      type: 'INTERNAL_TRANSFER_STATUS_CHANGED'
+    });
+
+    await client.query('COMMIT');
+    const updated = await fetchFullTransfer(transfer.id);
+    if (req.io && updated) req.io.emit('internal_transfer_updated', updated);
+    res.json(updated || updatedRes.rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Error overriding transfer status:', err);
+    res.status(500).json({ error: err.message || 'Failed to update transfer status.' });
   } finally {
     client.release();
   }
@@ -1517,10 +1627,10 @@ router.put('/transfers/:id/items/:itemId/accept', authenticateToken, async (req,
     const item = itemRes.rows[0];
     const reqQty = parseFloat(item.requested_qty || 0);
     const finalAcceptedQty = accepted_qty !== undefined && accepted_qty !== null && accepted_qty !== ''
-      ? parseFloat(accepted_qty)
+      ? Number(accepted_qty)
       : reqQty;
 
-    if (isNaN(finalAcceptedQty) || finalAcceptedQty < 0) {
+    if (!Number.isFinite(finalAcceptedQty) || finalAcceptedQty < 0) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Accepted quantity must be a non-negative number.' });
     }
@@ -1528,10 +1638,10 @@ router.put('/transfers/:id/items/:itemId/accept', authenticateToken, async (req,
     // Validation: If accepted quantity differs from requested quantity (reduced or increased), mandatory reason is required
     const isModified = Math.abs(finalAcceptedQty - reqQty) > 0.0001;
     const cleanModReason = (modification_reason || '').trim();
-    if (isModified && !cleanModReason) {
+    if (isModified && !hasMinimumReasonWords(cleanModReason)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ 
-        error: `A reason is mandatory when modifying the requested quantity from ${reqQty} to ${finalAcceptedQty} ${item.uom}.` 
+        error: `A reason of at least three words is required when modifying the requested quantity from ${reqQty} to ${finalAcceptedQty} ${item.uom}.`
       });
     }
 
@@ -2340,20 +2450,20 @@ router.put('/transfers/:id/batch-process-items', authenticateToken, async (req, 
 
       if (action === 'Accept') {
         const finalAcceptedQty = dec.accepted_qty !== undefined && dec.accepted_qty !== null && dec.accepted_qty !== ''
-          ? parseFloat(dec.accepted_qty)
+          ? Number(dec.accepted_qty)
           : reqQty;
 
-        if (isNaN(finalAcceptedQty) || finalAcceptedQty < 0) {
+        if (!Number.isFinite(finalAcceptedQty) || finalAcceptedQty < 0) {
           await client.query('ROLLBACK');
           return res.status(400).json({ error: `Accepted quantity for "${item.dish_name}" must be a non-negative number.` });
         }
 
         const isModified = Math.abs(finalAcceptedQty - reqQty) > 0.0001;
         const cleanModReason = (dec.modification_reason || '').trim();
-        if (isModified && !cleanModReason) {
+        if (isModified && !hasMinimumReasonWords(cleanModReason)) {
           await client.query('ROLLBACK');
           return res.status(400).json({
-            error: `A reason is mandatory when modifying quantity for "${item.dish_name}" from ${reqQty} to ${finalAcceptedQty} ${item.uom}.`
+            error: `A reason of at least three words is required when modifying quantity for "${item.dish_name}" from ${reqQty} to ${finalAcceptedQty} ${item.uom}.`
           });
         }
 
@@ -3132,7 +3242,11 @@ router.put('/transfers/:id/accept-all', authenticateToken, async (req, res) => {
 
     if (customItems && Array.isArray(customItems) && customItems.length > 0) {
       for (const cit of customItems) {
-        const itemAcceptedQty = cit.accepted_qty !== undefined && cit.accepted_qty !== null ? parseFloat(cit.accepted_qty) : null;
+        const itemAcceptedQty = cit.accepted_qty !== undefined && cit.accepted_qty !== null && cit.accepted_qty !== '' ? Number(cit.accepted_qty) : null;
+        if (itemAcceptedQty !== null && (!Number.isFinite(itemAcceptedQty) || itemAcceptedQty < 0)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: `Accepted quantity for item #${cit.id} must be a non-negative number.` });
+        }
         const itemReason = (cit.modification_reason || modification_reason || '').trim() || null;
         
         // Fetch current item to append quantity history if modified
@@ -3146,6 +3260,10 @@ router.put('/transfers/:id/accept-all', authenticateToken, async (req, res) => {
           } catch (e) { history = []; }
           const prevQ = parseFloat(cur.requested_qty || 0);
           if (itemAcceptedQty !== null && Math.abs(itemAcceptedQty - prevQ) > 0.0001) {
+            if (!hasMinimumReasonWords(itemReason)) {
+              await client.query('ROLLBACK');
+              return res.status(400).json({ error: `A reason of at least three words is required when modifying quantity for item #${cit.id}.` });
+            }
             history.push({
               prev_qty: prevQ,
               new_qty: itemAcceptedQty,
@@ -5788,9 +5906,10 @@ router.put('/transfers/:id/modify-quantities', authenticateToken, async (req, re
     }
 
     const changes = [];
+    const changedQuantityReasons = [];
     for (const item of items) {
-      const confQty = parseFloat(item.confirmed_qty !== undefined ? item.confirmed_qty : item.sent_qty);
-      if (isNaN(confQty) || confQty < 0) {
+      const confQty = Number(item.confirmed_qty !== undefined ? item.confirmed_qty : item.sent_qty);
+      if (!Number.isFinite(confQty) || confQty < 0) {
         throw new Error(`Confirmed quantity for item #${item.id} must be a valid non-negative number.`);
       }
 
@@ -5804,12 +5923,17 @@ router.put('/transfers/:id/modify-quantities', authenticateToken, async (req, re
       }
       const prevQ = parseFloat(curItem.confirmed_qty !== null && curItem.confirmed_qty !== undefined ? curItem.confirmed_qty : (curItem.accepted_qty !== null && curItem.accepted_qty !== undefined ? curItem.accepted_qty : (curItem.requested_qty ?? 0)));
       if (Math.abs(confQty - prevQ) > 0.0001) {
+        const reason = String(item.reason || general_reason || '').trim();
+        if (!hasMinimumReasonWords(reason)) {
+          throw new Error(`A reason of at least three words is required when changing quantity for "${curItem.dish_name}".`);
+        }
+        changedQuantityReasons.push(`${curItem.dish_name}: ${reason}`);
         curHistory.push({
           prev_qty: prevQ,
           new_qty: confQty,
           author: userName,
           timestamp: new Date().toISOString(),
-          reason: item.reason || general_reason || 'Quantity modified'
+          reason
         });
       }
 
@@ -5823,13 +5947,14 @@ router.put('/transfers/:id/modify-quantities', authenticateToken, async (req, re
             quantity_history = $3
         WHERE id = $4 AND transfer_id = $5
         RETURNING *
-      `, [confQty, item.reason || general_reason || null, JSON.stringify(curHistory), item.id, transfer.id]);
+      `, [confQty, String(item.reason || general_reason || '').trim() || null, JSON.stringify(curHistory), item.id, transfer.id]);
 
       if (itemRes.rows[0]) {
         changes.push(itemRes.rows[0]);
       }
     }
 
+    const auditReason = String(general_reason || '').trim() || changedQuantityReasons.join('; ') || 'No quantity changes';
     await logTransferActivity(client, {
       transferId: transfer.id,
       action: 'QUANTITY_MODIFIED',
@@ -5837,14 +5962,14 @@ router.put('/transfers/:id/modify-quantities', authenticateToken, async (req, re
       toBranch: transfer.to_branch,
       user: req.user,
       userRole: req.user.role,
-      reason: general_reason || 'Kitchen availability adjustments',
-      details: `Item quantities modified by supplying branch. Reason: ${general_reason || 'Kitchen availability adjustments'}.`,
+      reason: auditReason,
+      details: `Item quantities modified by ${userName} (${req.user.role}). Reason: ${auditReason}.`,
       metadata: { modifiedItems: changes }
     });
 
     await createBranchNotification(client, {
       targetBranch: transfer.from_branch,
-      message: `📝 ${transfer.to_branch} updated item quantities for Request #${transfer.transfer_id}. Reason: ${general_reason || 'Stock availability adjustment'}.`,
+      message: `📝 ${userName} (${req.user.role}) updated item quantities for Request #${transfer.transfer_id} from ${transfer.to_branch}. Reason: ${auditReason}.`,
       type: 'INTERNAL_TRANSFER_QTY_CHANGED'
     });
 
@@ -7315,12 +7440,16 @@ router.put('/transfers/:id/dispatch', authenticateToken, async (req, res) => {
         }
 
         const acceptedQty = parseFloat(currentItem.accepted_qty !== null && currentItem.accepted_qty !== undefined ? currentItem.accepted_qty : (currentItem.confirmed_qty ?? currentItem.requested_qty ?? 0));
-        const dispatchQty = parseFloat(item.dispatch_qty !== undefined ? item.dispatch_qty : (item.sent_qty !== undefined ? item.sent_qty : acceptedQty));
+        const dispatchQty = Number(item.dispatch_qty !== undefined ? item.dispatch_qty : (item.sent_qty !== undefined ? item.sent_qty : acceptedQty));
 
         if (item.mark_pending || item.is_dispatched === false || isNaN(dispatchQty) || dispatchQty <= 0) {
           // If unselected or skipped for this shipment, keep its existing status (e.g. Ready to Process)
           continue;
         } else {
+          if (Math.abs(dispatchQty - acceptedQty) > 0.0001 && !hasMinimumReasonWords(item.remarks)) {
+            throw new Error(`A reason of at least three words is required when changing dispatch quantity for "${currentItem.dish_name}".`);
+          }
+
           // Validate dispatch quantity cannot exceed accepted quantity
           if (dispatchQty > acceptedQty && !superUser) {
             throw new Error(`Dispatch quantity (${dispatchQty}) for "${currentItem.dish_name}" cannot exceed accepted quantity (${acceptedQty}).`);
@@ -7836,7 +7965,10 @@ router.put('/transfers/:id/receive', authenticateToken, async (req, res) => {
         allReceived = false;
         allRejected = false;
         anyPending = true;
-        const recQty = parseFloat(item.received_qty) || 0;
+        const recQty = item.received_qty === undefined || item.received_qty === null || item.received_qty === '' ? 0 : Number(item.received_qty);
+        if (!Number.isFinite(recQty) || recQty < 0) {
+          throw new Error(`Received quantity for "${currentItem.dish_name}" must be a non-negative number.`);
+        }
         const pendingQty = Math.max(0, baseDispatched - recQty);
 
         if (recQty > 0) anyReceived = true;
@@ -7853,8 +7985,8 @@ router.put('/transfers/:id/receive', authenticateToken, async (req, res) => {
 
       } else {
         // Normal receiving
-        const recQty = parseFloat(item.received_qty);
-        if (isNaN(recQty) || recQty < 0) {
+        const recQty = Number(item.received_qty);
+        if (!Number.isFinite(recQty) || recQty < 0) {
           throw new Error(`Received quantity for "${currentItem.dish_name}" must be a non-negative number.`);
         }
 
@@ -7896,9 +8028,9 @@ router.put('/transfers/:id/receive', authenticateToken, async (req, res) => {
       }
     }
 
-    if (hasDiscrepancy && (!discrepancy_reason || !discrepancy_reason.trim())) {
+    if (hasDiscrepancy && !hasMinimumReasonWords(discrepancy_reason)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Discrepancy or rejection detected. A clear reason for the variance is mandatory.' });
+      return res.status(400).json({ error: 'A discrepancy reason of at least three words is required.' });
     }
 
     // Determine final transfer status by checking ALL dispatched items in the transfer
@@ -8366,8 +8498,8 @@ router.put('/transfers/:id/items/:itemId/receive', authenticateToken, async (req
         WHERE id = $5 AND transfer_id = $6
       `, [baseDispatched, rejReason, receiverName, remarks || null, currentItem.id, transfer.id]);
     } else {
-      finalRecQty = received_qty !== undefined && received_qty !== null ? parseFloat(received_qty) : baseDispatched;
-      if (isNaN(finalRecQty) || finalRecQty < 0) {
+      finalRecQty = received_qty !== undefined && received_qty !== null ? Number(received_qty) : baseDispatched;
+      if (!Number.isFinite(finalRecQty) || finalRecQty < 0) {
         await client.query('ROLLBACK');
         return res.status(400).json({ error: 'Received quantity must be a non-negative number.' });
       }
@@ -8375,9 +8507,9 @@ router.put('/transfers/:id/items/:itemId/receive', authenticateToken, async (req
       variance = finalRecQty - baseDispatched;
       hasVariance = Math.abs(variance) > 0.0001;
 
-      if (hasVariance && (!discrepancy_reason || !discrepancy_reason.trim())) {
+      if (hasVariance && !hasMinimumReasonWords(discrepancy_reason)) {
         await client.query('ROLLBACK');
-        return res.status(400).json({ error: `Discrepancy detected for "${currentItem.dish_name}". A clear discrepancy reason is required.` });
+        return res.status(400).json({ error: `A discrepancy reason of at least three words is required for "${currentItem.dish_name}".` });
       }
 
       const isFullyRec = finalRecQty >= baseDispatched;
@@ -9473,6 +9605,9 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'At least one dish or item is required.' });
     }
+    if (!hasMinimumReasonWords(reason)) {
+      return res.status(400).json({ error: 'A modification reason of at least three words is required.' });
+    }
 
     // Validate items & check for duplicates
     const seenItemIds = new Set();
@@ -9489,8 +9624,8 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
       if (itemIdStr) seenItemIds.add(itemIdStr);
       seenNames.add(cleanName);
 
-      const qty = parseFloat(item.requested_qty);
-      if (isNaN(qty) || qty <= 0) {
+      const qty = Number(item.requested_qty);
+      if (!Number.isFinite(qty) || qty <= 0) {
         return res.status(400).json({ error: `Quantity for "${item.dish_name}" must be a positive number.` });
       }
       if (!item.uom) {
@@ -9507,14 +9642,14 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
     }
 
     const transfer = tRes.rows[0];
+    const superUser = isSuperUser(req.user);
 
-    // Cannot modify if already dispatched, completed, or cancelled
-    if (['Dispatched', 'In-Transit', 'Partially Received', 'Fully Received', 'Completed', 'Cancelled'].includes(transfer.status)) {
+    // Only admins/developers may override the normal pre-dispatch edit window.
+    if (!superUser && ['Dispatched', 'In-Transit', 'Partially Dispatched', 'Partially Received', 'Received', 'Fully Received', 'Completed', 'Cancelled'].includes(transfer.status)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: `Cannot modify transfer in '${transfer.status}' status. Only Pending or In Progress requests can be modified.` });
+      return res.status(400).json({ error: `Cannot modify transfer in '${transfer.status}' status.` });
     }
 
-    const superUser = isSuperUser(req.user);
     const userBranch = req.user.branch;
     if (!superUser && userBranch && userBranch !== 'All' && userBranch !== transfer.from_branch) {
       await client.query('ROLLBACK');
@@ -9526,7 +9661,7 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
     const prevItems = prevItemsRes.rows;
 
     // RULE: Enforce lock on accepted items
-    const acceptedPrevItems = prevItems.filter(p => p.item_status === 'Accepted');
+    const acceptedPrevItems = superUser ? [] : prevItems.filter(p => p.item_status === 'Accepted');
     for (const accItem of acceptedPrevItems) {
       const matchInPayload = items.find(it => String(it.id) === String(accItem.id));
       if (!matchInPayload) {
@@ -9547,7 +9682,7 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
 
     // If every item was already accepted/rejected and none are pending, block full edit
     const pendingPrevItems = prevItems.filter(p => p.item_status === 'Pending' || !p.item_status);
-    if (prevItems.length > 0 && pendingPrevItems.length === 0) {
+    if (!superUser && prevItems.length > 0 && pendingPrevItems.length === 0) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         error: 'All items in this transfer request have already been accepted or processed and cannot be modified.'
@@ -9557,7 +9692,7 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
     // Delete unaccepted items that were removed in the updated payload
     const payloadItemIds = new Set(items.filter(it => it.id).map(it => String(it.id)));
     for (const prev of prevItems) {
-      if (prev.item_status !== 'Accepted') {
+      if (superUser || prev.item_status !== 'Accepted') {
         if (!payloadItemIds.has(String(prev.id))) {
           await client.query(`DELETE FROM internal_branch_transfer_items WHERE id = $1 AND transfer_id = $2`, [prev.id, transfer.id]);
         }
@@ -9569,11 +9704,84 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
     for (const item of items) {
       const itemSku = (item.sku && String(item.sku).trim()) || (item.short_code && String(item.short_code).trim()) || (item.item_id ? `SKU-${item.item_id}` : null);
       const itemBarcode = (item.barcode && String(item.barcode).trim()) || null;
-      const reqQty = parseFloat(item.requested_qty);
+      const reqQty = Number(item.requested_qty);
 
       const existing = prevItems.find(p => String(p.id) === String(item.id));
       if (existing) {
-        if (existing.item_status === 'Accepted') {
+        if (superUser) {
+          const acceptedStage = ['Accepted', 'Partially Accepted', 'Ready to Process', 'Partially Ready', 'Ready for Dispatch', 'Dispatched', 'In-Transit', 'Partially Dispatched', 'Partially Received', 'Received', 'Fully Received', 'Completed'].includes(transfer.status);
+          const dispatchedStage = ['Dispatched', 'In-Transit', 'Partially Dispatched', 'Partially Received', 'Received', 'Fully Received', 'Completed'].includes(transfer.status);
+          const receivedStage = ['Partially Received', 'Received', 'Fully Received', 'Completed'].includes(transfer.status);
+          const acceptedQty = acceptedStage ? Number(item.accepted_qty ?? existing.accepted_qty ?? existing.confirmed_qty ?? reqQty) : existing.accepted_qty;
+          const dispatchQty = dispatchedStage ? Number(item.dispatch_qty ?? existing.dispatched_qty ?? existing.sent_qty ?? 0) : null;
+          const receivedQty = receivedStage ? Number(item.received_qty ?? existing.received_qty ?? 0) : null;
+
+          if ((acceptedStage && (!Number.isFinite(acceptedQty) || acceptedQty < 0)) ||
+              (dispatchedStage && (!Number.isFinite(dispatchQty) || dispatchQty < 0)) ||
+              (receivedStage && (!Number.isFinite(receivedQty) || receivedQty < 0))) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: `Quantities for "${item.dish_name}" must be valid non-negative numbers.` });
+          }
+
+          let nextItemStatus = existing.item_status || 'Pending';
+          if (existing.item_status !== 'Rejected') {
+            if (receivedStage) {
+              nextItemStatus = dispatchQty > 0 && receivedQty >= dispatchQty ? 'Fully Received' : (receivedQty > 0 ? 'Partially Received' : 'Pending Receive');
+            } else if (dispatchedStage) {
+              const acceptedBenchmark = acceptedQty ?? reqQty;
+              nextItemStatus = dispatchQty > 0 ? (dispatchQty >= acceptedBenchmark ? 'Dispatched' : 'Partially Dispatched') : 'Ready to Process';
+            } else if (acceptedStage && acceptedQty !== null && acceptedQty !== undefined) {
+              nextItemStatus = existing.item_status === 'Ready to Process' ? 'Ready to Process' : 'Accepted';
+            }
+          }
+
+          const updateItemRes = await client.query(`
+            UPDATE internal_branch_transfer_items
+            SET item_id = $1,
+                dish_name = $2,
+                uom = $3,
+                requested_qty = $4::numeric,
+                confirmed_qty = COALESCE($13::numeric, $4::numeric),
+                accepted_qty = $13::numeric,
+                sent_qty = COALESCE($14::numeric, sent_qty),
+                dispatched_qty = COALESCE($14::numeric, dispatched_qty),
+                received_qty = COALESCE($15::numeric, received_qty),
+                pending_dispatch_qty = CASE WHEN $14 IS NULL THEN pending_dispatch_qty ELSE GREATEST(COALESCE($13::numeric, $4::numeric) - $14::numeric, 0::numeric) END,
+                pending_receive_qty = CASE WHEN $14 IS NULL THEN pending_receive_qty ELSE GREATEST($14::numeric - COALESCE($15::numeric, received_qty, 0::numeric), 0::numeric) END,
+                variance_qty = CASE WHEN $14 IS NULL THEN variance_qty WHEN $15 IS NULL THEN 0::numeric ELSE $15::numeric - $14::numeric END,
+                item_status = $16,
+                remarks = $5,
+                image_url = $6,
+                price = $7,
+                sku = $8,
+                barcode = $9,
+                needed_by_time = $10,
+                needed_by_date = $11,
+                priority = $12
+            WHERE id = $17 AND transfer_id = $18
+            RETURNING *
+          `, [
+            item.item_id || null,
+            item.dish_name.trim(),
+            item.uom.trim(),
+            reqQty,
+            item.remarks ? item.remarks.trim() : null,
+            item.image_url || null,
+            item.price ? parseFloat(item.price) : null,
+            itemSku,
+            itemBarcode,
+            item.needed_by_time || null,
+            item.needed_by_date || null,
+            item.priority || 'Normal',
+            acceptedStage ? acceptedQty : null,
+            dispatchedStage ? dispatchQty : null,
+            receivedStage ? receivedQty : null,
+            nextItemStatus,
+            existing.id,
+            transfer.id
+          ]);
+          insertedItems.push(updateItemRes.rows[0]);
+        } else if (existing.item_status === 'Accepted') {
           // Keep accepted items completely intact
           insertedItems.push(existing);
         } else {
@@ -9660,7 +9868,11 @@ router.put('/transfers/:id/edit-request', authenticateToken, async (req, res) =>
       RETURNING *
     `, [finalPriority, finalDeliveryMins, finalNeededBy, finalNotes, finalDeliveryDay, transfer.id]);
 
-    const updatedTransfer = updateTransferRes.rows[0];
+    if (superUser) {
+      await recalculateTransferStatus(client, transfer.id);
+    }
+    const updatedTransferRes = await client.query('SELECT * FROM internal_branch_transfers WHERE id = $1', [transfer.id]);
+    const updatedTransfer = updatedTransferRes.rows[0] || updateTransferRes.rows[0];
 
     // Audit log
     const prevSummary = prevItems.map(p => `${p.dish_name} (${p.requested_qty} ${p.uom})`).join(', ');

@@ -3989,7 +3989,7 @@ export default function Credit() {
                       {entryType === 'PAYMENT' ? '-' : '+'}
                     </span>
                     <input 
-                      type="number" step="0.01" required placeholder="0.00"
+                      type="number" step="0.5" required placeholder="0.00"
                       value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} 
                       style={{ width: '100%', height: 42, minWidth: 180, padding: '6px 10px 6px 26px', borderRadius: 8, border: '2px solid var(--primary)', background: 'var(--bg)', color: 'var(--text)', outline: 'none', fontSize: 16, fontWeight: 800, boxSizing: 'border-box' }} 
                     />
@@ -4863,7 +4863,7 @@ export default function Credit() {
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="0.5"
                     min="0"
                     value={editingTxModal.amount}
                     onChange={(e) => setEditingTxModal(prev => ({ ...prev, amount: e.target.value }))}

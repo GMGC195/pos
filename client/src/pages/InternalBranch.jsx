@@ -1926,6 +1926,9 @@ export default function InternalBranch() {
   const [detailModalTab, setDetailModalTab] = useState('summary'); // 'summary' | 'activity'
   const [activityLogs, setActivityLogs] = useState([]);
   const [loadingActivityLogs, setLoadingActivityLogs] = useState(false);
+  const [adminStatusDraft, setAdminStatusDraft] = useState('');
+  const [adminStatusReason, setAdminStatusReason] = useState('');
+  const [savingAdminStatus, setSavingAdminStatus] = useState(false);
   const [cancellingId, setCancellingId] = useState(null);
 
   // 6. Modify Transfer Request Modal (Requesting branch edits items/quantities before dispatch)
@@ -2153,7 +2156,7 @@ export default function InternalBranch() {
     setRows(prev => {
       const existing = prev.find(r => r.item_id === dish.id || (r.dish_name && r.dish_name.toLowerCase() === dish.name.toLowerCase()));
       if (!existing) return prev;
-      const newQty = (parseFloat(existing.requested_qty) || 0) + delta;
+      const newQty = Math.round(((parseFloat(existing.requested_qty) || 0) + delta) * 2) / 2;
       if (newQty <= 0) {
         if (prev.length === 1) {
           return [{ id: Date.now(), dish_name: '', item_id: null, sku: '', barcode: '', uom: 'Piece', requested_qty: '', remarks: '', image_url: null, price: null, available_units: ['Piece'] }];
@@ -3013,7 +3016,7 @@ export default function InternalBranch() {
     }
 
     for (const [idx, r] of validRows.entries()) {
-      const q = parseFloat(r.requested_qty);
+      const q = Number(r.requested_qty);
       if (isNaN(q) || q <= 0) {
         return toast.error(`Please enter a valid requested quantity for row #${idx + 1} ("${r.dish_name}").`);
       }
@@ -3035,7 +3038,7 @@ export default function InternalBranch() {
         item_id: r.item_id || null,
         dish_name: r.dish_name.trim(),
         uom: r.uom.trim(),
-        requested_qty: parseFloat(r.requested_qty),
+        requested_qty: Number(r.requested_qty),
         sku: r.sku || null,
         barcode: r.barcode || null,
         remarks: r.remarks ? r.remarks.trim() : null,
@@ -3125,7 +3128,7 @@ export default function InternalBranch() {
       if (idStr) seenNewIds.add(idStr);
       seenNewNames.add(cleanName);
 
-      const qty = parseFloat(r.requested_qty);
+      const qty = Number(r.requested_qty);
       if (isNaN(qty) || qty <= 0) {
         return toast.error(`Requested quantity for row #${idx + 1} (${r.dish_name}) must be greater than 0.`);
       }
@@ -3159,7 +3162,7 @@ export default function InternalBranch() {
           sku: r.sku || null,
           barcode: r.barcode || null,
           uom: r.uom,
-          requested_qty: parseFloat(r.requested_qty),
+          requested_qty: Number(r.requested_qty),
           remarks: r.remarks,
           image_url: r.image_url || null,
           price: r.price ? parseFloat(r.price) : null
@@ -3370,12 +3373,12 @@ export default function InternalBranch() {
 
     // Validate reasons for items with altered quantities
     for (const it of (modifyQtyTransfer.items || [])) {
-      const orig = parseFloat(it.requested_qty);
+      const orig = parseFloat(it.confirmed_qty ?? it.accepted_qty ?? it.requested_qty);
       const updated = parseFloat(modifiedItemQuantities[it.id] ?? orig);
       if (Math.abs(orig - updated) > 0.001) {
         const rsn = (modifiedItemReasons[it.id] || modifyGeneralReason).trim();
-        if (!rsn) {
-          return toast.error(`Please provide a reason for altering quantity of "${it.dish_name}".`);
+        if (rsn.split(/\s+/).filter(Boolean).length < 3) {
+          return toast.error(`Please provide a reason of at least three words for "${it.dish_name}".`);
         }
       }
     }
@@ -3384,7 +3387,7 @@ export default function InternalBranch() {
       setModifyingQty(true);
       const itemsPayload = (modifyQtyTransfer.items || []).map(it => ({
         id: it.id,
-        confirmed_qty: parseFloat(modifiedItemQuantities[it.id] ?? it.requested_qty),
+        confirmed_qty: parseFloat(modifiedItemQuantities[it.id] ?? it.confirmed_qty ?? it.accepted_qty ?? it.requested_qty),
         reason: (modifiedItemReasons[it.id] || modifyGeneralReason).trim()
       }));
 
@@ -3877,6 +3880,8 @@ export default function InternalBranch() {
   const handleOpenDetailModal = async (t) => {
     setDetailModalTransfer(t);
     setDetailModalTab('summary');
+    setAdminStatusDraft(t.status || 'Pending');
+    setAdminStatusReason('');
     setActivityLogs([]);
     try {
       setLoadingActivityLogs(true);
@@ -3886,6 +3891,36 @@ export default function InternalBranch() {
       console.error('Failed to load activity logs:', err);
     } finally {
       setLoadingActivityLogs(false);
+    }
+  };
+
+  const handleAdminStatusChange = async () => {
+    if (!isSuperUser || !detailModalTransfer || savingAdminStatus) return;
+    if (adminStatusReason.trim().split(/\s+/).filter(Boolean).length < 3) {
+      return toast.error('Please enter a reason of at least three words.');
+    }
+    if (adminStatusDraft === detailModalTransfer.status) {
+      return toast.error('Choose a different status first.');
+    }
+
+    try {
+      setSavingAdminStatus(true);
+      const res = await axios.put(`/api/internal-branch/transfers/${detailModalTransfer.id}/admin-status`, {
+        status: adminStatusDraft,
+        reason: adminStatusReason.trim()
+      });
+      setDetailModalTransfer(res.data);
+      setTransfers(prev => prev.map(t => String(t.id) === String(res.data.id) ? { ...t, ...res.data } : t));
+      setAdminStatusReason('');
+      const logsRes = await axios.get(`/api/internal-branch/transfers/${res.data.id}/activity-logs`);
+      setActivityLogs(logsRes.data || []);
+      fetchTransfers();
+      fetchStats();
+      toast.success('Transfer status updated and logged.');
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Failed to update transfer status.');
+    } finally {
+      setSavingAdminStatus(false);
     }
   };
 
@@ -3938,7 +3973,7 @@ export default function InternalBranch() {
       const rows = transfer.items.map((it, idx) => {
         const matchedDish = (dishes || []).find(d => d.id === it.item_id || (d.name && d.name.toLowerCase() === it.dish_name?.toLowerCase()));
         const units = matchedDish ? getItemUnits(matchedDish) : (it.uom ? [it.uom] : ['Piece']);
-        const isLocked = it.item_status === 'Accepted';
+        const isLocked = !isSuperUser && it.item_status === 'Accepted';
         return {
           id: it.id || (Date.now() + idx),
           dish_name: it.dish_name || '',
@@ -3948,6 +3983,9 @@ export default function InternalBranch() {
           uom: it.uom || (units[0] || 'Piece'),
           available_units: units,
           requested_qty: it.requested_qty || 1,
+          accepted_qty: it.accepted_qty ?? it.confirmed_qty ?? it.requested_qty ?? 0,
+          dispatch_qty: it.dispatched_qty ?? it.sent_qty ?? 0,
+          received_qty: it.received_qty ?? 0,
           remarks: it.remarks || '',
           image_url: it.image_url || matchedDish?.image_url || null,
           price: it.price || matchedDish?.price || null,
@@ -4071,7 +4109,7 @@ export default function InternalBranch() {
     }
 
     for (const [idx, item] of validItems.entries()) {
-      const q = parseFloat(item.requested_qty);
+      const q = Number(item.requested_qty);
       if (isNaN(q) || q <= 0) {
         toast.error(`Please enter a valid positive quantity for item #${idx + 1} (${item.dish_name}).`);
         return;
@@ -4082,8 +4120,8 @@ export default function InternalBranch() {
       }
     }
 
-    if (!editReason || !editReason.trim()) {
-      toast.error('Please enter a brief reason for modifying the request (required for audit log).');
+    if (editReason.trim().split(/\s+/).filter(Boolean).length < 3) {
+      toast.error('Please enter a modification reason of at least three words.');
       return;
     }
 
@@ -4480,7 +4518,7 @@ export default function InternalBranch() {
     const hasUnacceptedItems = items.some(it => it.item_status === 'Pending' || !it.item_status);
     const hasAcceptedItems = items.some(it => it.item_status === 'Accepted');
     const hasReadyItems = items.some(it => it.item_status === 'Ready to Process');
-    const canModify = !isReceival && ['Pending', 'In Progress', 'Partially Accepted'].includes(t.status) && hasUnacceptedItems;
+    const canModify = isSuperUser || (!isReceival && ['Pending', 'In Progress', 'Partially Accepted'].includes(t.status) && hasUnacceptedItems);
     const canAcceptReject = !isReceival && (isSuperUser || isIncoming || (user?.branch === t.to_branch));
 
     return (
@@ -4918,7 +4956,7 @@ export default function InternalBranch() {
                           <input
                             type="number"
                             min="0"
-                            step="any"
+                            step="0.5"
                             value={itemAcceptedQtys[it.id] !== undefined ? itemAcceptedQtys[it.id] : reqQty}
                             onChange={e => setItemAcceptedQtys({ ...itemAcceptedQtys, [it.id]: e.target.value })}
                             style={{ width: 68, padding: '4px 6px', textAlign: 'right', borderRadius: 4, border: '1.5px solid #cbd5e1', fontSize: 12, fontWeight: 700 }}
@@ -6380,8 +6418,8 @@ export default function InternalBranch() {
                           </label>
                           <input
                             type="number"
-                            step="any"
-                            min="0.1"
+                            step="0.5"
+                            min="0"
                             placeholder="Qty"
                             required
                             value={row.requested_qty}
@@ -7960,7 +7998,7 @@ export default function InternalBranch() {
                           <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 2 }}>Sent Qty</span>
                           <input
                             type="number"
-                            step="0.01"
+                            step="0.5"
                             min="0"
                             disabled={!isChecked}
                             value={dispatchItemQuantities[it.id] ?? (it.accepted_qty ?? (it.confirmed_qty ?? it.requested_qty))}
@@ -8700,7 +8738,7 @@ export default function InternalBranch() {
                         <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 2 }}>Confirmed Qty</span>
                         <input
                           type="number"
-                          step="0.01"
+                          step="0.5"
                           min="0"
                           value={modifiedItemQuantities[it.id] ?? (it.confirmed_qty ?? it.requested_qty)}
                           onChange={e => setModifiedItemQuantities({ ...modifiedItemQuantities, [it.id]: e.target.value })}
@@ -8867,7 +8905,7 @@ export default function InternalBranch() {
                           <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 2 }}>Received Qty</span>
                           <input
                             type="number"
-                            step="0.01"
+                            step="0.5"
                             min="0"
                             disabled={!isChecked}
                             value={receiveItemQuantities[it.id] ?? sentQ}
@@ -9145,6 +9183,41 @@ export default function InternalBranch() {
             <div style={{ flex: 1, overflowY: 'auto', minHeight: 0, padding: 20 }}>
               {detailModalTab === 'summary' ? (
                 <div>
+                  {isSuperUser && (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(150px, 0.8fr) minmax(220px, 1.5fr) auto', gap: 10, alignItems: 'end', marginBottom: 16, padding: 12, border: '1px solid #bfdbfe', borderRadius: 8, background: '#eff6ff' }}>
+                      <label style={{ fontSize: 12, fontWeight: 700, color: '#1e3a8a' }}>
+                        Transfer Status
+                        <select
+                          value={adminStatusDraft}
+                          onChange={e => setAdminStatusDraft(e.target.value)}
+                          style={{ display: 'block', width: '100%', marginTop: 4, padding: '8px 9px', border: '1px solid #93c5fd', borderRadius: 6, background: '#fff', fontSize: 13 }}
+                        >
+                          {[...new Set([detailModalTransfer.status, 'Pending', 'Accepted', 'Ready to Process', 'Dispatched', 'Received', 'Completed', 'Cancelled', 'Rejected'])].filter(Boolean).map(status => (
+                            <option key={status} value={status}>{status}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label style={{ fontSize: 12, fontWeight: 700, color: '#1e3a8a' }}>
+                        Reason (at least three words)
+                        <input
+                          type="text"
+                          value={adminStatusReason}
+                          onChange={e => setAdminStatusReason(e.target.value)}
+                          placeholder="Explain why the status is changing"
+                          style={{ display: 'block', width: '100%', marginTop: 4, padding: '8px 9px', border: '1px solid #93c5fd', borderRadius: 6, background: '#fff', fontSize: 13 }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleAdminStatusChange}
+                        disabled={savingAdminStatus}
+                        style={{ padding: '9px 13px', border: 0, borderRadius: 6, background: '#1d4ed8', color: '#fff', fontWeight: 700, cursor: savingAdminStatus ? 'wait' : 'pointer', opacity: savingAdminStatus ? 0.7 : 1 }}
+                      >
+                        {savingAdminStatus ? 'Saving...' : 'Update Status'}
+                      </button>
+                    </div>
+                  )}
+
                   {/* Extension Alert Banner if Pending */}
                   {detailModalTransfer.extension_status === 'Pending' && (
                     <div style={{
@@ -9794,6 +9867,10 @@ export default function InternalBranch() {
                     const rowUnits = row.available_units && row.available_units.length > 0
                       ? row.available_units
                       : ['Piece', 'Half', 'Full', 'Regular', 'Large', 'Kg'];
+                    const editStatus = editTransferModal.status;
+                    const canEditAcceptedQty = isSuperUser && !['Pending', 'In Progress'].includes(editStatus);
+                    const canEditDispatchQty = isSuperUser && ['Dispatched', 'In-Transit', 'Partially Dispatched', 'Partially Received', 'Received', 'Fully Received', 'Completed'].includes(editStatus);
+                    const canEditReceivedQty = isSuperUser && ['Partially Received', 'Received', 'Fully Received', 'Completed'].includes(editStatus);
 
                     return (
                       <div
@@ -9863,8 +9940,8 @@ export default function InternalBranch() {
                           </span>
                           <input
                             type="number"
-                            step="any"
-                            min="0.1"
+                            step="0.5"
+                            min="0"
                             placeholder="Qty"
                             disabled={row.isLocked}
                             value={row.requested_qty}
@@ -9936,6 +10013,29 @@ export default function InternalBranch() {
                             <Trash2 size={15} />
                           </button>
                         </div>
+
+                        {(canEditAcceptedQty || canEditDispatchQty || canEditReceivedQty) && (
+                          <div style={{ gridColumn: '1 / -1', display: 'grid', gridTemplateColumns: `repeat(${Number(canEditAcceptedQty) + Number(canEditDispatchQty) + Number(canEditReceivedQty)}, minmax(110px, 1fr))`, gap: 10, paddingTop: 2 }}>
+                            {canEditAcceptedQty && (
+                              <label style={{ fontSize: 11, fontWeight: 700, color: '#475569' }}>
+                                Accepted Qty
+                                <input type="number" min="0" step="0.5" value={row.accepted_qty ?? ''} onChange={e => handleEditDishRowChange(row.id, 'accepted_qty', e.target.value)} style={{ width: '100%', marginTop: 3, padding: '7px 8px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 12, fontWeight: 700 }} />
+                              </label>
+                            )}
+                            {canEditDispatchQty && (
+                              <label style={{ fontSize: 11, fontWeight: 700, color: '#475569' }}>
+                                Dispatched Qty
+                                <input type="number" min="0" step="0.5" value={row.dispatch_qty ?? ''} onChange={e => handleEditDishRowChange(row.id, 'dispatch_qty', e.target.value)} style={{ width: '100%', marginTop: 3, padding: '7px 8px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 12, fontWeight: 700 }} />
+                              </label>
+                            )}
+                            {canEditReceivedQty && (
+                              <label style={{ fontSize: 11, fontWeight: 700, color: '#475569' }}>
+                                Received Qty
+                                <input type="number" min="0" step="0.5" value={row.received_qty ?? ''} onChange={e => handleEditDishRowChange(row.id, 'received_qty', e.target.value)} style={{ width: '100%', marginTop: 3, padding: '7px 8px', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: 12, fontWeight: 700 }} />
+                              </label>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -10252,7 +10352,7 @@ export default function InternalBranch() {
                               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 6, padding: '3px 6px' }}>
                                 <button
                                   type="button"
-                                  onClick={() => handleUpdateQtyFromBrowser(d, -1)}
+                                  onClick={() => handleUpdateQtyFromBrowser(d, -0.5)}
                                   style={{ background: '#fff', border: '1px solid #86efac', borderRadius: 4, width: 24, height: 24, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', fontWeight: 800 }}
                                   title="Decrease quantity"
                                 >
@@ -10263,7 +10363,7 @@ export default function InternalBranch() {
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() => handleUpdateQtyFromBrowser(d, 1)}
+                                  onClick={() => handleUpdateQtyFromBrowser(d, 0.5)}
                                   style={{ background: '#fff', border: '1px solid #86efac', borderRadius: 4, width: 24, height: 24, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', fontWeight: 800 }}
                                   title="Increase quantity"
                                 >
@@ -10387,7 +10487,7 @@ export default function InternalBranch() {
                 </label>
                 <input
                   type="number"
-                  step="any"
+                  step="0.5"
                   min="0"
                   value={acceptItemModal.acceptedQty}
                   onChange={e => setAcceptItemModal(prev => ({ ...prev, acceptedQty: e.target.value }))}
@@ -11228,7 +11328,7 @@ export default function InternalBranch() {
                                 <input
                                   type="number"
                                   min="0"
-                                  step="any"
+                                  step="0.5"
                                   value={it.accepted_qty}
                                   onChange={e => {
                                     const val = e.target.value;
