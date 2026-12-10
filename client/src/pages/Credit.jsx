@@ -16,6 +16,11 @@ import {
   formatMonthDisplay,
   getShortMonthDisplay 
 } from '../utils/timezone';
+import {
+  buildKhataAccountExportRows,
+  buildKhataTransactionDetailRows,
+  getKhataTransactionFillColor
+} from '../utils/khataAccountExport';
 
 const AVAILABLE_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
 
@@ -347,6 +352,10 @@ export default function Credit() {
   const [saving, setSaving] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [showLedger, setShowLedger] = useState(false);
+  const [showKhataExportModal, setShowKhataExportModal] = useState(false);
+  const [exportAccountType, setExportAccountType] = useState('all');
+  const [exportTransactionMode, setExportTransactionMode] = useState('all');
+  const [exportingKhata, setExportingKhata] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState(null);
   const [activeCustomer, setActiveCustomer] = useState(null);
   const [ledger, setLedger] = useState([]);
@@ -1516,8 +1525,194 @@ export default function Credit() {
     }
   };
 
-  // 3. Redesigned Detailed Excel Export (Professional Styling, Merged Headers, Colors, Borders, xlsx-js-style)
-  const handleExportExcel = async () => {
+  const handleOpenKhataExportModal = () => {
+    setExportAccountType('all');
+    setExportTransactionMode('all');
+    setShowKhataExportModal(true);
+  };
+
+  const handleExportAllKhata = async () => {
+    if (exportingKhata) return;
+    setExportingKhata(true);
+    try {
+      const response = await axios.get('/api/credit/export/accounts', {
+        params: { accountType: exportAccountType }
+      });
+      if (!Array.isArray(response.data)) {
+        throw new Error('The Khata export endpoint returned an invalid response.');
+      }
+      if (response.data.length === 0) {
+        toast.error('No Khata accounts are available for this selection.');
+        return;
+      }
+
+      const includeHistory = exportTransactionMode === 'all';
+      const accountRows = buildKhataAccountExportRows(response.data, includeHistory, CURRENCY);
+      const transactionDetailRows = includeHistory
+        ? buildKhataTransactionDetailRows(response.data, CURRENCY)
+        : [];
+      if (includeHistory) {
+        const oversizedHistory = accountRows.find((row) => String(row[7] || '').length > 32767);
+        if (oversizedHistory) {
+          toast.error('An account history exceeds Excel’s 32,767-character cell limit. Choose Total Only to export summaries.');
+          return;
+        }
+      }
+
+      const xlsxModule = await import('xlsx-js-style');
+      const XLSX = xlsxModule.default || xlsxModule;
+      const headers = [
+        'Account Holder Name',
+        'Account Type',
+        'Account ID',
+        `Total Payments (${CURRENCY})`,
+        'Total Transactions',
+        `Total Khata Amount (${CURRENCY})`,
+        `Current Outstanding Balance (${CURRENCY})`
+      ];
+      if (includeHistory) headers.push('Complete Transaction History');
+
+      const worksheet = XLSX.utils.aoa_to_sheet([headers, ...accountRows]);
+      const range = XLSX.utils.decode_range(worksheet['!ref']);
+      const border = {
+        top: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        bottom: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        left: { style: 'thin', color: { rgb: 'CBD5E1' } },
+        right: { style: 'thin', color: { rgb: 'CBD5E1' } }
+      };
+      const numericColumns = new Set([2, 3, 4, 5, 6]);
+
+      for (let rowIndex = range.s.r; rowIndex <= range.e.r; rowIndex += 1) {
+        for (let columnIndex = range.s.c; columnIndex <= range.e.c; columnIndex += 1) {
+          const address = XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex });
+          const cell = worksheet[address];
+          if (!cell) continue;
+          cell.s = {
+            font: {
+              name: 'Arial',
+              sz: rowIndex === 0 ? 10 : 9,
+              bold: rowIndex === 0,
+              color: { rgb: rowIndex === 0 ? 'FFFFFF' : '172033' }
+            },
+            fill: rowIndex === 0
+              ? { fgColor: { rgb: '1E3A5F' } }
+              : { fgColor: { rgb: rowIndex % 2 === 0 ? 'F8FAFC' : 'FFFFFF' } },
+            alignment: {
+              horizontal: rowIndex > 0 && numericColumns.has(columnIndex) ? 'right' : 'left',
+              vertical: 'top',
+              wrapText: true
+            },
+            border
+          };
+          if (rowIndex > 0 && [3, 5, 6].includes(columnIndex)) {
+            cell.z = '#,##0.00;[Red]-#,##0.00;0.00';
+          }
+        }
+      }
+
+      worksheet['!cols'] = [
+        { wch: 28 },
+        { wch: 16 },
+        { wch: 12 },
+        { wch: 20 },
+        { wch: 18 },
+        { wch: 22 },
+        { wch: 28 },
+        ...(includeHistory ? [{ wch: 72 }] : [])
+      ];
+      worksheet['!rows'] = [
+        { hpt: 30 },
+        ...accountRows.map((row) => {
+          const history = includeHistory ? String(row[7] || '') : '';
+          const lineCount = history
+            ? history.split('\n').reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 70)), 0)
+            : 1;
+          return { hpt: Math.min(409, Math.max(28, lineCount * 12)) };
+        })
+      ];
+      worksheet['!autofilter'] = { ref: worksheet['!ref'] };
+
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Khata Accounts');
+      if (includeHistory) {
+        const detailHeaders = [
+          'Account Holder Name',
+          'Account Type',
+          'Account ID',
+          'Transaction Details'
+        ];
+        const detailRows = transactionDetailRows.map((row) => [
+          row.accountHolderName,
+          row.accountType,
+          row.accountId,
+          row.details
+        ]);
+        const detailWorksheet = XLSX.utils.aoa_to_sheet([detailHeaders, ...detailRows]);
+        const detailRange = XLSX.utils.decode_range(detailWorksheet['!ref']);
+
+        // Excel cell fills apply to whole cells, so this sheet shades each complete transaction entry.
+        for (let rowIndex = detailRange.s.r; rowIndex <= detailRange.e.r; rowIndex += 1) {
+          const transaction = transactionDetailRows[rowIndex - 1];
+          const fillColor = rowIndex === 0
+            ? '1E3A5F'
+            : getKhataTransactionFillColor(transaction.transactionNumber);
+          for (let columnIndex = detailRange.s.c; columnIndex <= detailRange.e.c; columnIndex += 1) {
+            const address = XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex });
+            const cell = detailWorksheet[address];
+            if (!cell) continue;
+            cell.s = {
+              font: {
+                name: 'Arial',
+                sz: rowIndex === 0 ? 10 : 9,
+                bold: rowIndex === 0,
+                color: { rgb: rowIndex === 0 ? 'FFFFFF' : '172033' }
+              },
+              fill: { fgColor: { rgb: fillColor } },
+              alignment: { horizontal: 'left', vertical: 'top', wrapText: true },
+              border
+            };
+          }
+        }
+        detailWorksheet['!cols'] = [
+          { wch: 28 },
+          { wch: 16 },
+          { wch: 12 },
+          { wch: 100 }
+        ];
+        detailWorksheet['!rows'] = [
+          { hpt: 30 },
+          ...transactionDetailRows.map((row) => {
+            const lineCount = row.details.split('\n').reduce(
+              (count, line) => count + Math.max(1, Math.ceil(line.length / 100)),
+              0
+            );
+            return { hpt: Math.min(409, Math.max(28, lineCount * 12)) };
+          })
+        ];
+        detailWorksheet['!autofilter'] = { ref: detailWorksheet['!ref'] };
+        XLSX.utils.book_append_sheet(workbook, detailWorksheet, 'Transaction Details');
+      }
+      const accountTypeName = {
+        all: 'All_Accounts',
+        employees: 'Employees',
+        customers: 'Customers',
+        company: 'Company'
+      }[exportAccountType];
+      const detailsName = includeHistory ? 'All_Transactions' : 'Totals_Only';
+      const exportDate = new Date().toISOString().slice(0, 10);
+      XLSX.writeFile(workbook, `Khata_Accounts_${accountTypeName}_${detailsName}_${exportDate}.xlsx`);
+      toast.success(`Exported ${response.data.length} Khata accounts to Excel.`);
+      setShowKhataExportModal(false);
+    } catch (error) {
+      console.error('Error exporting all Khata accounts:', error);
+      toast.error(error.response?.data?.error || error.message || 'Failed to export Khata accounts.');
+    } finally {
+      setExportingKhata(false);
+    }
+  };
+
+  // 3. Redesigned Detailed Excel Export for the currently open account
+  const handleExportCurrentExcel = async () => {
     const data = getStatementData();
     if (!data) return;
     const { periodLabel, statementMonth, totalBills, totalPayments, openBal, closingBal, sortedTxs } = data;
@@ -2411,6 +2606,27 @@ export default function Credit() {
               <Tag size={16} /> Discount Packages
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={handleOpenKhataExportModal}
+            style={{
+              background: '#f0fdf4',
+              color: '#166534',
+              border: '1px solid #bbf7d0',
+              padding: '10px 14px',
+              borderRadius: 8,
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              fontWeight: 700,
+              fontSize: 13
+            }}
+            title="Export all accessible Khata accounts and their complete history"
+          >
+            <Download size={16} /> Export to Excel
+          </button>
 
           {!isManagement && (
             <button
@@ -4102,7 +4318,7 @@ export default function Credit() {
 
                 <button
                   type="button"
-                  onClick={handleExportExcel}
+                  onClick={handleExportCurrentExcel}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -4116,9 +4332,9 @@ export default function Credit() {
                     fontWeight: 700,
                     cursor: 'pointer'
                   }}
-                  title="Download structured Excel statement (.xlsx)"
+                  title="Download this account's structured Excel statement (.xlsx)"
                 >
-                  <Download size={13} /> Download Excel
+                  <Download size={13} /> Export This Account
                 </button>
 
                 <button
@@ -4613,6 +4829,195 @@ export default function Credit() {
               </button>
             </div>
 
+          </div>
+        </div>
+      )}
+
+      {showKhataExportModal && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !exportingKhata) {
+              setShowKhataExportModal(false);
+            }
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 4000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            background: 'rgba(15, 23, 42, 0.55)'
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="khata-export-title"
+            style={{
+              width: '100%',
+              maxWidth: 560,
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              background: 'var(--surface)',
+              color: 'var(--text)',
+              border: '1px solid var(--surface-3)',
+              borderRadius: 14,
+              boxShadow: '0 20px 50px rgba(0,0,0,0.28)'
+            }}
+          >
+            <div style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 12,
+              padding: '18px 20px',
+              borderBottom: '1px solid var(--surface-2)'
+            }}>
+              <div>
+                <h3 id="khata-export-title" style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+                  Export Khata Accounts
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Export all accounts in your authorized scope, regardless of the current list filters.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close export options"
+                disabled={exportingKhata}
+                onClick={() => setShowKhataExportModal(false)}
+                style={{ border: 0, background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', padding: 3 }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gap: 18, padding: 20 }}>
+              <fieldset style={{ display: 'grid', gap: 8, margin: 0, padding: 0, border: 0 }}>
+                <legend style={{ marginBottom: 8, fontSize: 13, fontWeight: 800 }}>
+                  Which accounts do you want to export?
+                </legend>
+                {[
+                  ['all', 'All (Employees + Customers + Company)'],
+                  ['employees', 'Only Employees'],
+                  ['customers', 'Only Customers'],
+                  ['company', 'Only Company']
+                ].map(([value, label]) => (
+                  <label
+                    key={value}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 9,
+                      padding: '9px 11px',
+                      border: `1px solid ${exportAccountType === value ? 'var(--primary)' : 'var(--surface-3)'}`,
+                      borderRadius: 8,
+                      background: exportAccountType === value ? 'var(--surface-2)' : 'transparent',
+                      cursor: 'pointer',
+                      fontSize: 13
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="khata-export-account-type"
+                      value={value}
+                      checked={exportAccountType === value}
+                      onChange={() => setExportAccountType(value)}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </fieldset>
+
+              <fieldset style={{ display: 'grid', gap: 8, margin: 0, padding: 0, border: 0 }}>
+                <legend style={{ marginBottom: 8, fontSize: 13, fontWeight: 800 }}>
+                  What transaction information do you want in the Excel file?
+                </legend>
+                {[
+                  ['all', 'All Transactions', 'Include dates, types, descriptions, payment details, order items, quantities, prices, and amounts.'],
+                  ['totals', 'Total Only', 'Include account-level totals and outstanding balances without individual transaction records.']
+                ].map(([value, label, description]) => (
+                  <label
+                    key={value}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 9,
+                      padding: '10px 11px',
+                      border: `1px solid ${exportTransactionMode === value ? 'var(--primary)' : 'var(--surface-3)'}`,
+                      borderRadius: 8,
+                      background: exportTransactionMode === value ? 'var(--surface-2)' : 'transparent',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="khata-export-transaction-mode"
+                      value={value}
+                      checked={exportTransactionMode === value}
+                      onChange={() => setExportTransactionMode(value)}
+                      style={{ marginTop: 2 }}
+                    />
+                    <span>
+                      <strong style={{ display: 'block', fontSize: 13 }}>{label}</strong>
+                      <span style={{ display: 'block', marginTop: 3, color: 'var(--text-secondary)', fontSize: 11.5, lineHeight: 1.4 }}>
+                        {description}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+            </div>
+
+            <div style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 8,
+              padding: '12px 20px',
+              borderTop: '1px solid var(--surface-2)',
+              background: 'var(--surface-2)'
+            }}>
+              <button
+                type="button"
+                disabled={exportingKhata}
+                onClick={() => setShowKhataExportModal(false)}
+                style={{
+                  padding: '8px 14px',
+                  border: '1px solid var(--surface-3)',
+                  borderRadius: 7,
+                  background: 'var(--surface)',
+                  color: 'var(--text)',
+                  fontWeight: 600,
+                  cursor: exportingKhata ? 'not-allowed' : 'pointer'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={exportingKhata}
+                onClick={handleExportAllKhata}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  padding: '8px 15px',
+                  border: 0,
+                  borderRadius: 7,
+                  background: '#15803d',
+                  color: '#fff',
+                  fontWeight: 700,
+                  cursor: exportingKhata ? 'not-allowed' : 'pointer',
+                  opacity: exportingKhata ? 0.7 : 1
+                }}
+              >
+                <Download size={15} />
+                {exportingKhata ? 'Preparing Excel...' : 'Export to Excel'}
+              </button>
+            </div>
           </div>
         </div>
       )}

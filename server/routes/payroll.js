@@ -506,6 +506,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
         'SELECT id, name, employee_id, balance, is_extra_pay, status FROM credit_customers WHERE employee_id IS NOT NULL'
       );
       const custIds = khataRes.rows.map(c => c.id);
+      const khataTransactionDeductionByEmployee = {};
       
       let breakdownMap = {};
       if (custIds.length > 0) {
@@ -516,7 +517,9 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
                WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1 THEN
                  CASE 
                    WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-                   WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') AND classification != 'Salary Deduction' THEN -amount
+                   WHEN type IN ('PAYMENT', 'ORDER_CANCELLED')
+                     AND COALESCE(classification, '') != 'Salary Deduction'
+                     AND COALESCE(payment_method, '') != 'Salary Deduction' THEN -amount
                    ELSE 0
                  END
                ELSE 0
@@ -529,7 +532,26 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
                    ELSE 0
                  END
                ELSE 0
-             END), 0) AS prev_month_remaining_khata
+             END), 0) AS prev_month_remaining_khata,
+             SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+                 AND type = 'PAYMENT'
+                 AND (classification = 'Salary Deduction' OR payment_method = 'Salary Deduction')
+               THEN ABS(amount)
+             END) AS khata_transaction_deduction,
+             COALESCE(
+               JSON_AGG(JSON_BUILD_OBJECT(
+                 'created_at', created_at,
+                 'billing_month', billing_month,
+                 'type', type,
+                 'amount', amount,
+                 'payment_method', payment_method,
+                 'classification', classification
+               ) ORDER BY created_at) FILTER (
+                 WHERE COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+               ),
+               '[]'::json
+             ) AS khata_transactions
            FROM credit_transactions
            WHERE credit_customer_id = ANY($2::int[])
            GROUP BY credit_customer_id`,
@@ -538,10 +560,28 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
         breakdownRes.rows.forEach(b => {
           breakdownMap[b.credit_customer_id] = {
             this_month_khata: parseFloat(b.this_month_khata || 0),
-            prev_month_remaining_khata: parseFloat(b.prev_month_remaining_khata || 0)
+            prev_month_remaining_khata: parseFloat(b.prev_month_remaining_khata || 0),
+            khata_transaction_deduction: b.khata_transaction_deduction === null
+              ? null
+              : parseFloat(b.khata_transaction_deduction),
+            khata_transactions: Array.isArray(b.khata_transactions) ? b.khata_transactions : []
           };
         });
       }
+
+      const khataTransactionsByEmployee = {};
+      khataRes.rows.forEach(c => {
+        const transactionDeduction = breakdownMap[c.id]?.khata_transaction_deduction;
+        if (transactionDeduction !== null && transactionDeduction !== undefined) {
+          khataTransactionDeductionByEmployee[c.employee_id] =
+            (khataTransactionDeductionByEmployee[c.employee_id] || 0) + transactionDeduction;
+        }
+        const transactions = breakdownMap[c.id]?.khata_transactions || [];
+        if (!khataTransactionsByEmployee[c.employee_id]) {
+          khataTransactionsByEmployee[c.employee_id] = [];
+        }
+        khataTransactionsByEmployee[c.employee_id].push(...transactions);
+      });
 
       khataRes.rows.forEach(c => {
         const b = breakdownMap[c.id] || { this_month_khata: 0, prev_month_remaining_khata: 0 };
@@ -551,6 +591,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
           balance: parseFloat(c.balance || 0),
           this_month_khata: b.this_month_khata,
           prev_month_remaining_khata: b.prev_month_remaining_khata,
+          khata_transaction_deduction: khataTransactionDeductionByEmployee[c.employee_id] ?? null,
+          khata_transactions: khataTransactionsByEmployee[c.employee_id] || [],
           is_extra_pay: !!c.is_extra_pay,
           status: c.status
         };
@@ -1042,9 +1084,13 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
         total_adjustments: parseFloat(totalAdjustments.toFixed(2)),
         is_khata_registered: isKhataRegistered,
         khata_customer_id: khataInfo?.customer_id || null,
+        khata_account_name: khataInfo?.name || null,
         khata_balance: khataBalance,
+        khata_account_balance: khataInfo ? khataInfo.balance : 0,
         this_month_khata: khataInfo ? khataInfo.this_month_khata : 0,
         prev_month_remaining_khata: khataInfo ? khataInfo.prev_month_remaining_khata : 0,
+        khata_transaction_deduction: khataInfo ? khataInfo.khata_transaction_deduction : null,
+        khata_transactions: khataInfo ? khataInfo.khata_transactions : [],
         khata_deduction: khataDeduction,
         attendance_days: empLogs,
         advance_balance: advanceBalance,
@@ -1357,12 +1403,71 @@ router.get('/payment-history', authenticateToken, async (req, res) => {
         COALESCE(r.actual_hours, 0) as actual_hours,
         COALESCE(r.last_month_balance, 0) as last_month_balance,
         r.dynamic_adjustments,
+        COALESCE(r.deductions, 0) as absence_deductions,
         (COALESCE(r.deductions, 0) + COALESCE(r.advance_deduction, 0) + COALESCE(r.khata_deduction, 0)) as deduction_amount,
         COALESCE(r.carried_forward_to_next, 0) as carry_forward_amount,
+        cc.id as khata_customer_id,
+        cc.name as khata_account_name,
+        COALESCE((SELECT SUM(balance) FROM credit_customers WHERE employee_id = p.employee_id), 0) as khata_account_balance,
+        (
+          SELECT COALESCE(SUM(CASE
+            WHEN ct.type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN ct.amount
+            WHEN ct.type IN ('PAYMENT', 'ORDER_CANCELLED')
+              AND COALESCE(ct.classification, '') != 'Salary Deduction'
+              AND COALESCE(ct.payment_method, '') != 'Salary Deduction' THEN -ct.amount
+            ELSE 0
+          END), 0)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = p.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = p.month
+        ) as this_month_khata,
+        (
+          SELECT COALESCE(SUM(CASE
+            WHEN ct.type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN ct.amount
+            WHEN ct.type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -ct.amount
+            ELSE 0
+          END), 0)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = p.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) < p.month
+        ) as prev_month_remaining_khata,
+        (
+          SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
+            'created_at', ct.created_at,
+            'billing_month', ct.billing_month,
+            'type', ct.type,
+            'amount', ct.amount,
+            'payment_method', ct.payment_method,
+            'classification', ct.classification
+          ) ORDER BY ct.created_at), '[]'::json)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = p.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = p.month
+        ) as khata_transactions,
+        (
+          SELECT SUM(ABS(ct.amount))
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = p.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = p.month
+            AND ct.type = 'PAYMENT'
+            AND (ct.classification = 'Salary Deduction' OR ct.payment_method = 'Salary Deduction')
+        ) as khata_transaction_deduction,
+        (cc.id IS NOT NULL) as is_khata_registered,
         COALESCE(r.status, 'Paid') as payment_status
       FROM employee_payroll_payments p
       LEFT JOIN employees e ON e.id = p.employee_id
       LEFT JOIN employee_payroll_records r ON (r.employee_id = p.employee_id AND r.month = p.month)
+      LEFT JOIN LATERAL (
+        SELECT id, balance, name
+        FROM credit_customers
+        WHERE employee_id = p.employee_id
+        ORDER BY id
+        LIMIT 1
+      ) cc ON TRUE
       WHERE ($1::text IS NULL OR p.month = $1)
       ORDER BY p.created_at DESC
     `;
@@ -1411,11 +1516,70 @@ router.get('/payment-history', authenticateToken, async (req, res) => {
         COALESCE(r.actual_hours, 0) as actual_hours,
         COALESCE(r.last_month_balance, 0) as last_month_balance,
         r.dynamic_adjustments,
+        COALESCE(r.deductions, 0) as absence_deductions,
         (COALESCE(r.deductions, 0) + COALESCE(r.advance_deduction, 0) + COALESCE(r.khata_deduction, 0)) as deduction_amount,
         COALESCE(r.carried_forward_to_next, 0) as carry_forward_amount,
+        cc.id as khata_customer_id,
+        cc.name as khata_account_name,
+        COALESCE((SELECT SUM(balance) FROM credit_customers WHERE employee_id = r.employee_id), 0) as khata_account_balance,
+        (
+          SELECT COALESCE(SUM(CASE
+            WHEN ct.type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN ct.amount
+            WHEN ct.type IN ('PAYMENT', 'ORDER_CANCELLED')
+              AND COALESCE(ct.classification, '') != 'Salary Deduction'
+              AND COALESCE(ct.payment_method, '') != 'Salary Deduction' THEN -ct.amount
+            ELSE 0
+          END), 0)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = r.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = r.month
+        ) as this_month_khata,
+        (
+          SELECT COALESCE(SUM(CASE
+            WHEN ct.type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN ct.amount
+            WHEN ct.type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -ct.amount
+            ELSE 0
+          END), 0)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = r.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) < r.month
+        ) as prev_month_remaining_khata,
+        (
+          SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
+            'created_at', ct.created_at,
+            'billing_month', ct.billing_month,
+            'type', ct.type,
+            'amount', ct.amount,
+            'payment_method', ct.payment_method,
+            'classification', ct.classification
+          ) ORDER BY ct.created_at), '[]'::json)
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = r.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = r.month
+        ) as khata_transactions,
+        (
+          SELECT SUM(ABS(ct.amount))
+          FROM credit_transactions ct
+          JOIN credit_customers linked_khata ON linked_khata.id = ct.credit_customer_id
+          WHERE linked_khata.employee_id = r.employee_id
+            AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = r.month
+            AND ct.type = 'PAYMENT'
+            AND (ct.classification = 'Salary Deduction' OR ct.payment_method = 'Salary Deduction')
+        ) as khata_transaction_deduction,
+        (cc.id IS NOT NULL) as is_khata_registered,
         COALESCE(r.status, 'Paid') as payment_status
       FROM employee_payroll_records r
       LEFT JOIN employees e ON e.id = r.employee_id
+      LEFT JOIN LATERAL (
+        SELECT id, balance, name
+        FROM credit_customers
+        WHERE employee_id = r.employee_id
+        ORDER BY id
+        LIMIT 1
+      ) cc ON TRUE
       WHERE ($1::text IS NULL OR r.month = $1)
         AND (r.status = 'Paid' OR COALESCE(r.paid_amount, 0) > 0)
       ORDER BY r.id DESC
@@ -1473,7 +1637,18 @@ router.get('/payment-history', authenticateToken, async (req, res) => {
         expected_hours: parseFloat(r.expected_hours || 0),
         actual_hours: parseFloat(r.actual_hours || 0),
         dynamic_adjustments: r.dynamic_adjustments || {},
-        last_month_balance: parseFloat(r.last_month_balance || 0)
+        last_month_balance: parseFloat(r.last_month_balance || 0),
+        absence_deductions: parseFloat(r.absence_deductions || 0),
+        is_khata_registered: !!r.khata_customer_id,
+        khata_customer_id: r.khata_customer_id || null,
+        khata_account_name: r.khata_account_name || r.employee_name || null,
+        khata_transaction_deduction: r.khata_transaction_deduction === null
+          ? null
+          : parseFloat(r.khata_transaction_deduction),
+        khata_transactions: Array.isArray(r.khata_transactions) ? r.khata_transactions : [],
+        this_month_khata: parseFloat(r.this_month_khata || 0),
+        prev_month_remaining_khata: parseFloat(r.prev_month_remaining_khata || 0),
+        khata_account_balance: parseFloat(r.khata_account_balance || 0)
       };
     });
 
@@ -3079,6 +3254,24 @@ function buildSalarySlipEscPos(emp, currentUser) {
 
   const baseSal = parseFloat(emp.base_salary || 0);
   const deductions = parseFloat(emp.deductions || 0);
+  const transactionKhataDeduction = Math.abs(parseFloat(emp.khata_transaction_deduction || 0));
+  const payrollKhataDeduction = Math.max(0, parseFloat(emp.khata_deduction || 0));
+  const khataDeduction = transactionKhataDeduction > 0
+    ? transactionKhataDeduction
+    : payrollKhataDeduction;
+  const hasKhataRegistrationFlag = emp.is_khata_registered !== undefined && emp.is_khata_registered !== null;
+  const isKhataRegistered = emp.is_khata_registered === true ||
+    emp.is_khata_registered === 'true' ||
+    emp.is_khata_registered === 1;
+  const hasKhataCustomer = emp.khata_customer_id !== undefined &&
+    emp.khata_customer_id !== null &&
+    String(emp.khata_customer_id) !== '0';
+  const hasKhataTransactions = Array.isArray(emp.khata_transactions) && emp.khata_transactions.length > 0;
+  const isKhataLinked = isKhataRegistered ||
+    hasKhataCustomer ||
+    hasKhataTransactions ||
+    transactionKhataDeduction > 0 ||
+    (!hasKhataRegistrationFlag && payrollKhataDeduction > 0);
   const payableSal = (emp.payable_salary !== undefined && emp.payable_salary !== null && emp.payable_salary !== '')
     ? parseFloat(emp.payable_salary)
     : Math.max(0, baseSal - deductions);
@@ -3142,7 +3335,9 @@ function buildSalarySlipEscPos(emp, currentUser) {
   const lateStr = lateMin > 0 ? `${lateMin}m` : '0m';
 
   t += BOLD_ON + 'ATTENDANCE SUMMARY' + BOLD_OFF + LF;
-  t += `P:${p}  A:${a}  L:${l}   H:${h}  OOT:${oot}  Late:${lateStr}` + LF;
+  t += `Present: ${p}  Absent: ${a}` + LF;
+  t += `Leave: ${l}  Holiday: ${h}` + LF;
+  t += `Overtime: ${oot}  Late: ${lateStr}` + LF;
 
   const reqH = emp.expected_hours !== undefined ? `${emp.expected_hours}h 00m` : '360h 00m';
   const workH = emp.total_working_hours !== undefined 
@@ -3178,6 +3373,10 @@ function buildSalarySlipEscPos(emp, currentUser) {
   const kafalat = parseFloat(emp.kafalat || 0);
   if (kafalat > 0) {
     t += rightAlign('Kafalat:', `SAR ${kafalat.toFixed(2)}`) + LF;
+  }
+  if (isKhataLinked) {
+    t += BOLD_ON + 'KHATA ACCOUNT DETAILS' + BOLD_OFF + LF;
+    t += rightAlign('Total Khata Deduction:', `-SAR ${khataDeduction.toFixed(2)}`) + LF;
   }
   const internet = parseFloat(emp.internet || 0);
   if (internet > 0) {

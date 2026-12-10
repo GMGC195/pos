@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../api';
-import { X, BookOpen, Calendar, ArrowUpRight, ArrowDownRight, CreditCard, RefreshCw } from 'lucide-react';
+import { X, BookOpen, Calendar, Printer, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { CURRENCY } from '../config';
 import { 
@@ -9,6 +9,10 @@ import {
   getSaudiPreviousMonthStr,
   formatMonthDisplay 
 } from '../utils/timezone';
+import {
+  buildKhataStatementHtml,
+  calculateKhataStatementTotals
+} from '../utils/khataStatement';
 
 export default function EmployeeKhataModal({
   isOpen,
@@ -18,9 +22,9 @@ export default function EmployeeKhataModal({
 }) {
   const [selectedMonth, setSelectedMonth] = useState('All');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [ledger, setLedger] = useState([]);
   const [openingBalance, setOpeningBalance] = useState(0);
-  const [summary, setSummary] = useState(null);
   const [resolvedCustomerId, setResolvedCustomerId] = useState(employee?.khata_customer_id || null);
 
   useEffect(() => {
@@ -37,6 +41,7 @@ export default function EmployeeKhataModal({
           }
         } catch (e) {
           console.error('Failed to lookup employee Khata customer:', e);
+          toast.error('Failed to resolve employee Khata account');
         }
       }
       if (active) {
@@ -47,6 +52,7 @@ export default function EmployeeKhataModal({
           loadLedger(m, cId);
         } else {
           setLoading(false);
+          setLoadError(false);
         }
       }
     };
@@ -58,6 +64,7 @@ export default function EmployeeKhataModal({
     const cId = cIdOverride || resolvedCustomerId;
     if (!cId) return;
     setLoading(true);
+    setLoadError(false);
     try {
       const params = { with_meta: 'true' };
       if (month && month !== 'All') {
@@ -69,14 +76,9 @@ export default function EmployeeKhataModal({
 
       setLedger(txs);
       setOpeningBalance(openBal);
-
-      // Also fetch monthly summary
-      const sumRes = await axios.get(`/api/credit/${cId}/monthly-summary`);
-      const sumData = Array.isArray(sumRes.data) ? sumRes.data : [];
-      const curSum = month !== 'All' ? sumData.find(s => (s.billing_month || s.month) === month) : null;
-      setSummary(curSum || null);
     } catch (err) {
       console.error('Error loading employee Khata ledger:', err);
+      setLoadError(true);
       toast.error('Failed to load Khata transaction history');
     } finally {
       setLoading(false);
@@ -88,14 +90,55 @@ export default function EmployeeKhataModal({
     loadLedger(newMonth, resolvedCustomerId);
   };
 
+  const liveBalance = employee?.khata_account_balance ?? employee?.khata_balance ?? 0;
+  const { periodActivity, periodClosingBalance, totalOutstanding } = useMemo(
+    () => calculateKhataStatementTotals(ledger, openingBalance, liveBalance),
+    [ledger, openingBalance, liveBalance]
+  );
+
   if (!isOpen || !employee) return null;
 
   const currentMonthKey = getSaudiCurrentMonthStr();
   const previousMonthKey = getSaudiPreviousMonthStr();
 
-  const totalDebits = ledger.reduce((sum, t) => sum + (['CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED'].includes(t.type) ? parseFloat(t.amount || 0) : 0), 0);
-  const totalCredits = ledger.reduce((sum, t) => sum + (['PAYMENT', 'ORDER_CANCELLED'].includes(t.type) ? parseFloat(t.amount || 0) : 0), 0);
-  const periodNet = Math.round((openingBalance + totalDebits - totalCredits) * 100) / 100;
+  const handlePrintStatement = () => {
+    if (loading || loadError || !resolvedCustomerId) {
+      toast.error('Khata account details are not ready to print');
+      return;
+    }
+
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      toast.error('Allow pop-ups to print the Khata statement');
+      return;
+    }
+
+    const monthLabel = selectedMonth === 'All' ? 'All Months' : formatMonthDisplay(selectedMonth);
+    const statementHtml = buildKhataStatementHtml({
+      employee,
+      monthLabel,
+      transactions: ledger,
+      openingBalance,
+      liveBalance,
+      currency: CURRENCY
+    });
+
+    printWindow.document.open();
+    printWindow.document.write(statementHtml);
+    printWindow.document.close();
+    const printAfterLayout = () => {
+      printWindow.focus();
+      printWindow.requestAnimationFrame(() => {
+        printWindow.requestAnimationFrame(() => printWindow.print());
+      });
+    };
+
+    if (printWindow.document.readyState === 'complete') {
+      printAfterLayout();
+    } else {
+      printWindow.addEventListener('load', printAfterLayout, { once: true });
+    }
+  };
 
   return (
     <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100000, padding: 16 }}>
@@ -125,7 +168,7 @@ export default function EmployeeKhataModal({
           <div style={{ background: '#fff7ed', padding: '10px 12px', borderRadius: 8, border: '1.5px solid #fed7aa' }}>
             <span style={{ fontSize: 10.5, fontWeight: 700, color: '#c2410c', textTransform: 'uppercase' }}>Current Live Balance</span>
             <div style={{ fontSize: 17, fontWeight: 900, color: '#ea580c', marginTop: 2 }}>
-              {CURRENCY} {parseFloat(employee.khata_balance || 0).toFixed(2)}
+              {CURRENCY} {totalOutstanding.toFixed(2)}
             </div>
             <span style={{ fontSize: 9.5, color: '#9a3412' }}>Overall outstanding debt</span>
           </div>
@@ -133,23 +176,25 @@ export default function EmployeeKhataModal({
           <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: 8, border: '1.5px solid #e2e8f0' }}>
             <span style={{ fontSize: 10.5, fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>Previous Month Remaining</span>
             <div style={{ fontSize: 17, fontWeight: 900, color: '#334155', marginTop: 2 }}>
-              {CURRENCY} {parseFloat(employee.prev_month_remaining_khata || 0).toFixed(2)}
+              {CURRENCY} {openingBalance.toFixed(2)}
             </div>
             <span style={{ fontSize: 9.5, color: '#64748b' }}>Carried forward unsettled</span>
           </div>
 
           <div style={{ background: '#f0fdf4', padding: '10px 12px', borderRadius: 8, border: '1.5px solid #bbf7d0' }}>
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>This Month Khata</span>
-            <div style={{ fontSize: 17, fontWeight: 900, color: '#16a34a', marginTop: 2 }}>
-              {CURRENCY} {parseFloat(employee.this_month_khata || 0).toFixed(2)}
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: '#15803d', textTransform: 'uppercase' }}>Selected Month Khata Activity</span>
+            <div style={{ fontSize: 17, fontWeight: 900, color: periodActivity > 0 ? '#dc2626' : '#16a34a', marginTop: 2 }}>
+              {periodActivity < 0 ? '-' : ''}{CURRENCY} {Math.abs(periodActivity).toFixed(2)}
             </div>
-            <span style={{ fontSize: 9.5, color: '#15803d' }}>Belonging to {formatMonthDisplay(initialMonth).slice(0, 8)}</span>
+            <span style={{ fontSize: 9.5, color: '#15803d' }}>
+              Belonging to {selectedMonth === 'All' ? 'All months' : formatMonthDisplay(selectedMonth)}
+            </span>
           </div>
 
           <div style={{ background: '#faf5ff', padding: '10px 12px', borderRadius: 8, border: '1.5px solid #e9d5ff' }}>
             <span style={{ fontSize: 10.5, fontWeight: 700, color: '#7e22ce', textTransform: 'uppercase' }}>Selected Period Net</span>
-            <div style={{ fontSize: 17, fontWeight: 900, color: periodNet > 0 ? '#dc2626' : periodNet < 0 ? '#16a34a' : '#7e22ce', marginTop: 2 }}>
-              {CURRENCY} {Math.abs(periodNet).toFixed(2)} {periodNet > 0 ? '(Due)' : periodNet < 0 ? '(Adv)' : ''}
+            <div style={{ fontSize: 17, fontWeight: 900, color: periodClosingBalance > 0 ? '#dc2626' : periodClosingBalance < 0 ? '#16a34a' : '#7e22ce', marginTop: 2 }}>
+              {CURRENCY} {Math.abs(periodClosingBalance).toFixed(2)} {periodClosingBalance > 0 ? '(Due)' : periodClosingBalance < 0 ? '(Adv)' : ''}
             </div>
             <span style={{ fontSize: 9.5, color: '#9333ea' }}>Opening + Debits - Credits</span>
           </div>
@@ -189,6 +234,18 @@ export default function EmployeeKhataModal({
             <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-muted)', fontSize: 13 }}>
               <RefreshCw size={20} className="spin" style={{ marginBottom: 8 }} />
               <div>Loading Khata records...</div>
+            </div>
+          ) : loadError ? (
+            <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-muted)', fontSize: 13 }}>
+              <div>Khata records could not be loaded.</div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => loadLedger(selectedMonth, resolvedCustomerId)}
+                style={{ marginTop: 10, padding: '6px 12px' }}
+              >
+                Retry
+              </button>
             </div>
           ) : ledger.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-muted)', fontSize: 13 }}>
@@ -284,7 +341,19 @@ export default function EmployeeKhataModal({
         </div>
 
         {/* Modal Footer */}
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+          <span style={{ marginRight: 'auto', fontSize: 11, color: 'var(--text-muted)' }}>
+            80 mm receipt layout with complete transaction and order details.
+          </span>
+          <button
+            className="btn btn-primary"
+            onClick={handlePrintStatement}
+            disabled={loading || loadError || !resolvedCustomerId}
+            style={{ padding: '8px 18px', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 7 }}
+          >
+            <Printer size={16} />
+            Print 80 mm Statement
+          </button>
           <button className="btn btn-secondary" onClick={onClose} style={{ padding: '8px 18px', fontWeight: 600 }}>
             Close
           </button>

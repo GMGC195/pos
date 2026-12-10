@@ -1,3 +1,5 @@
+import { getSalarySlipExtras } from './salarySlipBreakdown';
+
 function sanitizeThermalText(str) {
   if (!str) return '';
   return String(str)
@@ -118,6 +120,10 @@ export const printSalarySlipViaRawBT = (emp) => {
 
   const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
   const cleanStr = (s, fallback = '') => (!s || s === 'undefined' || s === 'null') ? fallback : String(s).trim();
+
+  // Khata / carry-forward figures - same source as the HTML slip so every
+  // printer surface shows identical numbers.
+  const slipExtras = getSalarySlipExtras({ slip: emp, netSalary, totalPaid });
   const targetMonth = cleanStr(emp?.month || emp?.pay_period, 'Current');
 
   let rawBranch = cleanStr(emp.branch || emp.employee_branch, 'B1');
@@ -160,6 +166,11 @@ export const printSalarySlipViaRawBT = (emp) => {
     receiptText += rightAlign("Advance Deduct:", `SAR ${advDeduct.toFixed(2)}`) + crlf;
   }
 
+  if (slipExtras.isKhataLinked) {
+    receiptText += "KHATA ACCOUNT DETAILS" + crlf;
+    receiptText += rightAlign("Total Khata Deduction:", `-SAR ${slipExtras.khataDeduction.toFixed(2)}`) + crlf;
+  }
+
   receiptText += "--------------------------------" + crlf;
   receiptText += esc + '!' + '\x10';
   receiptText += rightAlign("NET PAYABLE:", `SAR ${netSalary.toFixed(2)}`) + crlf;
@@ -185,15 +196,22 @@ export const printSalarySlipViaRawBT = (emp) => {
     receiptText += "CUMULATIVE SALARY SUMMARY" + crlf;
     receiptText += rightAlign("Previous Paid:", `SAR ${prevPaid.toFixed(2)}`) + crlf;
     receiptText += rightAlign("Total Paid to Date:", `SAR ${totalPaid.toFixed(2)}`) + crlf;
-    receiptText += rightAlign("Remaining Salary:", `SAR ${Math.max(0, remaining).toFixed(2)}`) + crlf;
+    receiptText += rightAlign("Remaining Payable:", `SAR ${slipExtras.remainingPayableDisplay.toFixed(2)}`) + crlf;
     receiptText += rightAlign("Status:", totalPaid >= netSalary ? "PAID" : "PARTIAL") + crlf;
   } else {
     receiptText += rightAlign("Total Paid:", `SAR ${totalPaid.toFixed(2)}`) + crlf;
     if (cashPaid > 0) receiptText += rightAlign("Cash Paid:", `SAR ${cashPaid.toFixed(2)}`) + crlf;
     if (bankPaid > 0) receiptText += rightAlign("Bank Paid:", `SAR ${bankPaid.toFixed(2)}`) + crlf;
-    receiptText += rightAlign("Remaining:", `SAR ${Math.max(0, remaining).toFixed(2)}`) + crlf;
+    receiptText += rightAlign("Remaining Payable:", `SAR ${slipExtras.remainingPayableDisplay.toFixed(2)}`) + crlf;
     receiptText += rightAlign("Status:", totalPaid >= netSalary ? "PAID" : "PARTIAL") + crlf;
   }
+  receiptText += "--------------------------------" + crlf;
+
+  // Carry forward summary - each amount on its own labelled line
+  receiptText += "CARRY FORWARD SUMMARY" + crlf;
+  receiptText += rightAlign("Prev Month CF:", `SAR ${slipExtras.previousCarryForward.toFixed(2)}`) + crlf;
+  receiptText += rightAlign("Remaining Payable:", `SAR ${slipExtras.remainingPayableDisplay.toFixed(2)}`) + crlf;
+  receiptText += rightAlign("Carried to Next:", `SAR ${slipExtras.currentCarryForward.toFixed(2)}`) + crlf;
   receiptText += "--------------------------------" + crlf;
 
   receiptText += crlf + "Sign: __________________________" + crlf;

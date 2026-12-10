@@ -17,6 +17,13 @@ import EditAttendanceModal from '../components/EditAttendanceModal'
 import EmployeeKhataModal from '../components/EmployeeKhataModal'
 import { getSaudiCurrentMonthStr, getSaudiPreviousMonthStr, formatSaudiDateTime, formatMonthDisplay } from '../utils/timezone'
 import { printSalarySlipViaRawBT } from '../utils/rawbtPrinter'
+import {
+  SALARY_SLIP_LAYOUT_CSS,
+  getSalarySlipExtras,
+  buildAttendanceSummaryHtml,
+  buildKhataDetailsHtml,
+  buildCarryForwardSummaryHtml
+} from '../utils/salarySlipBreakdown'
 
 const confirmAction = (message, onConfirm, confirmText = 'Confirm') => {
   toast((t) => (
@@ -1527,6 +1534,9 @@ export default function Payroll() {
     const totalAdj = calculateTotalAdjustments(emp);
     const deductions = parseFloat(emp.deductions || 0);
 
+    // Khata / carry-forward figures derived from the real payroll & Khata records
+    const slipExtras = getSalarySlipExtras({ slip: emp, netSalary, totalPaid });
+
     // Overtime & Only Overtime (OOT) calculations
     const onlyOtDays = parseInt(emp.only_overtime_days || 0);
     const onlyOtHours = parseFloat(emp.only_overtime_hours || 0);
@@ -1576,26 +1586,6 @@ export default function Payroll() {
         <meta charset="utf-8" />
         <title>Salary Slip - ${emp.name} - ${monthFormatted}</title>
         <style>
-          @page {
-            size: 80mm auto;
-            margin: 0 !important;
-          }
-          @media print {
-            html, body {
-              width: 100% !important;
-              max-width: 68mm !important;
-              margin: 0 !important;
-              padding: 0 1mm !important;
-              background: #fff !important;
-              -webkit-print-color-adjust: exact !important;
-              print-color-adjust: exact !important;
-            }
-            * {
-              page-break-inside: avoid;
-              break-inside: avoid;
-              box-sizing: border-box !important;
-            }
-          }
           * {
             box-sizing: border-box;
             margin: 0;
@@ -1654,11 +1644,13 @@ export default function Payroll() {
             padding-right: 1mm;
             box-sizing: border-box;
           }
+          ${SALARY_SLIP_LAYOUT_CSS}
         </style>
       </head>
       <body>
+        <div class="salary-slip">
         <div class="center">
-          <div class="bold" style="font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.5px;">EMPLOYEE SALARY SLIP</div>
+          <div class="bold slip-title" style="font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.5px;">EMPLOYEE SALARY SLIP</div>
           <div style="font-size: 10px; margin-top: 2px;">Printed: ${printDate}</div>
         </div>
 
@@ -1684,10 +1676,14 @@ export default function Payroll() {
         <div class="divider-dashed"></div>
 
         <div class="bold" style="font-size: 10.5px; text-transform: uppercase;">ATTENDANCE SUMMARY</div>
-        <div class="row" style="font-size: 10.5px;">
-          <span>P:${emp.presents || 0}  A:${emp.absents || 0}  L:${emp.leaves || 0}</span>
-          <span class="right">H:${emp.holidays || 0}  OOT:${onlyOtDays}  Late:${emp.late_days || 0}</span>
-        </div>
+        ${buildAttendanceSummaryHtml({
+          presents: emp.presents,
+          absents: emp.absents,
+          leaves: emp.leaves,
+          holidays: emp.holidays,
+          overtime: onlyOtDays,
+          late: emp.late_days
+        })}
         <div class="row" style="font-size: 10.5px;">
           <span>Required Duty:</span>
           <span class="right">${(() => {
@@ -1708,12 +1704,12 @@ export default function Payroll() {
               <span class="right">+${formatDuration(Math.round(simpleOtHours * 60))}</span>
             </div>
             <div class="row" style="font-size: 10px;">
-              <span>Only Overtime (OOT):</span>
+              <span>Only Overtime:</span>
               <span class="right">${onlyOtDays > 0 ? `${onlyOtDays}d ` : ''}(+${formatDuration(Math.round(onlyOtHours * 60))})</span>
             </div>
           ` : onlyOtHours > 0 ? `
             <div class="row" style="font-size: 10px;">
-              <span>Only Overtime (OOT):</span>
+              <span>Only Overtime:</span>
               <span class="right">${onlyOtDays > 0 ? `${onlyOtDays}d ` : ''}(+${formatDuration(Math.round(onlyOtHours * 60))})</span>
             </div>
           ` : simpleOtHours > 0 ? `
@@ -1743,7 +1739,7 @@ export default function Payroll() {
         </div>
         ${lastMonthBal > 0 ? `
           <div class="row">
-            <span>Prev M. Remaining</span>
+            <span>Prev Month Carry Forward</span>
             <span class="right">+${CURRENCY} ${lastMonthBal.toFixed(2)}</span>
           </div>
         ` : ''}
@@ -1811,6 +1807,7 @@ export default function Payroll() {
             <span class="right">-${CURRENCY} ${Math.abs(otherAdj).toFixed(2)}</span>
           </div>
         ` : ''}
+        ${buildKhataDetailsHtml(slipExtras, CURRENCY)}
 
         <div class="divider-solid"></div>
 
@@ -1826,6 +1823,8 @@ export default function Payroll() {
           <span>NET PAYABLE SALARY:</span>
           <span class="right">${CURRENCY} ${netSalary.toFixed(2)}</span>
         </div>
+
+        ${buildCarryForwardSummaryHtml(slipExtras, CURRENCY)}
 
         <div class="divider-double"></div>
 
@@ -1858,8 +1857,8 @@ export default function Payroll() {
             <span class="right bold">${CURRENCY} ${totalPaid.toFixed(2)}</span>
           </div>
           <div class="row bold" style="font-size: 12px; border-top: 1px dashed #000; padding-top: 2px; margin-top: 2px;">
-            <span>REMAINING SALARY:</span>
-            <span class="right">${CURRENCY} ${remaining.toFixed(2)}</span>
+            <span>REMAINING PAYABLE:</span>
+            <span class="right">${CURRENCY} ${slipExtras.remainingPayableDisplay.toFixed(2)}</span>
           </div>
           <div class="row" style="font-size: 10px; margin-top: 1px;">
             <span>Payment Status:</span>
@@ -1880,8 +1879,8 @@ export default function Payroll() {
             <span class="right">${CURRENCY} ${totalPaid.toFixed(2)}</span>
           </div>
           <div class="row bold" style="font-size: 12px; margin-top: 2px;">
-            <span>REMAINING SALARY:</span>
-            <span class="right">${CURRENCY} ${remaining.toFixed(2)}</span>
+            <span>REMAINING PAYABLE:</span>
+            <span class="right">${CURRENCY} ${slipExtras.remainingPayableDisplay.toFixed(2)}</span>
           </div>
           <div class="row" style="font-size: 10px; margin-top: 1px;">
             <span>Payment Status:</span>
@@ -1935,16 +1934,16 @@ export default function Payroll() {
         <div class="center bold" style="margin-top: 15px; font-size: 11px; letter-spacing: 0.5px;">
           Thank You
         </div>
+        </div>
       </body>
       </html>
     `;
 
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
+    iframe.style.left = '-10000px';
+    iframe.style.top = '0';
+    iframe.style.width = '80mm';
     iframe.style.border = '0';
     document.body.appendChild(iframe);
 
@@ -2053,7 +2052,8 @@ export default function Payroll() {
     const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
     const netSalary = parseFloat(emp.net_salary || 0);
     const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
-    const khataDeduct = parseFloat(emp.khata_balance || emp.khata_balance_net || 0);
+    const khataExtras = getSalarySlipExtras({ slip: emp, netSalary, totalPaid });
+    const khataDeduct = khataExtras.isKhataLinked ? khataExtras.khataDeduction : 0;
     const otHours = parseFloat(emp.overtime_hours || 0);
     const otPay = parseFloat(emp.overtime_pay || 0);
     const bonus = parseFloat(emp.bonus || 0);
@@ -2135,6 +2135,26 @@ export default function Payroll() {
           .info-val {
             font-weight: 800;
             color: #0f172a;
+          }
+          .info-item.attendance-info {
+            grid-column: 1 / -1;
+            display: block;
+          }
+          .attendance-info .info-label {
+            display: block;
+            margin-bottom: 6px;
+          }
+          .attendance-info .attendance-summary {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 6px 12px;
+            font-size: 12px;
+            line-height: 1.4;
+            page-break-inside: avoid;
+            break-inside: avoid;
+          }
+          .attendance-info .attendance-summary-item {
+            white-space: nowrap;
           }
           .tables-row {
             display: grid;
@@ -2254,9 +2274,16 @@ export default function Payroll() {
             <span class="info-label">Worked Duty Hours:</span>
             <span class="info-val">${emp.duty_hours || emp.worked_hours || 0} hrs</span>
           </div>
-          <div class="info-item">
-            <span class="info-label">Attendance:</span>
-            <span class="info-val">P: ${emp.presents || 0} | A: ${emp.absents || 0} | L: ${emp.leaves || 0}</span>
+          <div class="info-item attendance-info">
+            <span class="info-label">Attendance Summary:</span>
+            ${buildAttendanceSummaryHtml({
+              presents: emp.presents,
+              absents: emp.absents,
+              leaves: emp.leaves,
+              holidays: emp.holidays,
+              overtime: emp.only_overtime_days,
+              late: emp.late_days
+            })}
           </div>
         </div>
 
@@ -2310,7 +2337,9 @@ export default function Payroll() {
                   <td class="text-right">${deductions.toFixed(2)}</td>
                 </tr>
                 ${kafalat > 0 ? `<tr><td>Kafalat Deduction</td><td class="text-right">${kafalat.toFixed(2)}</td></tr>` : ''}
-                ${khataDeduct > 0 ? `<tr><td>Khata Dues Deducted</td><td class="text-right">${khataDeduct.toFixed(2)}</td></tr>` : ''}
+                ${khataExtras.isKhataLinked ? `
+                  <tr><td>Total Khata Deduction</td><td class="text-right">-${khataDeduct.toFixed(2)}</td></tr>
+                ` : ''}
                 <tr class="highlight-row">
                   <td>Total Deductions</td>
                   <td class="text-right">${totalDeductions.toFixed(2)}</td>

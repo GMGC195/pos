@@ -419,6 +419,134 @@ router.get('/', async (req, res) => {
   }
 });
 
+router.get('/export/accounts', async (req, res) => {
+  const accountType = String(req.query.accountType || 'all').toLowerCase();
+  const allowedAccountTypes = new Set(['all', 'employees', 'customers', 'company']);
+  if (!allowedAccountTypes.has(accountType)) {
+    return res.status(400).json({ error: 'Invalid account type for Khata export.' });
+  }
+
+  const userRole = req.user?.role?.trim().toLowerCase();
+  const userBranch = req.user?.branch;
+  const params = [];
+  const whereClauses = [];
+
+  if (accountType === 'employees') {
+    whereClauses.push("(cc.category = 'Employee' OR cc.employee_id IS NOT NULL)");
+    whereClauses.push("cc.category IS DISTINCT FROM 'Company'");
+  } else if (accountType === 'customers') {
+    whereClauses.push("(cc.category IS NULL OR cc.category NOT IN ('Employee', 'Company'))");
+    whereClauses.push('cc.employee_id IS NULL');
+  } else if (accountType === 'company') {
+    whereClauses.push("cc.category = 'Company'");
+  }
+
+  const isAdmin = userRole === 'admin' || userRole === 'developer';
+  const isManagement = userRole === 'management';
+  if (!isAdmin && (!isManagement || (userBranch && userBranch !== 'All'))) {
+    const assignedBranch = userBranch ? userBranch.split(',')[0].trim() : '';
+    if (!assignedBranch) {
+      whereClauses.push('FALSE');
+    } else {
+      const branchNumber = assignedBranch.match(/\d+/);
+      const branchOptions = branchNumber
+        ? [assignedBranch, `Branch ${branchNumber[0]}`, `Restaurant ${branchNumber[0]}`, `B${branchNumber[0]}`]
+        : [assignedBranch];
+      params.push(branchOptions);
+      whereClauses.push(`
+        EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(
+            CASE
+              WHEN jsonb_typeof(cc.available_branches) = 'array' THEN cc.available_branches
+              ELSE '[]'::jsonb
+            END
+          ) AS account_branch(value)
+          WHERE account_branch.value = ANY($${params.length}::text[])
+        )
+      `);
+    }
+  }
+
+  try {
+    const accountsResult = await pool.query(`
+      SELECT
+        cc.id,
+        cc.name,
+        cc.company_name,
+        cc.category,
+        cc.employee_id,
+        cc.balance,
+        CASE
+          WHEN cc.category = 'Company'
+            THEN COALESCE(NULLIF(BTRIM(cc.company_name), ''), cc.name)
+          WHEN cc.category = 'Employee' OR cc.employee_id IS NOT NULL
+            THEN COALESCE(NULLIF(emp.name, ''), cc.name)
+          ELSE cc.name
+        END AS account_holder_name,
+        CASE
+          WHEN cc.category = 'Company' THEN 'Company'
+          WHEN cc.category = 'Employee' OR cc.employee_id IS NOT NULL THEN 'Employee'
+          ELSE 'Customer'
+        END AS account_type,
+        COALESCE(ledger.transactions, '[]'::jsonb) AS transactions
+      FROM credit_customers cc
+      LEFT JOIN employees emp ON emp.id = cc.employee_id
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'credit_customer_id', ct.credit_customer_id,
+            'id', ct.id,
+            'created_at', ct.created_at,
+            'billing_month', COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')),
+            'type', ct.type,
+            'amount', ct.amount,
+            'comments', ct.comments,
+            'classification', ct.classification,
+            'payment_method', ct.payment_method,
+            'order_id', ct.order_id,
+            'linked_order_id', o.id,
+            'slip_number', o.slip_number,
+            'linked_order_created_at', o.created_at,
+            'linked_order_reference_id', o.client_order_id,
+            'linked_order_subtotal', o.subtotal,
+            'linked_order_tax', o.tax,
+            'linked_order_discount', o.discount,
+            'linked_order_grand_total', o.grand_total,
+            'order_type', o.order_type,
+            'order_status', o.status,
+            'order_items', COALESCE((
+              SELECT jsonb_agg(
+                jsonb_build_object(
+                  'item_name', oi.item_name,
+                  'qty', oi.qty,
+                  'unit_price', oi.unit_price,
+                  'line_total', COALESCE(oi.qty, 0) * COALESCE(oi.unit_price, 0),
+                  'description', COALESCE(cat.name, '')
+                ) ORDER BY oi.id
+              )
+              FROM order_items oi
+              LEFT JOIN items i ON oi.item_id = i.id
+              LEFT JOIN categories cat ON i.category_id = cat.id
+              WHERE oi.order_id = ct.order_id
+            ), '[]'::jsonb)
+          ) ORDER BY ct.created_at ASC, ct.id ASC
+        ) AS transactions
+        FROM credit_transactions ct
+        LEFT JOIN orders o ON o.id = ct.order_id
+        WHERE ct.credit_customer_id = cc.id
+      ) ledger ON TRUE
+      ${whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : ''}
+      ORDER BY account_holder_name ASC, cc.id ASC
+    `, params);
+
+    res.json(accountsResult.rows);
+  } catch (error) {
+    console.error('Error exporting all Khata accounts:', error);
+    res.status(500).json({ error: 'Failed to fetch complete Khata export data.' });
+  }
+});
+
 // Add a new credit customer
 router.post('/', async (req, res) => {
   const userRole = req.user?.role?.trim().toLowerCase();
@@ -735,7 +863,14 @@ router.get('/:id/ledger', async (req, res) => {
       SELECT 
         ct.*,
         COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) AS effective_billing_month,
+        o.id AS linked_order_id,
         o.slip_number,
+        o.created_at AS linked_order_created_at,
+        o.client_order_id AS linked_order_reference_id,
+        o.subtotal AS linked_order_subtotal,
+        o.tax AS linked_order_tax,
+        o.discount AS linked_order_discount,
+        o.grand_total AS linked_order_grand_total,
         o.order_type,
         o.status AS order_status,
         (
@@ -744,6 +879,7 @@ router.get('/:id/ledger', async (req, res) => {
               'item_name', oi.item_name,
               'qty', oi.qty,
               'unit_price', oi.unit_price,
+              'line_total', COALESCE(oi.qty, 0) * COALESCE(oi.unit_price, 0),
               'description', COALESCE(cat.name, '')
             )
           )
@@ -792,8 +928,7 @@ router.get('/:id/ledger', async (req, res) => {
       params.push(month);
       query += ` AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = $${params.length}`;
 
-      // Calculate opening balance before this month begins
-      const monthStart = `${month}-01 00:00:00`;
+      // Respect billing-month allocation, which may differ from created_at.
       const openBalRes = await pool.query(`
         SELECT COALESCE(SUM(
           CASE 
@@ -805,8 +940,9 @@ router.get('/:id/ledger', async (req, res) => {
           END
         ), 0) AS opening_balance
         FROM credit_transactions
-        WHERE credit_customer_id = $1 AND created_at < $2
-      `, [id, monthStart]);
+        WHERE credit_customer_id = $1
+          AND COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $2
+      `, [id, month]);
       openingBalance = parseFloat(openBalRes.rows[0]?.opening_balance || 0);
     }
 

@@ -23,6 +23,13 @@ import { useAuth } from '../contexts/AuthContext';
 import { getSaudiPreviousMonthStr, formatMonthDisplay } from '../utils/timezone';
 import toast from 'react-hot-toast';
 import { printSalarySlipViaRawBT } from '../utils/rawbtPrinter';
+import {
+  SALARY_SLIP_LAYOUT_CSS,
+  getSalarySlipExtras,
+  buildAttendanceSummaryHtml,
+  buildKhataDetailsHtml,
+  buildCarryForwardSummaryHtml
+} from '../utils/salarySlipBreakdown';
 
 const CURRENCY = 'SAR';
 
@@ -222,7 +229,15 @@ export default function SalaryPayDashboard() {
     const internet = parseFloat(slip.internet || 0);
     const kafalat = parseFloat(slip.kafalat || 0);
     const otherAdj = parseFloat(slip.other_adjustments || 0);
-    const deductions = parseFloat(slip.deduction_amount !== undefined ? slip.deduction_amount : (slip.deductions || 0));
+    // Absence cuts only - Khata is billed separately below so the two are never mixed.
+    const deductions = parseFloat(
+      slip.absence_deductions !== undefined && slip.absence_deductions !== null
+        ? slip.absence_deductions
+        : (slip.deductions || 0)
+    );
+
+    // Khata / carry-forward figures come straight from the payroll & Khata records.
+    const slipExtras = getSalarySlipExtras({ slip, netSalary, totalPaid });
 
     const presents = parseInt(slip.presents || 0);
     const absents = parseInt(slip.absents || 0);
@@ -291,26 +306,6 @@ export default function SalaryPayDashboard() {
         <meta charset="utf-8" />
         <title>Salary Slip - ${empName} (${monthFormatted})</title>
         <style>
-          @page {
-            size: 80mm auto;
-            margin: 0 !important;
-          }
-          @media print {
-            html, body {
-              width: 100% !important;
-              max-width: 68mm !important;
-              margin: 0 !important;
-              padding: 0 1mm !important;
-              background: #fff !important;
-              -webkit-print-color-adjust: exact !important;
-              print-color-adjust: exact !important;
-            }
-            * {
-              page-break-inside: avoid;
-              break-inside: avoid;
-              box-sizing: border-box !important;
-            }
-          }
           * {
             box-sizing: border-box;
             margin: 0;
@@ -369,11 +364,13 @@ export default function SalaryPayDashboard() {
             padding-right: 1mm;
             box-sizing: border-box;
           }
+          ${SALARY_SLIP_LAYOUT_CSS}
         </style>
       </head>
       <body>
+        <div class="salary-slip">
         <div class="center">
-          <div class="bold" style="font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.5px;">EMPLOYEE SALARY SLIP</div>
+          <div class="bold slip-title" style="font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.5px;">EMPLOYEE SALARY SLIP</div>
           <div style="font-size: 10px; font-weight: 500; margin-top: 2px;">Printed: ${printDate}</div>
         </div>
 
@@ -399,10 +396,14 @@ export default function SalaryPayDashboard() {
         <div class="divider-dashed"></div>
 
         <div class="bold" style="font-size: 10.5px; text-transform: uppercase;">ATTENDANCE SUMMARY</div>
-        <div class="row" style="font-size: 10.5px;">
-          <span>P:${presents}  A:${absents}  L:${leaves}</span>
-          <span class="right">H:${holidays}  OOT:${onlyOtDays}  Late:${lateDays}</span>
-        </div>
+        ${buildAttendanceSummaryHtml({
+          presents,
+          absents,
+          leaves,
+          holidays,
+          overtime: onlyOtDays,
+          late: lateDays
+        })}
         <div class="row" style="font-size: 10.5px;">
           <span>Required Duty:</span>
           <span class="right">${reqDutyStr}</span>
@@ -433,7 +434,7 @@ export default function SalaryPayDashboard() {
         </div>
         ${lastMonthBal > 0 ? `
           <div class="row">
-            <span>Prev M. Remaining</span>
+            <span>Prev Month Carry Forward</span>
             <span class="right">+${CURRENCY} ${lastMonthBal.toFixed(2)}</span>
           </div>
         ` : ''}
@@ -495,6 +496,7 @@ export default function SalaryPayDashboard() {
             <span class="right">-${CURRENCY} ${d.amount.toFixed(2)}</span>
           </div>
         `).join('')}
+        ${buildKhataDetailsHtml(slipExtras, CURRENCY)}
 
         <div class="divider-solid"></div>
 
@@ -506,6 +508,8 @@ export default function SalaryPayDashboard() {
           <span>NET PAYABLE SALARY:</span>
           <span class="right">${CURRENCY} ${netSalary.toFixed(2)}</span>
         </div>
+
+        ${buildCarryForwardSummaryHtml(slipExtras, CURRENCY)}
 
         <div class="divider-double"></div>
 
@@ -538,8 +542,8 @@ export default function SalaryPayDashboard() {
             <span class="right bold">${CURRENCY} ${totalPaid.toFixed(2)}</span>
           </div>
           <div class="row bold" style="font-size: 12px; border-top: 1px dashed #000; padding-top: 2px; margin-top: 2px;">
-            <span>REMAINING SALARY:</span>
-            <span class="right">${CURRENCY} ${remaining.toFixed(2)}</span>
+            <span>REMAINING PAYABLE:</span>
+            <span class="right">${CURRENCY} ${slipExtras.remainingPayableDisplay.toFixed(2)}</span>
           </div>
           <div class="row" style="font-size: 10px; margin-top: 1px;">
             <span>Payment Status:</span>
@@ -563,10 +567,10 @@ export default function SalaryPayDashboard() {
               <span class="right">${CURRENCY} ${parseFloat(slip.bank_paid).toFixed(2)}</span>
             </div>
           ` : ''}
-          ${remaining !== 0 ? `
+          ${slipExtras.remainingPayableDisplay > 0 ? `
             <div class="row bold" style="font-size: 11.5px; margin-top: 2px;">
-              <span>REMAINING SALARY:</span>
-              <span class="right">${CURRENCY} ${remaining.toFixed(2)}</span>
+              <span>REMAINING PAYABLE:</span>
+              <span class="right">${CURRENCY} ${slipExtras.remainingPayableDisplay.toFixed(2)}</span>
             </div>
           ` : ''}
           <div class="row" style="font-size: 10px; margin-top: 1px;">
@@ -604,6 +608,7 @@ export default function SalaryPayDashboard() {
 
         <div class="center bold" style="margin-top: 12px; font-size: 10.5px; letter-spacing: 0.5px;">
           Thank You
+        </div>
         </div>
       </body>
       </html>
@@ -663,10 +668,9 @@ export default function SalaryPayDashboard() {
     const htmlContent = generateSlipHtml(slip);
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
+    iframe.style.left = '-10000px';
+    iframe.style.top = '0';
+    iframe.style.width = '80mm';
     iframe.style.border = '0';
     document.body.appendChild(iframe);
 
