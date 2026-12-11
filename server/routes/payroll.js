@@ -5,6 +5,117 @@ const Pusher = require('pusher');
 const pool = require('../db');
 const { authenticateToken, isAdmin } = require('../middleware/auth');
 const { clampBreakLogsToDutyWindow } = require('../utils/attendanceHelper');
+const { computeTotalExpense } = require('../utils/totalExpense');
+const {
+  adjustmentAddAction,
+  adjustmentInfo,
+  adjustmentName,
+  salarySnapshot,
+  diffRows,
+  money
+} = require('../utils/salaryLog');
+
+// remaining_amount on a recurring loan shrinks with every Paid month, so the amount actually
+// handed over is kept in principal_amount; Total Expense counts it in the loan's start month.
+let principalColumnReady = null;
+function ensureRecurringPrincipalColumn() {
+  if (!principalColumnReady) {
+    principalColumnReady = (async () => {
+      await pool.query('ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS principal_amount NUMERIC(10, 2)');
+      await pool.query('ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS continued_from INTEGER');
+      // Backfill rows created before the column existed: each Paid month since the start
+      // recovered one fixed installment. Fully recovered rows (remaining 0) are left NULL
+      // because the months paid after they reached zero cannot be told apart.
+      await pool.query(`
+        UPDATE employee_recurring_adjustments r
+        SET principal_amount = r.remaining_amount + r.amount * (
+          SELECT COUNT(*) FROM employee_payroll_records p
+          WHERE p.employee_id = r.employee_id
+            AND p.status = 'Paid'
+            AND p.month >= TO_CHAR(COALESCE(r.start_date, r.created_at::date), 'YYYY-MM')
+        )
+        WHERE r.principal_amount IS NULL
+          AND r.remaining_amount IS NOT NULL
+          AND r.remaining_amount > 0
+          AND r.action_type = 'Deduct'
+          AND COALESCE(r.amount_type, 'Fixed') = 'Fixed'
+      `);
+    })().catch(err => {
+      principalColumnReady = null;
+      throw err;
+    });
+  }
+  return principalColumnReady;
+}
+
+const isValidMonth = (m) => typeof m === 'string' && /^\d{4}-\d{2}$/.test(m);
+
+// A recurring adjustment is one row that applies to every month from start_date to end_date.
+// Changing that row in place would rewrite earlier months, so a change made while viewing a
+// later month closes the row at the end of the previous month and continues it in a new row
+// from `month`. Earlier months keep the exact values they had.
+async function loadRecurringForChange(db, id) {
+  const res = await db.query(
+    `SELECT *, TO_CHAR(COALESCE(start_date, created_at::date), 'YYYY-MM') AS start_month
+     FROM employee_recurring_adjustments WHERE id = $1 FOR UPDATE`,
+    [id]
+  );
+  return res.rows[0] || null;
+}
+
+async function updateRecurringFromMonth(db, id, month, changes) {
+  const adj = await loadRecurringForChange(db, id);
+  if (!adj) return null;
+  const next = { ...adj, ...changes };
+
+  if (!isValidMonth(month) || adj.start_month >= month) {
+    // The row starts in this month (or later): no earlier month uses it, edit in place.
+    const res = await db.query(
+      `UPDATE employee_recurring_adjustments
+       SET custom_label = $1, amount = $2, action_type = $3, remaining_amount = $4, notes = $5,
+           principal_amount = CASE
+             WHEN continued_from IS NOT NULL THEN NULL
+             WHEN $4::numeric IS NULL THEN NULL
+             WHEN remaining_amount IS NULL THEN $4::numeric
+             WHEN principal_amount IS NOT NULL THEN principal_amount + ($4::numeric - remaining_amount)
+             ELSE principal_amount
+           END
+       WHERE id = $6 RETURNING *`,
+      [next.custom_label, next.amount, next.action_type, next.remaining_amount, next.notes, id]
+    );
+    return res.rows[0];
+  }
+
+  await db.query(
+    `UPDATE employee_recurring_adjustments SET end_date = ($1 || '-01')::date - 1 WHERE id = $2`,
+    [month, id]
+  );
+  const res = await db.query(
+    `INSERT INTO employee_recurring_adjustments
+       (employee_id, type, custom_label, amount, amount_type, action_type, remaining_amount,
+        principal_amount, continued_from, start_date, end_date, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, ($9 || '-01')::date, $10, $11)
+     RETURNING *`,
+    [adj.employee_id, adj.type, next.custom_label, next.amount, adj.amount_type || 'Fixed', next.action_type,
+     next.remaining_amount, adj.id, month, adj.end_date, next.notes]
+  );
+  return res.rows[0];
+}
+
+async function removeRecurringFromMonth(db, id, month) {
+  const adj = await loadRecurringForChange(db, id);
+  if (!adj) return null;
+  if (!isValidMonth(month) || adj.start_month >= month) {
+    await db.query('DELETE FROM employee_recurring_adjustments WHERE id = $1', [id]);
+    return { ...adj, removed: true };
+  }
+  // Used by earlier months: stop it from `month` onward instead of erasing its history.
+  const res = await db.query(
+    `UPDATE employee_recurring_adjustments SET end_date = ($1 || '-01')::date - 1 WHERE id = $2 RETURNING *`,
+    [month, id]
+  );
+  return { ...res.rows[0], removed: false };
+}
 
 // Initialize Pusher for Cloud Printing
 let pusher = null;
@@ -37,9 +148,38 @@ const getKsaCurrentMonthStr = () => {
   return `${year}-${month}`;
 };
 
+// The authenticated user behind a request; operations with no user are SYSTEM.
+function actorOf(req) {
+  const u = req && req.user;
+  if (!u) return 'SYSTEM';
+  return u.username || u.name || u.email || (u.id ? `User #${u.id}` : 'SYSTEM');
+}
+
+let salaryLogColumnsReady = null;
+function ensureSalaryLogColumns() {
+  if (!salaryLogColumnsReady) {
+    salaryLogColumnsReady = pool.query(`
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS details JSONB;
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS previous_amount NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS new_amount NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS difference NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS performed_by_id INTEGER;
+      CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month_created ON salary_audit_logs(month, created_at DESC);
+    `).catch(err => {
+      salaryLogColumnsReady = null;
+      throw err;
+    });
+  }
+  return salaryLogColumnsReady;
+}
+
 /**
- * Record an append-only salary audit log in salary_audit_logs table.
- * Supports passing either an existing transactional client or the connection pool.
+ * Append one entry to salary_audit_logs and return its id. Entries are never updated
+ * afterwards, except that attachSalaryAfter() fills in the "after" totals of the entry it
+ * was given once the change has committed.
+ *
+ * Inside a transaction (a client, not the pool) a failure is thrown so the financial change
+ * rolls back with it: a change is never saved without its log entry.
  */
 async function recordSalaryAuditLog(clientOrPool, {
   employee_id,
@@ -50,10 +190,15 @@ async function recordSalaryAuditLog(clientOrPool, {
   previous_value = null,
   new_value = null,
   amount = null,
+  previous_amount = null,
+  new_amount = null,
+  details = null,
   description = '',
-  performed_by = 'Admin'
+  performed_by = 'SYSTEM',
+  performed_by_id = null
 }) {
   try {
+    await ensureSalaryLogColumns();
     let empName = employee_name;
     let empCode = employee_code;
 
@@ -68,35 +213,84 @@ async function recordSalaryAuditLog(clientOrPool, {
       }
     }
 
-    const safeAmount = (amount !== undefined && amount !== null && !isNaN(parseFloat(amount)))
-      ? parseFloat(amount)
+    const toNum = (v) => (v !== undefined && v !== null && v !== '' && !isNaN(parseFloat(v))) ? parseFloat(v) : null;
+    const safeAmount = toNum(amount);
+    const prevAmt = toNum(previous_amount);
+    const newAmt = toNum(new_amount);
+    const difference = (prevAmt !== null || newAmt !== null)
+      ? Math.round(((newAmt || 0) - (prevAmt || 0)) * 100) / 100
       : null;
 
     const safeMonth = month || getKsaCurrentMonthStr();
-    const safeUser = performed_by || 'Admin';
+    const safeUser = performed_by || 'SYSTEM';
+    // A change made when part of the month's salary was already paid is flagged as such.
+    if (details && details.after_payment === undefined && details.salary_before && Number(details.salary_before.paid) > 0) {
+      details = { ...details, after_payment: true };
+    }
 
-    await clientOrPool.query(
+    const result = await clientOrPool.query(
       `INSERT INTO salary_audit_logs (
          employee_id, employee_name, employee_code, month, action,
-         previous_value, new_value, amount, description, performed_by, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())`,
+         previous_value, new_value, amount, description, performed_by,
+         details, previous_amount, new_amount, difference, performed_by_id, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+       RETURNING id`,
       [
         employee_id || null,
         empName || 'Staff',
         empCode || (employee_id ? `EMP-${employee_id}` : 'EMP-0000'),
         safeMonth,
         action,
-        previous_value !== null && previous_value !== undefined ? String(previous_value) : null,
-        new_value !== null && new_value !== undefined ? String(new_value) : null,
+        previous_value !== null && previous_value !== undefined ? String(previous_value) : (prevAmt !== null ? prevAmt.toFixed(2) : null),
+        new_value !== null && new_value !== undefined ? String(new_value) : (newAmt !== null ? newAmt.toFixed(2) : null),
         safeAmount,
         description || '',
-        safeUser
+        safeUser,
+        details ? JSON.stringify(details) : null,
+        prevAmt,
+        newAmt,
+        difference,
+        performed_by_id || null
       ]
     );
+    return result.rows[0]?.id || null;
   } catch (err) {
     console.error('Failed to write salary audit log:', err.message);
+    if (clientOrPool !== pool) throw err;
+    return null;
   }
 }
+
+// One employee's month totals, computed exactly like the payroll page (read-only).
+async function getSalarySnapshot(employeeId, month) {
+  if (!employeeId || !isValidMonthStr(month)) return null;
+  try {
+    const rows = await computeMonthlyPayrollReport(month, null, { employeeId: Number(employeeId), skipSync: true });
+    return salarySnapshot(rows.find(r => Number(r.id) === Number(employeeId)));
+  } catch (err) {
+    console.error('Salary snapshot failed:', err.message);
+    return null;
+  }
+}
+
+// Completes a just-written log entry with the totals after the change has committed.
+// Runs after the response is sent; a failure only leaves "after" empty on that entry.
+function attachSalaryAfter(logId, employeeId, month) {
+  if (!logId) return;
+  getSalarySnapshot(employeeId, month)
+    .then(after => {
+      if (!after) return null;
+      return pool.query(
+        `UPDATE salary_audit_logs
+         SET details = COALESCE(details, '{}'::jsonb) || jsonb_build_object('salary_after', $1::jsonb)
+         WHERE id = $2`,
+        [JSON.stringify(after), logId]
+      );
+    })
+    .catch(err => console.error('Failed to attach salary totals to log', logId, err.message));
+}
+
+const isValidMonthStr = (m) => typeof m === 'string' && /^\d{4}-\d{2}$/.test(m);
 
 
 
@@ -173,9 +367,15 @@ async function settleEmployeeKhataForPayroll(client, employeeId, month, khataDed
     employee_name: empName,
     employee_code: empCode,
     month: month,
-    action: 'KHATA_SETTLED',
+    action: 'KHAATA_DEDUCTED',
     amount: deductAmt,
-    description: `${performedBy} settled SAR ${deductAmt.toFixed(2)} Khata for ${empName} via ${month} payroll payment. Settlement history recorded in ${nextMonth}.`,
+    previous_amount: 0,
+    new_amount: deductAmt,
+    description: `${performedBy} deducted ${money(deductAmt)} Khaata from ${empName}'s ${month} salary. Settlement history recorded in ${nextMonth}.`,
+    details: {
+      kind: 'khata',
+      info: [{ label: 'Khaata deducted', value: deductAmt }, { label: 'Settlement recorded in', value: nextMonth }]
+    },
     performed_by: performedBy
   });
 }
@@ -196,6 +396,17 @@ async function revertEmployeeKhataForPayroll(client, employeeId, month, performe
     const txAmt = parseFloat(existingTx.rows[0].amount || 0);
     await client.query('DELETE FROM credit_transactions WHERE id = $1', [existingTx.rows[0].id]);
     await client.query('UPDATE credit_customers SET balance = balance + $1 WHERE id = $2', [txAmt, cust.id]);
+    await recordSalaryAuditLog(client, {
+      employee_id: employeeId,
+      month,
+      action: 'KHAATA_REVERTED',
+      amount: Math.abs(txAmt),
+      previous_amount: Math.abs(txAmt),
+      new_amount: 0,
+      description: `${performedBy} reverted the ${money(Math.abs(txAmt))} Khaata deduction from ${month} (salary unmarked as Paid).`,
+      details: { kind: 'khata', info: [{ label: 'Khaata deduction reverted', value: Math.abs(txAmt) }] },
+      performed_by: performedBy
+    });
   }
 
   // 2. Remove next month's settlement history entry
@@ -255,30 +466,43 @@ router.get('/overrides', authenticateToken, async (req, res) => {
 router.post('/overrides/:employee_id', authenticateToken, isAdmin, async (req, res) => {
   const employee_id = req.params.employee_id;
   const { overtime_rate, base_salary, allowed_leaves, month } = req.body;
-  const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const performedBy = actorOf(req);
+  const logMonth = isValidMonthStr(month) ? month : getKsaCurrentMonthStr();
+  const changingSalary = base_salary !== undefined && base_salary !== '';
+  const before = changingSalary ? await getSalarySnapshot(employee_id, logMonth) : null;
+  const client = await pool.connect();
+  let logId = null;
   try {
-    if (base_salary !== undefined && base_salary !== '') {
-      const curEmp = await pool.query('SELECT name, employee_id, salary FROM employees WHERE id = $1', [employee_id]);
+    await client.query('BEGIN');
+    if (changingSalary) {
+      const curEmp = await client.query('SELECT name, employee_id, salary FROM employees WHERE id = $1', [employee_id]);
       const oldSal = curEmp.rows.length > 0 ? parseFloat(curEmp.rows[0].salary || 0) : 0;
       const newSal = parseFloat(base_salary);
-      await pool.query('UPDATE employees SET salary = $1 WHERE id = $2', [newSal, employee_id]);
+      await client.query('UPDATE employees SET salary = $1 WHERE id = $2', [newSal, employee_id]);
 
       if (curEmp.rows.length > 0 && Math.round(oldSal * 100) !== Math.round(newSal * 100)) {
-        await recordSalaryAuditLog(pool, {
+        logId = await recordSalaryAuditLog(client, {
           employee_id,
           employee_name: curEmp.rows[0]?.name,
           employee_code: curEmp.rows[0]?.employee_id,
-          month: month || getKsaCurrentMonthStr(),
-          action: 'BASE_SALARY_UPDATE',
-          previous_value: `Base Salary: ${oldSal.toFixed(2)}`,
-          new_value: `Base Salary: ${newSal.toFixed(2)}`,
+          month: logMonth,
+          action: 'SALARY_UPDATED',
           amount: newSal,
-          description: `${performedBy} updated employee base salary from SAR ${oldSal.toFixed(2)} to SAR ${newSal.toFixed(2)}`,
-          performed_by: performedBy
+          previous_amount: oldSal,
+          new_amount: newSal,
+          description: `${performedBy} changed the base salary ${money(oldSal)} → ${money(newSal)}${before && before.paid > 0 ? ' after payment' : ''}.`,
+          details: {
+            kind: 'salary',
+            after_payment: !!(before && before.paid > 0),
+            changes: diffRows([['Base salary (monthly)', oldSal, newSal]]),
+            salary_before: before
+          },
+          performed_by: performedBy,
+          performed_by_id: req.user?.id
         });
       }
     }
-    const result = await pool.query(
+    const result = await client.query(
       `INSERT INTO employee_payroll_settings (employee_id, overtime_rate, base_salary, allowed_leaves)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (employee_id) 
@@ -291,9 +515,14 @@ router.post('/overrides/:employee_id', authenticateToken, isAdmin, async (req, r
         allowed_leaves === undefined || allowed_leaves === '' ? null : parseInt(allowed_leaves)
       ]
     );
+    await client.query('COMMIT');
     res.json(result.rows[0]);
+    attachSalaryAfter(logId, employee_id, logMonth);
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -350,7 +579,9 @@ router.delete('/leave', authenticateToken, isAdmin, async (req, res) => {
 /**
  * Reusable function to calculate full monthly payroll report for a given month ('YYYY-MM')
  */
-async function computeMonthlyPayrollReport(month, branchFilter = null) {
+// opts.employeeId: compute one employee only. opts.skipSync: read-only (no auto-sync of pending
+// records), used for the before/after totals in salary log entries.
+async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}) {
     const normalizeBranch = (b) => {
       if (!b) return '';
       return b.toString().trim().toLowerCase()
@@ -385,10 +616,11 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
     // Get employees: active for payroll, or existing saved records for this month
     let employeesRes = await pool.query(`
       SELECT * FROM "employees" 
-      WHERE COALESCE(is_active_payroll, (status = 'Active')) = TRUE 
-         OR id IN (SELECT employee_id FROM employee_payroll_records WHERE month = $1)
+      WHERE (COALESCE(is_active_payroll, (status = 'Active')) = TRUE 
+         OR id IN (SELECT employee_id FROM employee_payroll_records WHERE month = $1))
+        ${opts.employeeId ? 'AND id = $2' : ''}
       ORDER BY id ASC
-    `, [month]);
+    `, opts.employeeId ? [month, opts.employeeId] : [month]);
     if (branchFilter && branchFilter !== 'All') {
       employeesRes.rows = employeesRes.rows.filter(e => matchBranch(e.branch, branchFilter));
     }
@@ -446,6 +678,11 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
     });
 
     // Get recurring adjustments (only active for this month: started on or before this month, and not ended before this month)
+    try {
+      await ensureRecurringPrincipalColumn();
+    } catch (principalErr) {
+      console.error('Notice preparing loan principal column:', principalErr.message);
+    }
     const recurringRes = await pool.query(
       `SELECT * FROM employee_recurring_adjustments 
        WHERE TO_CHAR(COALESCE(start_date, created_at::date), 'YYYY-MM') <= $1 
@@ -834,18 +1071,27 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
               expectedDutyHours += currentDayShiftHours;
               workedDutyHours += Math.min(currentDayShiftHours, dayHours);
               otherOvertimeHours += Math.max(0, dayHours - currentDayShiftHours);
+
+              const diffMins = Math.round((dayHours - currentDayShiftHours) * 60);
+              if (diffMins > 0) {
+                dayOtMinutes = diffMins;
+                calOvertimeMins += diffMins;
+              } else if (diffMins < 0) {
+                dayShortMinutes = Math.abs(diffMins);
+                calShortageMins += Math.abs(diffMins);
+              }
             } else if (dayHours > 0) {
+              // Under 6h is an "Only Overtime" day (same rule as Attendance Reports): no duty is
+              // expected, so there is no shortage, and every minute worked is overtime.
               onlyOvertimeDays++;
               onlyOvertimeHours += dayHours;
-            }
-
-            const diffMins = Math.round((dayHours - currentDayShiftHours) * 60);
-            if (diffMins > 0) {
-              dayOtMinutes = diffMins;
-              calOvertimeMins += diffMins;
-            } else if (diffMins < 0) {
-              dayShortMinutes = Math.abs(diffMins);
-              calShortageMins += Math.abs(diffMins);
+              dayStatus = 'Only Overtime';
+              dayOtMinutes = Math.round(dayHours * 60);
+              calOvertimeMins += dayOtMinutes;
+            } else {
+              // A session with no hours worked: the whole shift is short, as before.
+              dayShortMinutes = Math.round(currentDayShiftHours * 60);
+              calShortageMins += dayShortMinutes;
             }
           }
         } else {
@@ -980,7 +1226,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
       const dynamicNetSalary = Math.round((earnedSalary + totalAdjustments - khataDeduction) * 100) / 100;
 
       // Auto-sync database employee_payroll_records for pending records so it never holds stale data
-      if (savedRecord && !isSavedPaid) {
+      if (savedRecord && !isSavedPaid && !opts.skipSync) {
         pool.query(
           `UPDATE employee_payroll_records SET 
             advance_deduction = $1, bonus = $2, last_month_adjustment = $3, 
@@ -1023,6 +1269,21 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
         }
       }
       const paidAmount = Math.round((cashPaid + bankPaid) * 100) / 100;
+
+      const totalExpense = computeTotalExpense({
+        month,
+        baseSalary,
+        payments: empPayments,
+        fallbackCashPaid: cashPaid,
+        fallbackBankPaid: bankPaid,
+        kafalat,
+        internet,
+        khataDeduction,
+        dynamicAdjustments: dynamicAdjustmentsObj,
+        adjustmentTypes: adjTypes,
+        recurringAdjustments: recurringList,
+        financialAdjustments: financialList
+      });
 
       // Status determination: unpaid salaries must remain Pending, not Paid
       paymentStatus = 'Pending';
@@ -1105,6 +1366,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null) {
         cash_paid: parseFloat(cashPaid.toFixed(2)),
         bank_paid: parseFloat(bankPaid.toFixed(2)),
         paid_amount: parseFloat(paidAmount.toFixed(2)),
+        total_expense: totalExpense.total,
+        expense_breakdown: totalExpense,
         carried_forward_to_next: parseFloat(savedRecordsMap[emp.id]?.carried_forward_to_next || nextRecordsMap[emp.id]?.last_month_balance || 0),
         status: paymentStatus,
         notes: notes,
@@ -1659,7 +1922,7 @@ router.get('/payment-history', authenticateToken, async (req, res) => {
   }
 });
 
-const syncSpreadsheetAdjustment = async (client, employee_id, month, label, expectedTotal, isDeductionLabel) => {
+const syncSpreadsheetAdjustment = async (client, actor, employee_id, month, label, expectedTotal, isDeductionLabel) => {
   const [yyyy, mm] = month.split('-');
   const lastDay = new Date(yyyy, mm, 0).getDate();
   const monthStart = `${month}-01`;
@@ -1667,16 +1930,17 @@ const syncSpreadsheetAdjustment = async (client, employee_id, month, label, expe
 
   // Fetch One-Time
   const oneTimeRes = await client.query(
-    `SELECT id, amount, action_type FROM employee_financial_adjustments
+    `SELECT id, amount, action_type, custom_label, type, notes FROM employee_financial_adjustments
      WHERE employee_id = $1 AND custom_label ILIKE $2 AND date >= $3 AND date <= $4`,
     [employee_id, label, monthStart, monthEnd]
   );
   
   // Fetch Recurring
   const recurringRes = await client.query(
-    `SELECT id, amount, action_type FROM employee_recurring_adjustments
-     WHERE employee_id = $1 AND custom_label ILIKE $2 AND start_date <= $3`,
-    [employee_id, label, monthEnd]
+    `SELECT id, amount, action_type, custom_label, remaining_amount, notes FROM employee_recurring_adjustments
+     WHERE employee_id = $1 AND custom_label ILIKE $2 AND start_date <= $3
+       AND (end_date IS NULL OR end_date >= $4)`,
+    [employee_id, label, monthEnd, monthStart]
   );
   
   const allAdjs = [
@@ -1717,10 +1981,41 @@ const syncSpreadsheetAdjustment = async (client, employee_id, month, label, expe
       }
     }
     
+    const signed = (val, action) => (isDeductionLabel
+      ? (action === 'Deduct' ? val : -val)
+      : ((action === 'Give' || action === 'Add') ? val : -val));
+    await recordSalaryAuditLog(client, {
+      employee_id,
+      month,
+      action: 'ADJUSTMENT_EDITED',
+      amount: newVal,
+      previous_amount: signed(currentVal, adj.action_type),
+      new_amount: signed(newVal, newAction),
+      description: `${actor.performedBy} changed ${label} from the salary sheet: ${money(signed(currentVal, adj.action_type))} → ${money(signed(newVal, newAction))}.`,
+      details: {
+        kind: 'adjustment',
+        source: 'Salary sheet',
+        info: adjustmentInfo({ ...adj, custom_label: adj.custom_label || label, action_type: newAction }, adj.type !== 'One-Time'),
+        changes: diffRows([
+          ['Amount', currentVal, newVal],
+          ['Direction', adj.action_type, newAction]
+        ])
+      },
+      performed_by: actor.performedBy,
+      performed_by_id: actor.performedById
+    });
+
     if (adj.type === 'One-Time') {
       await client.query(`UPDATE employee_financial_adjustments SET amount = $1, action_type = $2 WHERE id = $3`, [newVal, newAction, adj.id]);
     } else {
-      await client.query(`UPDATE employee_recurring_adjustments SET amount = $1, action_type = $2 WHERE id = $3`, [newVal, newAction, adj.id]);
+      await ensureRecurringPrincipalColumn();
+      await updateRecurringFromMonth(client, adj.id, month, {
+        custom_label: adj.custom_label,
+        amount: newVal,
+        action_type: newAction,
+        remaining_amount: adj.remaining_amount,
+        notes: adj.notes
+      });
     }
   } else {
     // If 0 or >1, just create a new one-time adjustment for the diff
@@ -1739,6 +2034,24 @@ const syncSpreadsheetAdjustment = async (client, employee_id, month, label, expe
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [employee_id, label, newAction, insertVal, `${month}-15`, 'Added from spreadsheet', label] // Using middle of month
     );
+    const added = { type: label, custom_label: label, action_type: newAction, amount: insertVal, notes: 'Added from spreadsheet' };
+    await recordSalaryAuditLog(client, {
+      employee_id,
+      month,
+      action: adjustmentAddAction(added, false),
+      amount: insertVal,
+      previous_amount: currentSum,
+      new_amount: expectedTotal,
+      description: `${actor.performedBy} set ${label} to ${money(expectedTotal)} from the salary sheet (was ${money(currentSum)}): added a ${newAction === 'Deduct' ? 'deduction' : 'addition'} of ${money(insertVal)}.`,
+      details: {
+        kind: 'adjustment',
+        source: 'Salary sheet',
+        info: adjustmentInfo(added, false),
+        changes: diffRows([[`${label} total`, currentSum, expectedTotal]])
+      },
+      performed_by: actor.performedBy,
+      performed_by_id: actor.performedById
+    });
   }
 };
 
@@ -1789,8 +2102,11 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    // Declared first: the Khata settlement below needs it (it used to be read before this line).
+    const performedBy = actorOf(req);
+
     // Fetch old record (if it exists) to check if already Paid and for audit logging
-    const oldRecRes = await client.query('SELECT status, net_salary, paid_amount FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employee_id, month]);
+    const oldRecRes = await client.query('SELECT status, net_salary, paid_amount, cash_paid, bank_paid, base_salary FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employee_id, month]);
     const oldRow = oldRecRes.rows.length > 0 ? oldRecRes.rows[0] : null;
     const oldStatus = oldRow ? oldRow.status : null;
     const userRole = req.user?.role?.trim().toLowerCase();
@@ -1803,11 +2119,11 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       });
     }
 
-    await syncSpreadsheetAdjustment(client, employee_id, month, 'Advance Salary / Loan', parseFloat(advance_deduction || 0), true);
-    await syncSpreadsheetAdjustment(client, employee_id, month, 'Bonus', parseFloat(bonus || 0), false);
-    await syncSpreadsheetAdjustment(client, employee_id, month, 'Last Month Adjustment', parseFloat(last_month_adjustment || 0), false);
-    await syncSpreadsheetAdjustment(client, employee_id, month, 'Internet', parseFloat(internet || 0), true);
-    await syncSpreadsheetAdjustment(client, employee_id, month, 'Kafalat', parseFloat(kafalat || 0), true);
+    await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, 'Advance Salary / Loan', parseFloat(advance_deduction || 0), true);
+    await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, 'Bonus', parseFloat(bonus || 0), false);
+    await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, 'Last Month Adjustment', parseFloat(last_month_adjustment || 0), false);
+    await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, 'Internet', parseFloat(internet || 0), true);
+    await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, 'Kafalat', parseFloat(kafalat || 0), true);
 
     const adjTypesRes = await client.query(`SELECT label, action FROM payroll_adjustment_types`);
     const dynamicAdjustmentsObj = dynamic_adjustments || {};
@@ -1816,7 +2132,7 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       if (dynamicAdjustmentsObj[adjType.label] !== undefined) {
         const expectedTotal = parseFloat(dynamicAdjustmentsObj[adjType.label] || 0);
         const isDeduct = adjType.action === 'Deduct';
-        await syncSpreadsheetAdjustment(client, employee_id, month, adjType.label, expectedTotal, isDeduct);
+        await syncSpreadsheetAdjustment(client, { performedBy, performedById: req.user?.id }, employee_id, month, adjType.label, expectedTotal, isDeduct);
       }
     }
 
@@ -1910,7 +2226,14 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       
       // Also update remaining_amount in employee_recurring_adjustments
       // We will deduct the monthly amount for any active deductions
-      const recurringRes = await client.query('SELECT * FROM employee_recurring_adjustments WHERE employee_id = $1 AND remaining_amount IS NOT NULL AND remaining_amount > 0 AND action_type = $2', [employee_id, 'Deduct']);
+      // Only rows active in the month being paid: an ended or not-yet-started row recovered nothing.
+      const recurringRes = await client.query(
+        `SELECT * FROM employee_recurring_adjustments
+         WHERE employee_id = $1 AND remaining_amount IS NOT NULL AND remaining_amount > 0 AND action_type = $2
+           AND TO_CHAR(COALESCE(start_date, created_at::date), 'YYYY-MM') <= $3
+           AND (end_date IS NULL OR TO_CHAR(end_date, 'YYYY-MM') >= $3)`,
+        [employee_id, 'Deduct', month]
+      );
       for (const adj of recurringRes.rows) {
         let adjValue = 0;
         if (adj.amount_type === 'Percentage') {
@@ -1946,20 +2269,78 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       );
     }
 
-    const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
-    const isNewRecord = !oldRow;
-    await recordSalaryAuditLog(client, {
-      employee_id,
-      month,
-      action: isNewRecord ? 'RECORD_CREATED' : 'RECORD_UPDATE',
-      previous_value: oldRow ? `Net: ${parseFloat(oldRow.net_salary || 0).toFixed(2)}, Status: ${oldRow.status || 'Pending'}, Paid: ${parseFloat(oldRow.paid_amount || 0).toFixed(2)}` : null,
-      new_value: `Net: ${parseFloat(net_salary || 0).toFixed(2)}, Status: ${status}, Paid: ${totalPaidAmount.toFixed(2)}`,
-      amount: parseFloat(net_salary || 0),
-      description: isNewRecord
-        ? `${performedBy} created salary record: Net SAR ${parseFloat(net_salary || 0).toFixed(2)}, Status: ${status}`
-        : `${performedBy} saved salary record: Net SAR ${parseFloat(net_salary || 0).toFixed(2)}, Paid SAR ${totalPaidAmount.toFixed(2)}, Status: ${status}`,
-      performed_by: performedBy
-    });
+    // Salary log: only money that actually changed. Payable and paid are separate entries.
+    const oldNet = oldRow ? parseFloat(oldRow.net_salary || 0) : 0;
+    const newNet = parseFloat(net_salary || 0);
+    const oldPaid = oldRow ? parseFloat(oldRow.paid_amount || 0) : 0;
+    const oldStatusLabel = oldRow ? (oldRow.status || 'Pending') : 'Pending';
+    const r2 = (n) => Math.round(n * 100);
+    const netChanged = oldRow && r2(oldNet) !== r2(newNet);
+    const paidChanged = r2(oldPaid) !== r2(totalPaidAmount);
+    const statusChanged = oldStatusLabel !== status;
+
+    if (netChanged) {
+      await recordSalaryAuditLog(client, {
+        employee_id,
+        month,
+        action: 'SALARY_EDITED',
+        amount: newNet,
+        previous_amount: oldNet,
+        new_amount: newNet,
+        description: `${performedBy} edited the payable salary${oldPaid > 0 ? ' after payment' : ''}: ${money(oldNet)} → ${money(newNet)}. Remaining ${money(oldNet - oldPaid)} → ${money(newNet - totalPaidAmount)}.`,
+        details: {
+          kind: 'salary',
+          after_payment: oldPaid > 0,
+          changes: diffRows([
+            ['Payable salary', oldNet, newNet],
+            ['Paid amount', oldPaid, totalPaidAmount],
+            ['Remaining', oldNet - oldPaid, newNet - totalPaidAmount],
+            ['Status', oldStatusLabel, status]
+          ])
+        },
+        performed_by: performedBy,
+        performed_by_id: req.user?.id
+      });
+    }
+    if (paidChanged) {
+      await recordSalaryAuditLog(client, {
+        employee_id,
+        month,
+        action: 'PAID_AMOUNT_CHANGED',
+        amount: totalPaidAmount,
+        previous_amount: oldPaid,
+        new_amount: totalPaidAmount,
+        description: `${performedBy} changed the paid amount: ${money(oldPaid)} → ${money(totalPaidAmount)} (Cash ${money(cashVal)}, Card/Bank ${money(bankVal)}).`,
+        details: {
+          kind: 'payment',
+          info: [{ label: 'Total payable', value: newNet }],
+          changes: diffRows([
+            ['Cash paid', oldRow ? parseFloat(oldRow.cash_paid || 0) : 0, cashVal],
+            ['Card / bank paid', oldRow ? parseFloat(oldRow.bank_paid || 0) : 0, bankVal],
+            ['Paid amount', oldPaid, totalPaidAmount],
+            ['Remaining', (oldRow ? oldNet : newNet) - oldPaid, newNet - totalPaidAmount]
+          ])
+        },
+        performed_by: performedBy,
+        performed_by_id: req.user?.id
+      });
+    }
+    if (statusChanged && !netChanged && !paidChanged && oldRow) {
+      await recordSalaryAuditLog(client, {
+        employee_id,
+        month,
+        action: 'SALARY_UPDATED',
+        amount: newNet,
+        description: `${performedBy} changed the salary status: ${oldStatusLabel} → ${status}.`,
+        details: {
+          kind: 'salary',
+          info: [{ label: 'Payable salary', value: newNet }, { label: 'Paid amount', value: totalPaidAmount }],
+          changes: diffRows([['Status', oldStatusLabel, status]])
+        },
+        performed_by: performedBy,
+        performed_by_id: req.user?.id
+      });
+    }
 
     await client.query('COMMIT');
     res.json(result.rows[0]);
@@ -1978,7 +2359,7 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'employee_id and month are required' });
   }
 
-  const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const performedBy = actorOf(req);
 
   try {
     await pool.query('ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS total_adjustments NUMERIC(10, 2) DEFAULT 0');
@@ -2143,18 +2524,28 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
     }
 
     // 4. Log audit entry
-    const isNegative = carryAmount < 0;
     await recordSalaryAuditLog(client, {
       employee_id,
       month,
       action: 'CARRY_FORWARD',
-      previous_value: `Carried forward: ${prevCarried.toFixed(2)}`,
-      new_value: `Carried forward: ${carryAmount.toFixed(2)} to ${nextMonthStr}`,
       amount: carryAmount,
-      description: isNegative
-        ? `${performedBy} carried forward negative balance of SAR ${carryAmount.toFixed(2)} from ${month} to ${nextMonthStr}`
-        : `${performedBy} carried forward remaining balance of SAR ${carryAmount.toFixed(2)} from ${month} to ${nextMonthStr}`,
-      performed_by: performedBy
+      previous_amount: prevCarried,
+      new_amount: carryAmount,
+      description: `${performedBy} carried ${carryAmount < 0 ? 'an overpayment of ' : ''}${money(Math.abs(carryAmount))} from ${month} to ${nextMonthStr} (payable ${money(curNet)}, paid ${money(totalPaid)}).`,
+      details: {
+        kind: 'carry',
+        info: [
+          { label: 'Total payable', value: curNet },
+          { label: 'Paid', value: totalPaid },
+          { label: 'Carried to', value: nextMonthStr }
+        ],
+        changes: diffRows([
+          ['Carried forward', prevCarried, carryAmount],
+          ['Remaining this month', curNet - totalPaid, 0]
+        ])
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
 
     await client.query('COMMIT');
@@ -2191,6 +2582,11 @@ router.post('/clear-balance', authenticateToken, isAdmin, async (req, res) => {
       prevYear = year - 1;
     }
     const prevMonthStr = `${prevYear}-${String(prevMonthNum).padStart(2, '0')}`;
+
+    // Values before clearing, for the log
+    const beforeEmp = (await client.query('SELECT COALESCE(advance_balance, 0) AS advance_balance FROM employees WHERE id = $1', [employee_id])).rows[0] || {};
+    const beforeCur = (await client.query('SELECT last_month_balance, last_month_adjustment, advance_deduction FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employee_id, month])).rows[0] || {};
+    const beforePrev = (await client.query('SELECT net_salary, paid_amount FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employee_id, prevMonthStr])).rows[0] || null;
 
     // 1. Settle previous month if record exists (so prevNet - prevPaid becomes 0)
     await client.query(`
@@ -2231,13 +2627,29 @@ router.post('/clear-balance', authenticateToken, isAdmin, async (req, res) => {
     `, [employee_id]);
 
     // 5. Audit log
-    const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+    const performedBy = actorOf(req);
+    const n = (v) => parseFloat(v || 0);
+    const prevRemaining = beforePrev ? n(beforePrev.net_salary) - n(beforePrev.paid_amount) : 0;
     await recordSalaryAuditLog(client, {
       employee_id,
       month,
-      action: 'PAST_BALANCE_AND_LOAN_CLEARED',
-      description: `${performedBy} cleared past balance and reset Advance Balance (Loan) to 0.00 for employee`,
-      performed_by: performedBy
+      action: 'BALANCE_CLEARED',
+      amount: n(beforeCur.last_month_balance),
+      previous_amount: n(beforeCur.last_month_balance),
+      new_amount: 0,
+      description: `${performedBy} cleared the previous month balance (${money(beforeCur.last_month_balance)}) and the loan balance (${money(beforeEmp.advance_balance)}).`,
+      details: {
+        kind: 'balance',
+        changes: diffRows([
+          ['Previous month remaining (this month)', n(beforeCur.last_month_balance), 0],
+          ['Last month adjustment', n(beforeCur.last_month_adjustment), 0],
+          ['Advance deduction', n(beforeCur.advance_deduction), 0],
+          ['Loan / advance balance', n(beforeEmp.advance_balance), 0],
+          ...(beforePrev ? [[`${prevMonthStr} remaining`, prevRemaining, 0]] : [])
+        ])
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
 
     await client.query('COMMIT');
@@ -2292,7 +2704,7 @@ router.post('/payments', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'Please enter a valid Cash or Bank payment amount' });
   }
 
-  const paidBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const paidBy = actorOf(req);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2383,22 +2795,37 @@ router.post('/payments', authenticateToken, async (req, res) => {
       await settleEmployeeKhataForPayroll(client, employee_id, month, parseFloat(curRecordRes.rows[0]?.khata_deduction || 0), paidBy);
     }
 
-    // 5. Write audit log entry
+    // 5. Write audit log entry: one SALARY_PAID entry per payment, whatever the methods
     const previousPaid = Math.round((totalPaid - cashVal - bankVal) * 100) / 100;
-    const paymentAction = isOverpaid ? 'OVERPAYMENT_RECORDED' : 'PAYMENT_RECORDED';
-    const desc = isOverpaid
-      ? `${paidBy} recorded payment of SAR ${(cashVal + bankVal).toFixed(2)} (${cashVal > 0 ? `Cash: ${cashVal.toFixed(2)}` : ''} ${bankVal > 0 ? `Bank: ${bankVal.toFixed(2)}` : ''}) with overpayment of SAR ${overpaymentAmt.toFixed(2)}. Remaining balance: -SAR ${overpaymentAmt.toFixed(2)}.`
-      : `${paidBy} recorded payment of SAR ${(cashVal + bankVal).toFixed(2)} (${cashVal > 0 ? `Cash: ${cashVal.toFixed(2)}` : ''} ${bankVal > 0 ? `Bank: ${bankVal.toFixed(2)}` : ''}). Total paid: SAR ${totalPaid.toFixed(2)}, Remaining: SAR ${remainingBalance.toFixed(2)}.`;
-
+    const previousRemaining = Math.round((netSalary - previousPaid) * 100) / 100;
+    const paidNow = Math.round((cashVal + bankVal) * 100) / 100;
+    const methods = [cashVal > 0 ? `Cash ${money(cashVal)}` : null, bankVal > 0 ? `Card/Bank ${money(bankVal)}` : null].filter(Boolean).join(' + ');
+    const statusBefore = curRecordRes.rows[0]?.status || 'Pending';
     await recordSalaryAuditLog(client, {
       employee_id,
       month,
-      action: paymentAction,
-      previous_value: `Paid: ${previousPaid.toFixed(2)}`,
-      new_value: `Paid: ${totalPaid.toFixed(2)}, Remaining: ${remainingBalance.toFixed(2)}`,
-      amount: cashVal + bankVal,
-      description: desc,
-      performed_by: paidBy
+      action: 'SALARY_PAID',
+      amount: paidNow,
+      previous_amount: previousRemaining,
+      new_amount: remainingBalance,
+      description: `${paidBy} paid ${money(paidNow)} (${methods}). Remaining ${money(previousRemaining)} → ${money(remainingBalance)}${isOverpaid ? ` (overpaid by ${money(overpaymentAmt)})` : ''}.`,
+      details: {
+        kind: 'payment',
+        info: [
+          { label: 'Total payable', value: netSalary },
+          { label: 'Amount paid', value: paidNow },
+          ...(cashVal > 0 ? [{ label: 'Paid by cash', value: cashVal }] : []),
+          ...(bankVal > 0 ? [{ label: 'Paid by card / bank', value: bankVal }] : []),
+          ...(isOverpaid ? [{ label: 'Overpaid', value: overpaymentAmt }] : [])
+        ],
+        changes: diffRows([
+          ['Paid so far', previousPaid, totalPaid],
+          ['Remaining', previousRemaining, remainingBalance],
+          ['Status', statusBefore, newStatus]
+        ])
+      },
+      performed_by: paidBy,
+      performed_by_id: req.user?.id
     });
 
     // 6. Get all updated payment rows
@@ -2440,7 +2867,7 @@ router.delete('/payments/:id', authenticateToken, async (req, res) => {
     return res.status(403).json({ error: 'Salary Pay Operator is not authorized to delete payment records.' });
   }
   const { id } = req.params;
-  const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const performedBy = actorOf(req);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2487,15 +2914,35 @@ router.delete('/payments/:id', authenticateToken, async (req, res) => {
       [totalCash, totalBank, totalPaid, newStatus, employee_id, month]
     );
 
-    // Record audit log entry
+    // Record audit log entry (the deleted payment's details stay in the log)
+    const deletedAmt = parseFloat(amount);
+    const paidBefore = Math.round((totalPaid + deletedAmt) * 100) / 100;
+    const remainingBefore = Math.round((netSalary - paidBefore) * 100) / 100;
+    const remainingAfter = Math.round((netSalary - totalPaid) * 100) / 100;
     await recordSalaryAuditLog(client, {
       employee_id,
       month,
       action: 'PAYMENT_DELETED',
-      previous_value: `${payment_method}: ${parseFloat(amount).toFixed(2)}`,
-      amount: parseFloat(amount),
-      description: `${performedBy} deleted ${payment_method} payment of SAR ${parseFloat(amount).toFixed(2)}`,
-      performed_by: performedBy
+      amount: deletedAmt,
+      previous_amount: remainingBefore,
+      new_amount: remainingAfter,
+      description: `${performedBy} deleted a ${payment_method} payment of ${money(deletedAmt)} (paid on ${new Date(payRes.rows[0].created_at).toISOString().slice(0, 10)} by ${payRes.rows[0].paid_by || 'unknown'}). Remaining ${money(remainingBefore)} → ${money(remainingAfter)}.`,
+      details: {
+        kind: 'payment',
+        info: [
+          { label: 'Deleted payment', value: deletedAmt },
+          { label: 'Method', value: payment_method },
+          { label: 'Originally paid by', value: payRes.rows[0].paid_by || '—' },
+          { label: 'Total payable', value: netSalary }
+        ],
+        changes: diffRows([
+          ['Paid so far', paidBefore, totalPaid],
+          ['Remaining', remainingBefore, remainingAfter],
+          ['Status', curRecRes.rows[0] ? (paidBefore >= netSalary && netSalary > 0 ? 'Paid' : (paidBefore > 0 ? 'Partial' : 'Pending')) : 'Pending', newStatus]
+        ])
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
 
     const allPaymentsRes = await client.query(
@@ -2538,7 +2985,7 @@ router.post('/records/clear', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'Month parameter is required for the chosen scope.' });
   }
 
-  const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const performedBy = actorOf(req);
   const client = await pool.connect();
 
   try {
@@ -2651,7 +3098,7 @@ router.post('/salaries/batch', authenticateToken, isAdmin, async (req, res) => {
     return res.status(400).json({ error: 'Salaries array is required' });
   }
 
-  const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
+  const performedBy = actorOf(req);
 
   const client = await pool.connect();
   try {
@@ -2673,13 +3120,15 @@ router.post('/salaries/batch', authenticateToken, isAdmin, async (req, res) => {
             employee_id: item.employee_id,
             employee_name: curEmp.rows[0]?.name,
             employee_code: curEmp.rows[0]?.employee_id,
-            month: month || getKsaCurrentMonthStr(),
-            action: 'BASE_SALARY_UPDATE',
-            previous_value: `Base Salary: ${oldSal.toFixed(2)}`,
-            new_value: `Base Salary: ${val.toFixed(2)}`,
+            month: isValidMonthStr(month) ? month : getKsaCurrentMonthStr(),
+            action: 'SALARY_UPDATED',
             amount: val,
-            description: `${performedBy} updated base salary from SAR ${oldSal.toFixed(2)} to SAR ${val.toFixed(2)}`,
-            performed_by: performedBy
+            previous_amount: oldSal,
+            new_amount: val,
+            description: `${performedBy} changed the base salary ${money(oldSal)} → ${money(val)} (bulk update).`,
+            details: { kind: 'salary', source: 'Bulk salary update', changes: diffRows([['Base salary (monthly)', oldSal, val]]) },
+            performed_by: performedBy,
+            performed_by_id: req.user?.id
           });
         }
       }
@@ -2777,11 +3226,33 @@ router.post('/advance/:employee_id', authenticateToken, isAdmin, async (req, res
       const today = new Date().toISOString().split('T')[0];
       await client.query(
         `INSERT INTO employee_recurring_adjustments 
-         (employee_id, type, custom_label, amount, action_type, remaining_amount, start_date) 
-         VALUES ($1, 'Advance Recovery', 'Monthly Cut', $2, 'Deduct', $3, $4)`,
+         (employee_id, type, custom_label, amount, action_type, remaining_amount, principal_amount, start_date) 
+         VALUES ($1, 'Advance Recovery', 'Monthly Cut', $2, 'Deduct', $3, $3, $4)`,
         [req.params.employee_id, parseFloat(monthly_deduction), parseFloat(amount), today]
       );
     }
+
+    const performedBy = actorOf(req);
+    const advMonth = getKsaCurrentMonthStr();
+    await recordSalaryAuditLog(client, {
+      employee_id: req.params.employee_id,
+      month: advMonth,
+      action: 'LOAN_GIVEN',
+      amount: parseFloat(amount),
+      previous_amount: parseFloat(result.rows[0].advance_balance) - parseFloat(amount),
+      new_amount: parseFloat(result.rows[0].advance_balance),
+      description: `${performedBy} gave a loan of ${money(amount)}${monthly_deduction ? `, recovered ${money(monthly_deduction)} per month` : ''}.`,
+      details: {
+        kind: 'adjustment',
+        info: [
+          { label: 'Loan amount given', value: parseFloat(amount) },
+          ...(monthly_deduction ? [{ label: 'Monthly recovery', value: parseFloat(monthly_deduction) }] : [])
+        ],
+        changes: diffRows([['Loan / advance balance', parseFloat(result.rows[0].advance_balance) - parseFloat(amount), parseFloat(result.rows[0].advance_balance)]])
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
+    });
 
     await client.query('COMMIT');
     res.json({ advance_balance: result.rows[0].advance_balance });
@@ -2821,46 +3292,187 @@ router.post('/recurring-adjustments', authenticateToken, isAdmin, async (req, re
   if (!employee_id || !type || !amount || !action_type) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
+  const startDate = start_date || new Date().toISOString().split('T')[0];
+  const logMonth = String(startDate).substring(0, 7);
+  const before = await getSalarySnapshot(employee_id, logMonth);
+  const client = await pool.connect();
   try {
     await pool.query('ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS notes TEXT');
-    const result = await pool.query(
+    await ensureRecurringPrincipalColumn();
+    await client.query('BEGIN');
+    // The total limit entered when the adjustment is created is the amount handed over (for loans).
+    const result = await client.query(
       `INSERT INTO employee_recurring_adjustments 
-       (employee_id, type, custom_label, amount, amount_type, action_type, remaining_amount, start_date, notes) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [employee_id, type, custom_label, parseFloat(amount), amount_type || 'Fixed', action_type, remaining_amount ? parseFloat(remaining_amount) : null, start_date || new Date().toISOString().split('T')[0], notes || '']
+       (employee_id, type, custom_label, amount, amount_type, action_type, remaining_amount, principal_amount, start_date, notes) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9) RETURNING *`,
+      [employee_id, type, custom_label, parseFloat(amount), amount_type || 'Fixed', action_type, remaining_amount ? parseFloat(remaining_amount) : null, startDate, notes || '']
     );
-    res.status(201).json(result.rows[0]);
+    const created = result.rows[0];
+    const performedBy = actorOf(req);
+    const action = adjustmentAddAction(created, true);
+    const loanAmount = action === 'LOAN_GIVEN' ? parseFloat(created.remaining_amount) : null;
+    const logId = await recordSalaryAuditLog(client, {
+      employee_id,
+      month: logMonth,
+      action,
+      amount: loanAmount !== null ? loanAmount : parseFloat(amount),
+      previous_amount: 0,
+      new_amount: parseFloat(amount),
+      description: action === 'LOAN_GIVEN'
+        ? `${performedBy} gave a loan of ${money(loanAmount)}, recovered ${money(amount)} per month from ${logMonth}.`
+        : `${performedBy} added monthly ${adjustmentName(created)} (${action_type === 'Deduct' ? 'deduction' : 'addition'}) of ${money(amount)} from ${logMonth}${notes ? ` — ${notes}` : ''}.`,
+      details: {
+        kind: 'adjustment',
+        info: [
+          ...(loanAmount !== null ? [{ label: 'Loan amount given', value: loanAmount }] : []),
+          ...adjustmentInfo(created, true),
+          { label: 'Starts', value: logMonth }
+        ],
+        changes: diffRows([['Monthly amount', 0, parseFloat(amount)]]),
+        salary_before: before
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
+    });
+    await client.query('COMMIT');
+    res.status(201).json(created);
+    attachSalaryAfter(logId, employee_id, logMonth);
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
 // DELETE recurring adjustment
 router.delete('/recurring-adjustments/:id', authenticateToken, isAdmin, async (req, res) => {
+  let before = null;
+  let pre = null;
   try {
-    const result = await pool.query('DELETE FROM employee_recurring_adjustments WHERE id = $1 RETURNING *', [req.params.id]);
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' });
-    res.json({ message: 'Deleted successfully' });
+    pre = (await pool.query(
+      `SELECT employee_id, TO_CHAR(COALESCE(start_date, created_at::date), 'YYYY-MM') AS start_month
+       FROM employee_recurring_adjustments WHERE id = $1`, [req.params.id])).rows[0] || null;
+    if (pre) before = await getSalarySnapshot(pre.employee_id, isValidMonthStr(req.query.month) ? req.query.month : pre.start_month);
+  } catch (preErr) {
+    console.error('Salary snapshot before delete failed:', preErr.message);
+  }
+  const client = await pool.connect();
+  try {
+    await ensureRecurringPrincipalColumn();
+    await client.query('BEGIN');
+    const result = await removeRecurringFromMonth(client, req.params.id, req.query.month);
+    if (!result) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Not found' });
+    }
+    const logMonth = isValidMonthStr(req.query.month) ? req.query.month : result.start_month;
+    const performedBy = actorOf(req);
+    const amt = parseFloat(result.amount);
+    const logId = await recordSalaryAuditLog(client, {
+      employee_id: result.employee_id,
+      month: logMonth,
+      action: 'ADJUSTMENT_DELETED',
+      amount: amt,
+      previous_amount: amt,
+      new_amount: 0,
+      description: result.removed
+        ? `${performedBy} deleted monthly ${adjustmentName(result)} of ${money(amt)}.`
+        : `${performedBy} stopped monthly ${adjustmentName(result)} of ${money(amt)} from ${logMonth}; earlier months keep it.`,
+      details: {
+        kind: 'adjustment',
+        info: [
+          ...adjustmentInfo(result, true),
+          { label: 'Applied since', value: result.start_month },
+          { label: 'Effect', value: result.removed ? 'Deleted' : `Stopped from ${logMonth}` }
+        ],
+        changes: diffRows([['Monthly amount', amt, 0]]),
+        deleted_record: { ...result, removed: undefined },
+        salary_before: before
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
+    });
+    await client.query('COMMIT');
+    res.json({
+      message: result.removed ? 'Deleted successfully' : `Stopped from ${req.query.month}; earlier months are unchanged`
+    });
+    attachSalaryAfter(logId, result.employee_id, logMonth);
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
 // PUT (Edit) recurring adjustment
 router.put('/recurring-adjustments/:id', authenticateToken, isAdmin, async (req, res) => {
-  const { custom_label, amount, action_type, remaining_amount, start_date, notes } = req.body;
+  const { custom_label, amount, action_type, remaining_amount, notes, month } = req.body;
+  let before = null;
   try {
-    const result = await pool.query(
-      `UPDATE employee_recurring_adjustments 
-       SET custom_label = $1, amount = $2, action_type = $3, remaining_amount = $4, notes = $5,
-           start_date = COALESCE($6, start_date)
-       WHERE id = $7 RETURNING *`,
-      [custom_label, parseFloat(amount), action_type, remaining_amount ? parseFloat(remaining_amount) : null, notes || '', start_date || null, req.params.id]
-    );
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Not found' });
-    res.json(result.rows[0]);
+    const pre = (await pool.query(
+      `SELECT employee_id, TO_CHAR(COALESCE(start_date, created_at::date), 'YYYY-MM') AS start_month
+       FROM employee_recurring_adjustments WHERE id = $1`, [req.params.id])).rows[0];
+    if (pre) before = await getSalarySnapshot(pre.employee_id, isValidMonthStr(month) ? month : pre.start_month);
+  } catch (preErr) {
+    console.error('Salary snapshot before edit failed:', preErr.message);
+  }
+  const client = await pool.connect();
+  try {
+    await ensureRecurringPrincipalColumn();
+    await client.query('BEGIN');
+    const old = await loadRecurringForChange(client, req.params.id);
+    if (!old) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Not found' });
+    }
+    const row = await updateRecurringFromMonth(client, req.params.id, month, {
+      custom_label,
+      amount: parseFloat(amount),
+      action_type,
+      remaining_amount: remaining_amount ? parseFloat(remaining_amount) : null,
+      notes: notes || ''
+    });
+    const logMonth = isValidMonthStr(month) ? month : old.start_month;
+    const performedBy = actorOf(req);
+    const oldAmt = parseFloat(old.amount);
+    const newAmt = parseFloat(row.amount);
+    const logId = await recordSalaryAuditLog(client, {
+      employee_id: old.employee_id,
+      month: logMonth,
+      action: 'ADJUSTMENT_EDITED',
+      amount: newAmt,
+      previous_amount: oldAmt,
+      new_amount: newAmt,
+      description: `${performedBy} edited monthly ${adjustmentName(row)}: ${money(oldAmt)} → ${money(newAmt)} (${newAmt - oldAmt >= 0 ? '+' : '-'}${money(Math.abs(newAmt - oldAmt))}) from ${logMonth}.`,
+      details: {
+        kind: 'adjustment',
+        info: [
+          ...adjustmentInfo(row, true),
+          { label: 'Applies from', value: logMonth },
+          ...(row.id !== old.id ? [{ label: 'Earlier months', value: `Unchanged at ${money(oldAmt)}` }] : [])
+        ],
+        changes: diffRows([
+          ['Adjustment', adjustmentName(old), adjustmentName(row)],
+          ['Direction', old.action_type, row.action_type],
+          ['Monthly amount', oldAmt, newAmt],
+          ['Total limit / remaining', old.remaining_amount === null ? '—' : parseFloat(old.remaining_amount), row.remaining_amount === null ? '—' : parseFloat(row.remaining_amount)],
+          ['Note', old.notes || '', row.notes || '']
+        ]),
+        salary_before: before
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
+    });
+    await client.query('COMMIT');
+    res.json(row);
+    attachSalaryAfter(logId, old.employee_id, logMonth);
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -2871,6 +3483,8 @@ const handlePostFinancialAdjustment = async (req, res) => {
     return res.status(400).json({ error: 'Missing required fields' });
   }
 
+  const logMonth = String(date || new Date().toISOString().split('T')[0]).substring(0, 7);
+  const before = await getSalarySnapshot(employee_id, logMonth);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2896,20 +3510,29 @@ const handlePostFinancialAdjustment = async (req, res) => {
       }
     }
 
-    const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
-    const adjTypeDesc = action_type === 'Deduct' ? 'deduction' : 'addition';
-    await recordSalaryAuditLog(client, {
+    const performedBy = actorOf(req);
+    const created = result.rows[0];
+    const logId = await recordSalaryAuditLog(client, {
       employee_id,
-      month: (date || new Date().toISOString().split('T')[0]).substring(0, 7),
-      action: action_type === 'Deduct' ? 'DEDUCTION_CREATE' : 'ADDITION_CREATE',
-      new_value: `${custom_label || type} (${action_type}): ${parseFloat(amount).toFixed(2)}`,
+      month: logMonth,
+      action: adjustmentAddAction(created, false),
       amount: parseFloat(amount),
-      description: `${performedBy} added ${custom_label || type} ${adjTypeDesc} of SAR ${parseFloat(amount).toFixed(2)}${notes ? ` (${notes})` : ''}`,
-      performed_by: performedBy
+      previous_amount: 0,
+      new_amount: parseFloat(amount),
+      description: `${performedBy} added ${adjustmentName(created)} (${action_type === 'Deduct' ? 'deduction' : 'addition'}) of ${money(amount)} for ${logMonth}${notes ? ` — ${notes}` : ''}.`,
+      details: {
+        kind: 'adjustment',
+        info: adjustmentInfo(created, false),
+        changes: diffRows([['Amount', 0, parseFloat(amount)]]),
+        salary_before: before
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
 
     await client.query('COMMIT');
     res.status(201).json(result.rows[0]);
+    attachSalaryAfter(logId, employee_id, logMonth);
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message });
@@ -2920,6 +3543,16 @@ const handlePostFinancialAdjustment = async (req, res) => {
 
 // Shared handler for DELETE financial adjustments
 const handleDeleteFinancialAdjustment = async (req, res) => {
+  try {
+    const pre = await pool.query('SELECT employee_id, date FROM employee_financial_adjustments WHERE id = $1', [req.params.id]);
+    if (pre.rows[0]) {
+      const d = pre.rows[0].date;
+      const m = d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : String(d || '').substring(0, 7);
+      req._salaryBefore = await getSalarySnapshot(pre.rows[0].employee_id, m);
+    }
+  } catch (preErr) {
+    console.error('Salary snapshot before delete failed:', preErr.message);
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2947,22 +3580,33 @@ const handleDeleteFinancialAdjustment = async (req, res) => {
       }
     }
 
-    await client.query('DELETE FROM employee_financial_adjustments WHERE id = $1', [req.params.id]);
-
-    const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
-    const adjTypeDesc = adj.action_type === 'Deduct' ? 'deduction' : 'addition';
-    await recordSalaryAuditLog(client, {
+    // Logged before the row is deleted, so the deleted adjustment stays in the log.
+    const performedBy = actorOf(req);
+    const delMonth = (adj.date ? (adj.date instanceof Date ? `${adj.date.getFullYear()}-${String(adj.date.getMonth() + 1).padStart(2, '0')}` : String(adj.date).substring(0, 7)) : new Date().toISOString().substring(0, 7));
+    const logId = await recordSalaryAuditLog(client, {
       employee_id: adj.employee_id,
-      month: (adj.date ? String(adj.date) : new Date().toISOString().split('T')[0]).substring(0, 7),
-      action: adj.action_type === 'Deduct' ? 'DEDUCTION_DELETE' : 'ADDITION_DELETE',
-      previous_value: `${adj.custom_label || adj.type}: ${parseFloat(adj.amount).toFixed(2)}`,
+      month: delMonth,
+      action: 'ADJUSTMENT_DELETED',
       amount: parseFloat(adj.amount),
-      description: `${performedBy} deleted ${adj.custom_label || adj.type} ${adjTypeDesc} of SAR ${parseFloat(adj.amount).toFixed(2)}`,
-      performed_by: performedBy
+      previous_amount: parseFloat(adj.amount),
+      new_amount: 0,
+      description: `${performedBy} deleted ${adjustmentName(adj)} (${adj.action_type === 'Deduct' ? 'deduction' : 'addition'}) of ${money(adj.amount)}${adj.notes ? ` — ${adj.notes}` : ''}.`,
+      details: {
+        kind: 'adjustment',
+        info: adjustmentInfo(adj, false),
+        changes: diffRows([['Amount', parseFloat(adj.amount), 0]]),
+        deleted_record: adj,
+        salary_before: req._salaryBefore || null
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
+
+    await client.query('DELETE FROM employee_financial_adjustments WHERE id = $1', [req.params.id]);
 
     await client.query('COMMIT');
     res.json({ message: 'Deleted successfully' });
+    attachSalaryAfter(logId, adj.employee_id, delMonth);
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message });
@@ -2974,6 +3618,17 @@ const handleDeleteFinancialAdjustment = async (req, res) => {
 // Shared handler for PUT financial adjustments
 const handlePutFinancialAdjustment = async (req, res) => {
   const { type, custom_label, action_type, amount, date, notes } = req.body;
+  let before = null;
+  try {
+    const pre = await pool.query('SELECT employee_id, date FROM employee_financial_adjustments WHERE id = $1', [req.params.id]);
+    if (pre.rows[0]) {
+      const d = pre.rows[0].date;
+      const m = d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : String(d || '').substring(0, 7);
+      before = await getSalarySnapshot(pre.rows[0].employee_id, m);
+    }
+  } catch (preErr) {
+    console.error('Salary snapshot before edit failed:', preErr.message);
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -3015,21 +3670,37 @@ const handlePutFinancialAdjustment = async (req, res) => {
       }
     }
 
-    const performedBy = req.user?.username || req.user?.name || req.user?.email || 'Admin';
-    const adjTypeDesc = updatedActionType === 'Deduct' ? 'deduction' : 'addition';
-    await recordSalaryAuditLog(client, {
+    const performedBy = actorOf(req);
+    const updated = result.rows[0];
+    const ud = updated.date;
+    const editMonth = ud instanceof Date ? `${ud.getFullYear()}-${String(ud.getMonth() + 1).padStart(2, '0')}` : String(ud || '').substring(0, 7);
+    const oldAmt = parseFloat(oldAdj.amount);
+    const logId = await recordSalaryAuditLog(client, {
       employee_id,
-      month: (updatedDate ? String(updatedDate) : new Date().toISOString().split('T')[0]).substring(0, 7),
-      action: updatedActionType === 'Deduct' ? 'DEDUCTION_UPDATE' : 'ADDITION_UPDATE',
-      previous_value: `${oldAdj.custom_label || oldAdj.type}: ${parseFloat(oldAdj.amount).toFixed(2)}`,
-      new_value: `${updatedCustomLabel || updatedType}: ${parseFloat(updatedAmount).toFixed(2)}`,
-      amount: updatedAmount,
-      description: `${performedBy} updated ${updatedCustomLabel || updatedType} ${adjTypeDesc} from SAR ${parseFloat(oldAdj.amount).toFixed(2)} to SAR ${parseFloat(updatedAmount).toFixed(2)}`,
-      performed_by: performedBy
+      month: editMonth,
+      action: 'ADJUSTMENT_EDITED',
+      amount: parseFloat(updatedAmount),
+      previous_amount: oldAmt,
+      new_amount: parseFloat(updatedAmount),
+      description: `${performedBy} edited ${adjustmentName(updated)}: ${money(oldAmt)} → ${money(updatedAmount)} (${parseFloat(updatedAmount) - oldAmt >= 0 ? '+' : '-'}${money(Math.abs(parseFloat(updatedAmount) - oldAmt))}).`,
+      details: {
+        kind: 'adjustment',
+        info: adjustmentInfo(updated, false),
+        changes: diffRows([
+          ['Adjustment', adjustmentName(oldAdj), adjustmentName(updated)],
+          ['Direction', oldAdj.action_type, updatedActionType],
+          ['Amount', oldAmt, parseFloat(updatedAmount)],
+          ['Note', oldAdj.notes || '', updatedNotes || '']
+        ]),
+        salary_before: before
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
     });
 
     await client.query('COMMIT');
     res.json(result.rows[0]);
+    attachSalaryAfter(logId, employee_id, editMonth);
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: err.message });
@@ -3198,21 +3869,34 @@ router.get('/payments-all', authenticateToken, async (req, res) => {
 });
 
 // GET salary audit logs
+// Salary financial activity log, newest first. Filters: month ('YYYY-MM'), employee_id,
+// action (exact), search (employee, user or description). Legacy entries are returned as stored.
 router.get('/audit-logs', authenticateToken, async (req, res) => {
-  const { employee_id, month, limit = 200 } = req.query;
+  const { employee_id, month, action, search, limit = 300 } = req.query;
   try {
+    await ensureSalaryLogColumns().catch(() => {});
     let query = 'SELECT * FROM salary_audit_logs WHERE 1=1';
     const params = [];
     if (employee_id) {
       params.push(employee_id);
       query += ' AND employee_id = $' + params.length;
     }
-    if (month) {
+    if (month && month !== 'All') {
       params.push(month);
       query += ' AND month = $' + params.length;
     }
-    params.push(parseInt(limit) || 200);
-    query += ' ORDER BY created_at DESC LIMIT $' + params.length;
+    if (action && action !== 'All') {
+      params.push(String(action).split(','));
+      query += ' AND action = ANY($' + params.length + ')';
+    }
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim().toLowerCase()}%`);
+      const i = params.length;
+      query += ` AND (LOWER(COALESCE(employee_name, '')) LIKE $${i} OR LOWER(COALESCE(employee_code, '')) LIKE $${i}
+                  OR LOWER(COALESCE(performed_by, '')) LIKE $${i} OR LOWER(COALESCE(description, '')) LIKE $${i})`;
+    }
+    params.push(Math.min(parseInt(limit, 10) || 300, 1000));
+    query += ' ORDER BY created_at DESC, id DESC LIMIT $' + params.length;
 
     const result = await pool.query(query, params);
     res.json(result.rows);

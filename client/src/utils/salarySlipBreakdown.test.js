@@ -98,7 +98,7 @@ test('prints full attendance status names in a readable two-line grid', () => {
     late: 4
   });
 
-  for (const label of ['Present: 22', 'Absent: 1', 'Leave: 2', 'Holiday: 1', 'Overtime: 3', 'Late: 4']) {
+  for (const label of ['Present: 22', 'Absent: 1', 'Leave: 2', 'Holiday: 1', 'Only OT Days: 3', 'Late: 4']) {
     assert.ok(summary.includes(label), `Expected attendance summary to include ${label}`);
   }
   assert.doesNotMatch(summary, /\b(?:P|A|L|H|OOT):/);

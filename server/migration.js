@@ -540,6 +540,16 @@ async function runProductionMigration() {
       );
       CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_emp ON salary_audit_logs(employee_id);
       CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month ON salary_audit_logs(month);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS details JSONB;
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS previous_amount NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS new_amount NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS difference NUMERIC(12, 2);
+      ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS performed_by_id INTEGER;
+      CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month_created ON salary_audit_logs(month, created_at DESC);
+      -- Salary logs are permanent: deleting an employee keeps their log rows (name and code are stored on each row).
+      ALTER TABLE salary_audit_logs DROP CONSTRAINT IF EXISTS salary_audit_logs_employee_id_fkey;
+      ALTER TABLE salary_audit_logs ADD CONSTRAINT salary_audit_logs_employee_id_fkey
+        FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE SET NULL;
 
       CREATE TABLE IF NOT EXISTS employee_payroll_payments (
         id SERIAL PRIMARY KEY,
@@ -594,6 +604,8 @@ async function runProductionMigration() {
       ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS notes TEXT;
       ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS start_date DATE DEFAULT CURRENT_DATE;
       ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS end_date DATE;
+      ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS principal_amount NUMERIC(10, 2);
+      ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS continued_from INTEGER;
 
       ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS dynamic_adjustments JSONB DEFAULT '{}'::jsonb;
       ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS cash_paid NUMERIC(10, 2) DEFAULT 0;

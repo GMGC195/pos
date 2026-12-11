@@ -691,6 +691,23 @@ const runWithStartupRetry = async (fn, maxRetries = 3) => {
       await pool.query('CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month ON salary_audit_logs(month)');
       await pool.query('CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_created ON salary_audit_logs(created_at DESC)');
     } catch (e) {}
+    try {
+      // Structured financial log fields (old/new amounts, details) and permanent rows.
+      await pool.query(`
+        ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS details JSONB;
+        ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS previous_amount NUMERIC(12, 2);
+        ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS new_amount NUMERIC(12, 2);
+        ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS difference NUMERIC(12, 2);
+        ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS performed_by_id INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month_created ON salary_audit_logs(month, created_at DESC);
+        -- Salary logs are permanent: deleting an employee keeps their log rows (name and code are stored on each row).
+        ALTER TABLE salary_audit_logs DROP CONSTRAINT IF EXISTS salary_audit_logs_employee_id_fkey;
+        ALTER TABLE salary_audit_logs ADD CONSTRAINT salary_audit_logs_employee_id_fkey
+          FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE SET NULL;
+      `);
+    } catch (e) {
+      console.error('salary_audit_logs upgrade failed:', e.message);
+    }
 
     // Create credit_audit_logs table for Khata adjustments & balance reset tracking
     await pool.query(`

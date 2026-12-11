@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import { CURRENCY } from '../config';
 import { useAuth } from '../contexts/AuthContext';
+import { BRAND_NAME } from '../branding';
+import SalaryActivityLog, { actionMeta, normalizeSalaryLog } from '../components/SalaryActivityLog';
 import { getSaudiCurrentMonthStr, getSaudiPreviousMonthStr, formatSaudiDateTime } from '../utils/timezone';
 
 export default function Logs() {
@@ -88,7 +90,7 @@ export default function Logs() {
           params.category = 'Orders';
         }
       }
-      if (actionFilter !== 'All') {
+      if (actionFilter !== 'All' && activeTab !== 'salary') {
         params.action = actionFilter;
       }
       if (searchQuery.trim()) {
@@ -116,6 +118,10 @@ export default function Logs() {
   };
 
   useEffect(() => {
+    setActionFilter('All');
+  }, [activeTab]);
+
+  useEffect(() => {
     loadLogs();
   }, [activeTab, selectedMonth, actionFilter]);
 
@@ -136,8 +142,9 @@ export default function Logs() {
           return false;
         }
       }
-      // Action filter
-      if (actionFilter !== 'All' && log.action !== actionFilter) {
+      // Action filter (Salary tab: readable labels, which also cover older action names)
+      const actionKey = activeTab === 'salary' ? actionMeta(log.action).label : log.action;
+      if (actionFilter !== 'All' && actionKey !== actionFilter) {
         return false;
       }
       // Search query (if not queried on server)
@@ -155,16 +162,16 @@ export default function Logs() {
       }
       return true;
     });
-  }, [logsData, branchFilter, actionFilter, searchQuery]);
+  }, [logsData, branchFilter, actionFilter, searchQuery, activeTab]);
 
   // Unique actions list for dropdown filter
   const availableActions = useMemo(() => {
     const set = new Set();
     logsData.forEach(l => {
-      if (l.action) set.add(l.action);
+      if (l.action) set.add(activeTab === 'salary' ? actionMeta(l.action).label : l.action);
     });
     return Array.from(set).sort();
-  }, [logsData]);
+  }, [logsData, activeTab]);
 
   // Format Helpers
   const formatTimestamp = (ts) => {
@@ -200,8 +207,33 @@ export default function Logs() {
       return;
     }
 
+    if (activeTab === 'salary') {
+      const money = (v) => (v === null || v === undefined ? '' : Number(v).toFixed(2));
+      const sRows = [
+        [`${BRAND_NAME} - SALARY FINANCIAL ACTIVITY LOG`, '', '', '', '', '', '', '', ''],
+        [`Exported On: ${new Date().toISOString().slice(0, 10)}`, '', `Month: ${selectedMonth}`, '', `Total Records: ${filteredLogs.length}`],
+        [],
+        ['#', 'Date & Time', 'Action', 'Employee', 'Month', 'Performed By', 'Previous', 'New', 'Difference', 'Details']
+      ];
+      filteredLogs.map(normalizeSalaryLog).forEach((l, idx) => {
+        const changes = (l.details?.changes || []).map(c => `${c.label}: ${c.old ?? '—'} → ${c.new ?? '—'}`).join('; ');
+        sRows.push([
+          idx + 1, formatTimestamp(l.created_at), actionMeta(l.action).label, l.employee_name || '-', l.month || '-',
+          l.performed_by || 'SYSTEM', money(l.previous_amount), money(l.new_amount), money(l.difference),
+          [l.description, changes].filter(Boolean).join(' | ')
+        ]);
+      });
+      const sWs = XLSX.utils.aoa_to_sheet(sRows);
+      sWs['!cols'] = [{ wch: 5 }, { wch: 22 }, { wch: 24 }, { wch: 22 }, { wch: 9 }, { wch: 16 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 80 }];
+      const sWb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(sWb, sWs, 'Salary Activity');
+      XLSX.writeFile(sWb, `Salary_Activity_${selectedMonth}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('Salary activity exported to Excel');
+      return;
+    }
+
     const rows = [
-      [`PIZZA SHOP - ACTIVITY AUDIT LOGS (${activeTab.toUpperCase()})`, '', '', '', '', '', '', ''],
+      [`${BRAND_NAME} - ACTIVITY AUDIT LOGS (${activeTab.toUpperCase()})`, '', '', '', '', '', '', ''],
       [`Exported On: ${new Date().toISOString().slice(0, 10)}`, '', `Period: ${selectedMonth}`, '', `Total Records: ${filteredLogs.length}`, '', '', ''],
       [],
       ['#', 'Date & Time', 'Module', 'Action', 'Entity / Name', 'Description', 'Reason / Remarks', 'Performed By', 'Branch']
@@ -239,7 +271,22 @@ export default function Logs() {
       return;
     }
 
-    const tableRows = filteredLogs.map((log, idx) => `
+    const isSalary = activeTab === 'salary';
+    const fmt = (v) => (v === null || v === undefined ? '—' : `${Number(v).toFixed(2)}`);
+    const tableRows = isSalary ? filteredLogs.map(normalizeSalaryLog).map((l, idx) => `
+      <tr>
+        <td style="text-align: center;">${idx + 1}</td>
+        <td>${formatTimestamp(l.created_at)}</td>
+        <td><b>${actionMeta(l.action).label}</b></td>
+        <td>${l.employee_name || '-'}</td>
+        <td>${l.month || '-'}</td>
+        <td>${l.performed_by || 'SYSTEM'}</td>
+        <td style="text-align: right;">${fmt(l.previous_amount)}</td>
+        <td style="text-align: right;"><b>${fmt(l.new_amount)}</b></td>
+        <td style="text-align: right;">${l.difference === null ? '—' : (l.difference > 0 ? '+' : '') + Number(l.difference).toFixed(2)}</td>
+        <td>${l.description || '-'}</td>
+      </tr>
+    `).join('') : filteredLogs.map((log, idx) => `
       <tr>
         <td style="text-align: center;">${idx + 1}</td>
         <td>${formatTimestamp(log.created_at)}</td>
@@ -273,7 +320,7 @@ export default function Logs() {
       <body>
         <div class="header">
           <div>
-            <div class="title">PIZZA SHOP - SYSTEM ACTIVITY & AUDIT LOGS</div>
+            <div class="title">${BRAND_NAME} - ${isSalary ? 'SALARY FINANCIAL ACTIVITY LOG' : 'SYSTEM ACTIVITY & AUDIT LOGS'}</div>
             <div style="font-size: 11px; color: #64748b;">Category: ${activeTab.toUpperCase()} • Records: ${filteredLogs.length}</div>
           </div>
           <div style="text-align: right;">
@@ -284,7 +331,18 @@ export default function Logs() {
 
         <table>
           <thead>
-            <tr>
+            ${isSalary ? `<tr>
+              <th style="width: 35px; text-align: center;">#</th>
+              <th>Date & Time</th>
+              <th>Action</th>
+              <th>Employee</th>
+              <th>Month</th>
+              <th>By</th>
+              <th style="text-align: right;">Previous</th>
+              <th style="text-align: right;">New</th>
+              <th style="text-align: right;">Difference</th>
+              <th>Details</th>
+            </tr>` : `<tr>
               <th style="width: 35px; text-align: center;">#</th>
               <th>Date & Time</th>
               <th>Module</th>
@@ -294,7 +352,7 @@ export default function Logs() {
               <th>Reason</th>
               <th>By</th>
               <th>Branch</th>
-            </tr>
+            </tr>`}
           </thead>
           <tbody>
             ${tableRows}
@@ -668,8 +726,6 @@ export default function Logs() {
                   <th style={{ padding: '10px 14px' }}>Employee</th>
                   <th style={{ padding: '10px 14px' }}>Branch</th>
                   <th style={{ padding: '10px 14px', textAlign: 'right' }}>Base (SAR)</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'center' }}>Duty Hrs</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'center' }}>OT Hrs</th>
                   <th style={{ padding: '10px 14px', textAlign: 'right' }}>Base Earned</th>
                   <th style={{ padding: '10px 14px', textAlign: 'right' }}>Net Payable</th>
                   <th style={{ padding: '10px 14px', textAlign: 'right' }}>Paid</th>
@@ -680,7 +736,7 @@ export default function Logs() {
               <tbody>
                 {payrollExpensesData.length === 0 ? (
                   <tr>
-                    <td colSpan={11} style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)' }}>
+                    <td colSpan={9} style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)' }}>
                       No payroll calculations found for {selectedMonth}.
                     </td>
                   </tr>
@@ -695,8 +751,6 @@ export default function Logs() {
                         <td style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text)' }}>{emp.name}</td>
                         <td style={{ padding: '10px 14px', color: 'var(--text-secondary)' }}>{emp.branch || 'Branch 1'}</td>
                         <td style={{ padding: '10px 14px', textAlign: 'right' }}>{parseFloat(emp.base_salary || 0).toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'center' }}>{emp.duty_hours || emp.worked_hours || 0}h</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'center' }}>{emp.overtime_hours || 0}h</td>
                         <td style={{ padding: '10px 14px', textAlign: 'right' }}>{parseFloat(emp.payable_salary || emp.base_salary || 0).toFixed(2)}</td>
                         <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: '#166534' }}>{net.toFixed(2)}</td>
                         <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: '#0369a1' }}>{paid.toFixed(2)}</td>
@@ -791,8 +845,16 @@ export default function Logs() {
             </table>
           </div>
         </div>
+      ) : activeTab === 'salary' ? (
+        /* Salary financial activity: who changed which employee's money, old vs new */
+        <SalaryActivityLog
+          logs={filteredLogs}
+          loading={loading}
+          showFilters={false}
+          emptyText={`No salary activity for ${selectedMonth === 'All' ? 'any month' : selectedMonth}.`}
+        />
       ) : (
-        /* Unified Activity Logs Table (For All Logs, Khata, Orders, and Salary Activity) */
+        /* Unified Activity Logs Table (For All Logs, Khata, Orders) */
         <div style={{ background: 'var(--surface)', border: '1px solid var(--surface-3)', borderRadius: 12, overflow: 'hidden' }}>
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>

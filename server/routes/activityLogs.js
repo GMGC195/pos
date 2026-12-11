@@ -71,7 +71,6 @@ router.get('/', authenticateToken, async (req, res) => {
     // 1. Explicit activity_logs entries
     // 2. Khata audit logs from credit_audit_logs
     // 3. Salary audit logs from salary_audit_logs
-    // 4. Salary payments from employee_payroll_payments
     // 5. Order cancellation/return logs from orders table
 
     let unionParts = [];
@@ -126,7 +125,8 @@ router.get('/', authenticateToken, async (req, res) => {
         COALESCE(sal.description, sal.action) AS description,
         sal.description AS reason,
         CASE WHEN sal.previous_value IS NOT NULL THEN jsonb_build_object('value', sal.previous_value) ELSE NULL END AS old_data,
-        jsonb_build_object('value', sal.new_value, 'amount', sal.amount) AS new_data,
+        jsonb_build_object('value', sal.new_value, 'amount', sal.amount, 'previous_amount', sal.previous_amount, 'new_amount', sal.new_amount, 'difference', sal.difference)
+          || COALESCE(sal.details, '{}'::jsonb) AS new_data,
         sal.performed_by,
         'All' AS branch,
         sal.month,
@@ -134,25 +134,8 @@ router.get('/', authenticateToken, async (req, res) => {
       FROM salary_audit_logs sal
     `);
 
-    // Part 4: employee_payroll_payments (Salary)
-    unionParts.push(`
-      SELECT 
-        'pay_' || pay.id::text AS log_id,
-        'Salary' AS module,
-        'Salary Payment' AS action,
-        pay.employee_id::text AS entity_id,
-        COALESCE(e.name, 'Employee #' || pay.employee_id) AS entity_name,
-        'Payment of SAR ' || pay.amount || ' via ' || pay.payment_method || ' (Notes: ' || COALESCE(pay.notes, '-') || ')' AS description,
-        pay.notes AS reason,
-        NULL::jsonb AS old_data,
-        jsonb_build_object('amount', pay.amount, 'payment_method', pay.payment_method, 'notes', pay.notes) AS new_data,
-        pay.paid_by AS performed_by,
-        COALESCE(e.branch, 'All') AS branch,
-        pay.month,
-        pay.created_at
-      FROM employee_payroll_payments pay
-      LEFT JOIN employees e ON pay.employee_id = e.id
-    `);
+    // (Salary payments are not added from employee_payroll_payments: every payment already has a
+    // SALARY_PAID entry in salary_audit_logs, and listing both showed each payment twice.)
 
     // Part 5: orders (Cancelled or Returned)
     unionParts.push(`

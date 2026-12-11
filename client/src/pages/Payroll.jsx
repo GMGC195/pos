@@ -5,7 +5,7 @@ import {
   Calculator, Settings, User, Clock, CalendarDays, Plus, Banknote, Users, 
   TrendingUp, Search, RefreshCw, X, AlertTriangle, AlertCircle, FileText, Percent, 
   CheckCircle, HelpCircle, Edit2, Printer, Save, Trash2, MoreVertical, Lock,
-  Table, Unlock, RotateCcw, ArrowRightCircle, CreditCard, BookOpen, FileSpreadsheet, Download
+  Table, Unlock, RotateCcw, ArrowRightCircle, CreditCard, BookOpen, FileSpreadsheet, Download, ListChecks
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
 import { CURRENCY } from '../config'
@@ -17,6 +17,8 @@ import EditAttendanceModal from '../components/EditAttendanceModal'
 import EmployeeKhataModal from '../components/EmployeeKhataModal'
 import { getSaudiCurrentMonthStr, getSaudiPreviousMonthStr, formatSaudiDateTime, formatMonthDisplay } from '../utils/timezone'
 import { printSalarySlipViaRawBT } from '../utils/rawbtPrinter'
+import { BRAND_NAME } from '../branding'
+import SalaryActivityLog from '../components/SalaryActivityLog'
 import {
   SALARY_SLIP_LAYOUT_CSS,
   getSalarySlipExtras,
@@ -166,6 +168,25 @@ export default function Payroll() {
   const [refreshing, setRefreshing] = useState(false)
   const [attendanceModalEmp, setAttendanceModalEmp] = useState(null)
   const [attendanceModalDate, setAttendanceModalDate] = useState(null)
+  const [otLogEmpId, setOtLogEmpId] = useState(null) // employee whose Salary Log is open
+  const [salaryLogRows, setSalaryLogRows] = useState([])
+  const [salaryLogLoading, setSalaryLogLoading] = useState(false)
+
+  // Salary financial activity (payments, adjustments added / edited / deleted) for one employee & month
+  const openSalaryLog = async (empId) => {
+    setOtLogEmpId(empId)
+    setSalaryLogRows([])
+    setSalaryLogLoading(true)
+    try {
+      const res = await axios.get('/api/payroll/audit-logs', { params: { employee_id: empId, month: selectedMonth, limit: 500 } })
+      setSalaryLogRows(Array.isArray(res.data) ? res.data : [])
+    } catch (err) {
+      console.error(err)
+      toast.error('Failed to load salary log')
+    } finally {
+      setSalaryLogLoading(false)
+    }
+  }
 
   const handleOpenAttendanceDetail = (emp, dateStr) => {
     if (!emp) return;
@@ -578,7 +599,7 @@ export default function Payroll() {
     }
   }, [selectedMonth, selectedEmployeeForModal?.id])
 
-  // Calculate total additions and deductions (Total Expense / Adjustments)
+  // Calculate total additions and deductions (net adjustments to payable salary; not Total Expense)
   const calculateTotalAdjustments = (row) => {
     let dynamicTotal = 0;
     
@@ -1982,7 +2003,7 @@ export default function Payroll() {
     const deductions = parseFloat(emp.deductions || 0);
 
     const rows = [
-      ['PIZZA SHOP - EMPLOYEE SALARY STATEMENT', '', '', '', ''],
+      [`${BRAND_NAME} - EMPLOYEE SALARY STATEMENT`, '', '', '', ''],
       [`Pay Period: ${selectedMonth}`, '', `Date Generated: ${new Date().toISOString().slice(0, 10)}`, '', ''],
       [],
       ['EMPLOYEE INFORMATION', '', '', '', ''],
@@ -1991,7 +2012,7 @@ export default function Payroll() {
       [],
       ['EARNINGS & DUTY BREAKDOWN', '', 'AMOUNT (SAR)', '', ''],
       ['Monthly Base Salary', '', baseSal.toFixed(2), '', ''],
-      ['Worked Duty Hours', '', `${emp.duty_hours || emp.worked_hours || 0} hrs`, '', ''],
+      ['Worked Duty Hours', '', `${emp.worked_duty_hours ?? emp.duty_hours ?? emp.worked_hours ?? 0} hrs`, '', ''],
       ['Payable Base Salary', '', payableSal.toFixed(2), '', ''],
       ['Overtime Hours & Pay', `${otHours} hrs`, otPay.toFixed(2), '', ''],
       ['Bonus', '', bonus.toFixed(2), '', ''],
@@ -2244,7 +2265,7 @@ export default function Payroll() {
       <body>
         <div class="header">
           <div>
-            <div class="brand-title">PIZZA SHOP</div>
+            <div class="brand-title">${BRAND_NAME}</div>
             <div class="sub-title">OFFICIAL EMPLOYEE SALARY STATEMENT</div>
           </div>
           <div style="text-align: right;">
@@ -2272,7 +2293,7 @@ export default function Payroll() {
           </div>
           <div class="info-item">
             <span class="info-label">Worked Duty Hours:</span>
-            <span class="info-val">${emp.duty_hours || emp.worked_hours || 0} hrs</span>
+            <span class="info-val">${emp.worked_duty_hours ?? emp.duty_hours ?? emp.worked_hours ?? 0} hrs</span>
           </div>
           <div class="info-item attendance-info">
             <span class="info-label">Attendance Summary:</span>
@@ -2452,7 +2473,7 @@ export default function Payroll() {
     });
 
     const rows = [
-      [`PIZZA SHOP - MONTHLY PAYROLL SHEET (${selectedMonth})`, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+      [`${BRAND_NAME} - MONTHLY PAYROLL SHEET (${selectedMonth})`, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''],
       [`Date Exported: ${new Date().toISOString().slice(0, 10)}`, '', `Branch Filter: ${selectedBranchFilter}`, '', `Total Employees: ${filtered.length}`, '', '', '', '', '', '', '', '', '', '', '', ''],
       [],
       [
@@ -2495,7 +2516,7 @@ export default function Payroll() {
         emp.branch || 'Branch 1',
         emp.role || emp.designation || 'Staff',
         base.toFixed(2),
-        `${emp.duty_hours || emp.worked_hours || 0} hrs`,
+        `${emp.worked_duty_hours ?? emp.duty_hours ?? emp.worked_hours ?? 0} hrs`,
         `${emp.overtime_hours || 0} hrs`,
         earned.toFixed(2),
         ot.toFixed(2),
@@ -2571,7 +2592,7 @@ export default function Payroll() {
           <td>${emp.employee_code || emp.id || '-'}</td>
           <td>${emp.branch || 'Branch 1'}</td>
           <td class="text-right">${base.toFixed(2)}</td>
-          <td class="text-center">${emp.duty_hours || emp.worked_hours || 0}h</td>
+          <td class="text-center">${emp.worked_duty_hours ?? emp.duty_hours ?? emp.worked_hours ?? 0}h</td>
           <td class="text-center">${emp.overtime_hours || 0}h</td>
           <td class="text-right">${parseFloat(emp.payable_salary || base).toFixed(2)}</td>
           <td class="text-right" style="font-weight: 800; color: #166534;">${net.toFixed(2)}</td>
@@ -2608,7 +2629,7 @@ export default function Payroll() {
       <body>
         <div class="header">
           <div>
-            <div class="title">PIZZA SHOP - MONTHLY PAYROLL SHEET</div>
+            <div class="title">${BRAND_NAME} - MONTHLY PAYROLL SHEET</div>
             <div style="font-size: 11px; color: #64748b;">Branch: ${selectedBranchFilter} • Total Accounts: ${filtered.length}</div>
           </div>
           <div style="text-align: right;">
@@ -2781,7 +2802,9 @@ export default function Payroll() {
       amount: amt,
       action_type: customAdjAction,
       date: `${selectedMonth}-15`,
-      start_date: `${selectedMonth}-01`,
+      // Editing must not move a recurring item's start month: a loan's start month is the month
+      // it was given, which is where Total Expense counts it. The server keeps start_date when omitted.
+      ...(wasEditing ? {} : { start_date: `${selectedMonth}-01` }),
       remaining_amount: customAdjTotalLimit ? parseFloat(customAdjTotalLimit) : null,
       notes: customAdjNotes
     };
@@ -2823,7 +2846,8 @@ export default function Payroll() {
     try {
       if (wasEditing) {
         if (isRecurring) {
-          await axios.put(`/api/payroll/recurring-adjustments/${editId}`, payload);
+          // month: the change applies from this month on; earlier months keep their values.
+          await axios.put(`/api/payroll/recurring-adjustments/${editId}`, { ...payload, month: selectedMonth });
         } else {
           await axios.put(`/api/payroll/financial-adjustments/${editId}`, payload);
         }
@@ -2881,7 +2905,8 @@ export default function Payroll() {
 
     try {
       if (type === 'Repeated Monthly') {
-        await axios.delete(`/api/payroll/recurring-adjustments/${id}`);
+        // Stops it from this month on; earlier months that used it are not changed.
+        await axios.delete(`/api/payroll/recurring-adjustments/${id}?month=${selectedMonth}`);
       } else if (type === 'Adjustment Column') {
         await axios.delete(`/api/payroll/adjustment-types/${id}`);
       } else {
@@ -3040,10 +3065,10 @@ export default function Payroll() {
 
     return (
       <>
-        {/* 1. Hours & Overtime Summary (2x2 on mobile, 4-col on desktop) */}
+        {/* 1. Hours & Overtime Summary (2x2 on mobile, 4-col + Log button on desktop) */}
         <div style={{ 
           display: 'grid', 
-          gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : 'repeat(4, minmax(0, 1fr))', 
+          gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : 'repeat(4, minmax(0, 1fr)) auto', 
           gap: '8px', 
           marginBottom: '10px' 
         }}>
@@ -3072,7 +3097,119 @@ export default function Payroll() {
               {displayOtPay > 0 ? `+${CURRENCY} ${displayOtPay.toFixed(2)}` : displayOtPay < 0 ? `-${CURRENCY} ${Math.abs(displayOtPay).toFixed(2)}` : `${CURRENCY} 0.00`}
             </span>
           </div>
+          <button
+            type="button"
+            onClick={() => openSalaryLog(targetEmpData.id)}
+            title="Salary payments and adjustment changes for this month"
+            style={{
+              gridColumn: isMobile ? 'span 2' : 'auto',
+              display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '5px',
+              padding: '6px 12px', borderRadius: '8px', border: '1px solid #ddd6fe',
+              background: '#f5f3ff', color: '#6d28d9', fontSize: '12px', fontWeight: 800, cursor: 'pointer'
+            }}
+          >
+            <ListChecks size={13} />
+            Log
+          </button>
         </div>
+
+        {/* Salary Log: payments and adjustment changes for this employee & month */}
+        {otLogEmpId === targetEmpData.id && (
+          <div
+            onClick={() => setOtLogEmpId(null)}
+            style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '12px' }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              style={{ background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '1000px', maxHeight: '88vh', display: 'flex', flexDirection: 'column', boxShadow: '0 20px 40px rgba(0,0,0,0.25)' }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid #e2e8f0' }}>
+                <div>
+                  <div style={{ fontSize: '14px', fontWeight: 800, color: '#1e293b' }}>Salary Log</div>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>
+                    {targetEmpData.name} · {formatMonthDisplay ? formatMonthDisplay(selectedMonth) : selectedMonth} · payments and adjustments
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => openSalaryLog(targetEmpData.id)}
+                    title="Refresh"
+                    style={{ background: 'none', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '4px 6px', cursor: 'pointer', color: '#475569', display: 'inline-flex' }}
+                  >
+                    <RefreshCw size={14} className={salaryLogLoading ? 'spin' : ''} />
+                  </button>
+                  <button type="button" onClick={() => setOtLogEmpId(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }} title="Close">
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+              <div style={{ overflow: 'auto', padding: '12px 16px' }}>
+                <SalaryActivityLog
+                  logs={salaryLogRows}
+                  loading={salaryLogLoading}
+                  compact
+                  emptyText={`No salary payments or adjustment changes for ${targetEmpData.name} in ${selectedMonth} yet.`}
+                />
+
+                {/* The month's actual records, including ones created before logging existed */}
+                {(() => {
+                  const pays = Array.isArray(targetEmpData.payments) ? targetEmpData.payments : [];
+                  const adjs = [...givenAdjs, ...deductAdjs];
+                  const cell = { padding: '6px 8px', fontSize: '12px', borderBottom: '1px solid #f1f5f9', whiteSpace: 'nowrap' };
+                  const head = { ...cell, fontSize: '10.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase', background: '#f8fafc', textAlign: 'left' };
+                  const when = (v) => v ? new Date(v).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+                  return (
+                    <div style={{ marginTop: '16px' }}>
+                      <div style={{ fontSize: '12px', fontWeight: 800, color: '#1e293b', marginBottom: '6px' }}>Recorded for this month</div>
+                      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '12px' }}>
+                        <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', overflow: 'auto' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                            <thead><tr><th style={head}>Payment date</th><th style={head}>Method</th><th style={{ ...head, textAlign: 'right' }}>Amount</th><th style={head}>Paid by</th></tr></thead>
+                            <tbody>
+                              {pays.length === 0 ? (
+                                <tr><td colSpan={4} style={{ ...cell, color: '#94a3b8', textAlign: 'center' }}>No salary paid this month</td></tr>
+                              ) : pays.map((p, i) => (
+                                <tr key={p.id || i}>
+                                  <td style={cell}>{when(p.created_at)}</td>
+                                  <td style={cell}>{String(p.payment_method || '').toLowerCase() === 'bank' ? 'Card / Bank' : (p.payment_method || 'Cash')}</td>
+                                  <td style={{ ...cell, textAlign: 'right', fontWeight: 800, color: '#166534' }}>{CURRENCY} {parseFloat(p.amount || 0).toFixed(2)}</td>
+                                  <td style={{ ...cell, color: '#6d28d9', fontWeight: 700 }}>{p.paid_by || '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', overflow: 'auto' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                            <thead><tr><th style={head}>Adjustment</th><th style={head}>Repeats</th><th style={{ ...head, textAlign: 'right' }}>Amount</th><th style={head}>Added on</th></tr></thead>
+                            <tbody>
+                              {!isThisEmpLoaded ? (
+                                <tr><td colSpan={4} style={{ ...cell, color: '#94a3b8', textAlign: 'center' }}>Loading adjustments…</td></tr>
+                              ) : adjs.length === 0 ? (
+                                <tr><td colSpan={4} style={{ ...cell, color: '#94a3b8', textAlign: 'center' }}>No adjustments this month</td></tr>
+                              ) : adjs.map((a, i) => {
+                                const give = a.action_type === 'Give' || a.action_type === 'Add';
+                                return (
+                                  <tr key={`${a.repetition}-${a.id || i}`}>
+                                    <td style={{ ...cell, fontWeight: 700 }}>{a.custom_label || a.type || 'Adjustment'}</td>
+                                    <td style={cell}>{a.repetition === 'Repeated Monthly' ? 'Monthly' : 'This month'}</td>
+                                    <td style={{ ...cell, textAlign: 'right', fontWeight: 800, color: give ? '#166534' : '#b91c1c' }}>{give ? '+' : '-'}{CURRENCY} {parseFloat(a.amount || 0).toFixed(2)}</td>
+                                    <td style={{ ...cell, color: '#64748b' }}>{when(a.created_at)}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 3. Financials, Deductions Breakdown & Payment Box */}
         <div style={{ background: '#f8fafc', padding: '8px 12px', borderRadius: '10px', border: '1px solid #e2e8f0', marginBottom: '10px' }}>
@@ -3250,8 +3387,10 @@ export default function Payroll() {
             </div>
           </div>
 
+          {/* Calculation Breakdown (left) + Total Expense (right) */}
+          <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: '8px', marginBottom: '8px', alignItems: 'stretch' }}>
           {/* Deductions & Additions Detailed Summary List */}
-          <div style={{ background: '#fff', padding: '6px 10px', borderRadius: '6px', border: '1px solid #e2e8f0', marginBottom: '8px' }}>
+          <div style={{ flex: 1, minWidth: 0, background: '#fff', padding: '6px 10px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
             <div style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Calculation Breakdown</div>
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', fontSize: '11px' }}>
               {lastMonthBal !== 0 && (
@@ -3370,6 +3509,39 @@ export default function Payroll() {
                 <span style={{ color: '#94a3b8', fontSize: '10px' }}>No active adjustments applied for this month.</span>
               )}
             </div>
+          </div>
+
+          {/* Total Expense: actual business spend on this employee this month (server: utils/totalExpense.js) */}
+          {(() => {
+            const exp = targetEmpData.expense_breakdown;
+            // Payments are patched into the row right after they are recorded, so salary paid is
+            // taken from the row's live payment list; every other part comes from the server.
+            const rowPayments = Array.isArray(targetEmpData.payments) ? targetEmpData.payments : [];
+            const salaryPaidNow = rowPayments.length > 0
+              ? rowPayments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0)
+              : parseFloat(targetEmpData.cash_paid || 0) + parseFloat(targetEmpData.bank_paid || 0);
+            const total = exp
+              ? Math.round((parseFloat(exp.total || 0) - parseFloat(exp.components?.salary_paid || 0) + salaryPaidNow) * 100) / 100
+              : null;
+            return (
+              <div style={{
+                flex: isMobile ? 'none' : '0 0 240px',
+                background: '#eff6ff',
+                padding: '8px 12px',
+                borderRadius: '6px',
+                border: '1.5px solid #bfdbfe',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px'
+              }}>
+                <span style={{ fontSize: '11px', fontWeight: 800, color: '#1d4ed8', textTransform: 'uppercase' }}>Total Expense =</span>
+                <span style={{ fontSize: '15px', fontWeight: 900, color: '#1e3a8a' }}>
+                  {total === null ? '—' : `${CURRENCY} ${total.toFixed(2)}`}
+                </span>
+              </div>
+            );
+          })()}
           </div>
 
           {/* Payment Execution Controls (Structured Two-Row Layout) */}
@@ -4633,6 +4805,11 @@ export default function Payroll() {
                     textColor = '#92400e';
                     subColor = '#b45309';
                     diffLabel = 'Leave';
+                  } else if (dayItem.status === 'Only Overtime') {
+                    cardBg = '#ede9fe';
+                    textColor = '#4c1d95';
+                    subColor = '#6d28d9';
+                    diffLabel = `Only OT +${formatDuration(dayItem.ot_minutes || 0)}`;
                   } else if (dayItem.status === 'Absent' || (dayItem.hours_worked === 0 && !dayItem.isFuture)) {
                     cardBg = '#fee2e2';
                     textColor = '#991b1b';

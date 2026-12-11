@@ -23,6 +23,16 @@ CREATE TABLE IF NOT EXISTS salary_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_emp ON salary_audit_logs(employee_id);
 CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month ON salary_audit_logs(month);
 CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_created ON salary_audit_logs(created_at DESC);
+ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS details JSONB;
+ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS previous_amount NUMERIC(12, 2);
+ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS new_amount NUMERIC(12, 2);
+ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS difference NUMERIC(12, 2);
+ALTER TABLE salary_audit_logs ADD COLUMN IF NOT EXISTS performed_by_id INTEGER;
+CREATE INDEX IF NOT EXISTS idx_salary_audit_logs_month_created ON salary_audit_logs(month, created_at DESC);
+-- Salary logs are permanent: deleting an employee keeps their log rows.
+ALTER TABLE salary_audit_logs DROP CONSTRAINT IF EXISTS salary_audit_logs_employee_id_fkey;
+ALTER TABLE salary_audit_logs ADD CONSTRAINT salary_audit_logs_employee_id_fkey
+  FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE SET NULL;
 
 -- 2. EMPLOYEE PAYROLL PAYMENTS TABLE (MULTIPLE INSTALLMENTS)
 CREATE TABLE IF NOT EXISTS employee_payroll_payments (
@@ -90,6 +100,9 @@ ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS amount_type 
 ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS notes TEXT;
 ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS start_date DATE DEFAULT CURRENT_DATE;
 ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS end_date DATE;
+-- Loan amount actually handed over; remaining_amount shrinks as installments are recovered
+ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS principal_amount NUMERIC(10, 2);
+ALTER TABLE employee_recurring_adjustments ADD COLUMN IF NOT EXISTS continued_from INTEGER;
 
 -- 5. DISCOUNT PACKAGES TABLE (KHATA / POS)
 CREATE TABLE IF NOT EXISTS discount_packages (

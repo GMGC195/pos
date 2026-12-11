@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { CURRENCY } from '../config';
 import { useAuth } from '../contexts/AuthContext';
+import SalaryActivityLog from '../components/SalaryActivityLog';
 
 export default function SalarySpreadsheet() {
   const [activeTab, setActiveTab] = useState('expenses'); // 'expenses' | 'paid' | 'audit'
@@ -1045,77 +1046,13 @@ export default function SalarySpreadsheet() {
         </div>
       )}
 
-      {/* TAB 3: SALARY AUDIT LOGS HISTORY */}
+      {/* TAB 3: SALARY FINANCIAL ACTIVITY LOG */}
       {activeTab === 'audit' && (
-        <div style={{
-          background: '#fff',
-          borderRadius: '12px',
-          border: '1.5px solid #e2e8f0',
-          overflow: 'hidden',
-          boxShadow: '0 2px 4px rgba(0,0,0,0.04)'
-        }}>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
-              <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #cbd5e1', color: '#334155' }}>
-                  <th style={{ padding: '10px 12px', fontWeight: 800, width: '40px' }}>#</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800 }}>Date & Time</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800 }}>Employee</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800 }}>Month</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800 }}>Action</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800 }}>Description / Event Detail</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800, textAlign: 'right' }}>Amount</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 800, color: '#7c3aed' }}>Performed By</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auditLogs.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ padding: '36px', textAlign: 'center', color: '#64748b' }}>
-                      No salary audit logs recorded for {selectedMonth}
-                    </td>
-                  </tr>
-                ) : (
-                  auditLogs.map((log, idx) => (
-                    <tr key={log.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                      <td style={{ padding: '10px 12px', color: '#64748b', fontWeight: 600 }}>{idx + 1}</td>
-                      <td style={{ padding: '10px 12px', color: '#1e293b', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                        {new Date(log.created_at).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                      </td>
-                      <td style={{ padding: '10px 12px', fontWeight: 700, color: '#0f172a' }}>
-                        <div>{log.employee_name || 'Staff'}</div>
-                        <span style={{ fontSize: '10px', color: '#64748b' }}>{log.employee_code}</span>
-                      </td>
-                      <td style={{ padding: '10px 12px', color: '#475569', fontWeight: 600 }}>{log.month}</td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <span style={{
-                          padding: '3px 8px',
-                          borderRadius: '4px',
-                          fontSize: '10.5px',
-                          fontWeight: 800,
-                          background: log.action.includes('PAYMENT') || log.action.includes('PAID') ? '#ecfdf5' : log.action.includes('CARRY') ? '#fff7ed' : log.action.includes('DELETE') ? '#fef2f2' : '#f0f9ff',
-                          color: log.action.includes('PAYMENT') || log.action.includes('PAID') ? '#059669' : log.action.includes('CARRY') ? '#c2410c' : log.action.includes('DELETE') ? '#dc2626' : '#0369a1',
-                          border: '1px solid ' + (log.action.includes('PAYMENT') || log.action.includes('PAID') ? '#a7f3d0' : log.action.includes('CARRY') ? '#fdba74' : log.action.includes('DELETE') ? '#fecaca' : '#bae6fd')
-                        }}>
-                          {log.action}
-                        </span>
-                      </td>
-                      <td style={{ padding: '10px 12px', color: '#334155', maxWidth: '380px' }}>
-                        {log.description}
-                      </td>
-                      <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 800, color: '#0f172a' }}>
-                        {log.amount !== null && log.amount !== undefined ? `${CURRENCY} ${parseFloat(log.amount).toFixed(2)}` : '—'}
-                      </td>
-                      <td style={{ padding: '10px 12px', fontWeight: 700, color: '#7c3aed' }}>
-                        {log.performed_by}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <SalaryActivityLog
+          logs={auditLogs}
+          loading={loading}
+          emptyText={`No salary activity recorded for ${selectedMonth}.`}
+        />
       )}
 
       {/* DETAILED SALARY AUDIT & HISTORY MODAL */}
@@ -1135,7 +1072,7 @@ export default function SalarySpreadsheet() {
             background: '#fff',
             borderRadius: '16px',
             width: '100%',
-            maxWidth: '720px',
+            maxWidth: '980px',
             maxHeight: '88vh',
             display: 'flex',
             flexDirection: 'column',
@@ -1234,60 +1171,12 @@ export default function SalarySpreadsheet() {
                   <span>Activity & Audit Trail ({empAuditLogs.length} events)</span>
                 </h4>
 
-                {loadingAudit ? (
-                  <div style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>
-                    <RefreshCw size={20} className="spin" style={{ margin: '0 auto 8px' }} />
-                    <div>Loading audit history...</div>
-                  </div>
-                ) : empAuditLogs.length === 0 ? (
-                  <div style={{ padding: '24px', textAlign: 'center', color: '#64748b', background: '#f8fafc', borderRadius: '8px' }}>
-                    No specific audit trail records found for this employee in {selectedMonth}.
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {empAuditLogs.map((log, idx) => (
-                      <div 
-                        key={log.id || idx}
-                        style={{
-                          background: '#fff',
-                          border: '1.5px solid #e2e8f0',
-                          borderRadius: '8px',
-                          padding: '10px 14px',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '4px'
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <span style={{
-                            padding: '2px 8px',
-                            borderRadius: '4px',
-                            fontSize: '10px',
-                            fontWeight: 800,
-                            background: log.action.includes('PAYMENT') ? '#ecfdf5' : log.action.includes('CARRY') ? '#fff7ed' : '#eff6ff',
-                            color: log.action.includes('PAYMENT') ? '#059669' : log.action.includes('CARRY') ? '#c2410c' : '#2563eb'
-                          }}>
-                            {log.action}
-                          </span>
-                          <span style={{ fontSize: '11px', color: '#64748b' }}>
-                            {new Date(log.created_at).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: '12px', fontWeight: 600, color: '#1e293b' }}>
-                          {log.description}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-                          <span>Performed By: <strong style={{ color: '#0369a1' }}>{log.performed_by}</strong></span>
-                          {log.amount !== null && (
-                            <span style={{ fontWeight: 800, color: '#0f172a' }}>
-                              Amount: {CURRENCY} {parseFloat(log.amount).toFixed(2)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                <SalaryActivityLog
+                  logs={empAuditLogs}
+                  loading={loadingAudit}
+                  compact
+                  emptyText={`No salary activity for this employee in ${selectedMonth}.`}
+                />
               </div>
             </div>
 

@@ -140,7 +140,7 @@ export function buildAttendanceSummaryHtml({
     ['Absent', absents],
     ['Leave', leaves],
     ['Holiday', holidays],
-    ['Overtime', overtime],
+    ['Only OT Days', overtime], // days worked under 6h: all hours count as overtime
     ['Late', late]
   ];
   return `<div class="attendance-summary">${items.map(([label, count]) =>
