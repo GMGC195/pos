@@ -83,7 +83,9 @@ test('shows carry-forward and remaining payable values in the slip summary', () 
 
   assert.equal(extras.previousCarryForward, 85);
   assert.match(summary, /Remaining Payable:/);
-  assert.match(summary, /SAR 100\.00/);
+  // 700 net - 600 paid - 35 carried to next month = 65 still remaining here.
+  assert.equal(extras.remainingPayable, 65);
+  assert.match(summary, /SAR 65\.00/);
   assert.match(summary, /Carried Forward to Next Month:/);
   assert.match(summary, /SAR 35\.00/);
 });

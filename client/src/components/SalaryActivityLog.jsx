@@ -33,6 +33,7 @@ export const SALARY_ACTIONS = {
   KHATA_SETTLED: { label: 'KHAATA DEDUCTED', bg: '#ffe4e6', fg: '#9f1239' },
   KHAATA_REVERTED: { label: 'KHAATA REVERTED', bg: '#ffe4e6', fg: '#9f1239' },
   CARRY_FORWARD: { label: 'REMAINING CARRIED FORWARD', bg: '#ccfbf1', fg: '#115e59' },
+  CARRY_FORWARD_DELETED: { label: 'CARRY FORWARD DELETED', bg: '#fee2e2', fg: '#991b1b' },
   BALANCE_CLEARED: { label: 'BALANCE CLEARED', bg: '#fee2e2', fg: '#7f1d1d' },
   PAST_BALANCE_AND_LOAN_CLEARED: { label: 'BALANCE CLEARED', bg: '#fee2e2', fg: '#7f1d1d' },
   MONTH_RECORDS_CLEARED: { label: 'RECORDS CLEARED', bg: '#fee2e2', fg: '#7f1d1d' },

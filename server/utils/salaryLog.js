@@ -74,7 +74,7 @@ function salarySnapshot(row) {
     khata_deduction: round2(row.khata_deduction),
     net_payable: net,
     paid,
-    remaining: round2(net - paid),
+    remaining: round2(net - paid - num(row.carried_out)),
     status: row.status || 'Pending',
     total_expense: row.total_expense === undefined ? null : round2(row.total_expense)
   };

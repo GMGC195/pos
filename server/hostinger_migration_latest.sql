@@ -34,6 +34,27 @@ ALTER TABLE salary_audit_logs DROP CONSTRAINT IF EXISTS salary_audit_logs_employ
 ALTER TABLE salary_audit_logs ADD CONSTRAINT salary_audit_logs_employee_id_fkey
   FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE SET NULL;
 
+-- Carry Forward transactions (Transaction History). Rows are never deleted: a
+-- deleted carry is marked 'Reversed'. One 'Completed' carry per employee and month.
+CREATE TABLE IF NOT EXISTS employee_carry_forwards (
+  id SERIAL PRIMARY KEY,
+  employee_id INTEGER NOT NULL,
+  from_month VARCHAR(7) NOT NULL,
+  to_month VARCHAR(7) NOT NULL,
+  amount NUMERIC(10, 2) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'Completed',
+  performed_by VARCHAR(255),
+  performed_by_id INTEGER,
+  created_at TIMESTAMP DEFAULT NOW(),
+  previous_state JSONB,
+  is_legacy BOOLEAN DEFAULT FALSE,
+  reversed_at TIMESTAMP,
+  reversed_by VARCHAR(255),
+  reversed_by_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_carry_forward_active ON employee_carry_forwards (employee_id, from_month) WHERE status = 'Completed';
+CREATE INDEX IF NOT EXISTS idx_carry_forward_months ON employee_carry_forwards (from_month, to_month);
+
 -- 2. EMPLOYEE PAYROLL PAYMENTS TABLE (MULTIPLE INSTALLMENTS)
 CREATE TABLE IF NOT EXISTS employee_payroll_payments (
   id SERIAL PRIMARY KEY,

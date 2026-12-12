@@ -12,7 +12,9 @@ const {
   adjustmentName,
   salarySnapshot,
   diffRows,
-  money
+  money,
+  round2,
+  num
 } = require('../utils/salaryLog');
 
 // remaining_amount on a recurring loan shrinks with every Paid month, so the amount actually
@@ -677,6 +679,27 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       nextRecordsMap[r.employee_id] = r;
     });
 
+    // Carry Forward transactions out of this month (deletable here) and into it.
+    const carryOutMap = {};
+    const carryInMap = {};
+    let carryTableOk = false;
+    try {
+      await ensureCarryForwardTable();
+      const carryRes = await pool.query(
+        `SELECT * FROM employee_carry_forwards
+         WHERE (from_month = $1 OR to_month = $1) ${opts.employeeId ? 'AND employee_id = $2' : ''}
+         ORDER BY created_at, id`,
+        opts.employeeId ? [month, opts.employeeId] : [month]
+      );
+      carryRes.rows.forEach(c => {
+        const target = c.from_month === month ? carryOutMap : carryInMap;
+        (target[c.employee_id] ||= []).push(c);
+      });
+      carryTableOk = true;
+    } catch (carryErr) {
+      console.error('Notice loading carry forward transactions:', carryErr.message);
+    }
+
     // Get recurring adjustments (only active for this month: started on or before this month, and not ended before this month)
     try {
       await ensureRecurringPrincipalColumn();
@@ -761,7 +784,33 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
                  END
                ELSE 0
              END), 0) AS this_month_khata,
-             COALESCE(SUM(CASE 
+             -- Breakdown of this_month_khata (same month + type rules, so the
+             -- three parts always add up to it): order-generated entries,
+             -- manual charges / extra pay, and manual cash paid back.
+             COALESCE(SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1 THEN
+                 CASE
+                   WHEN type IN ('CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
+                   WHEN (type = 'ORDER_CANCELLED' OR (type = 'PAYMENT' AND order_id IS NOT NULL))
+                     AND COALESCE(classification, '') != 'Salary Deduction'
+                     AND COALESCE(payment_method, '') != 'Salary Deduction' THEN -amount
+                   ELSE 0
+                 END
+               ELSE 0
+             END), 0) AS this_month_khata_orders,
+             COALESCE(SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+                 AND type = 'CHARGE' THEN amount
+               ELSE 0
+             END), 0) AS this_month_khata_manual,
+             COALESCE(SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+                 AND type = 'PAYMENT' AND order_id IS NULL
+                 AND COALESCE(classification, '') != 'Salary Deduction'
+                 AND COALESCE(payment_method, '') != 'Salary Deduction' THEN amount
+               ELSE 0
+             END), 0) AS this_month_khata_paid_back,
+             COALESCE(SUM(CASE
                WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $1 THEN
                  CASE 
                    WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
@@ -797,6 +846,9 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         breakdownRes.rows.forEach(b => {
           breakdownMap[b.credit_customer_id] = {
             this_month_khata: parseFloat(b.this_month_khata || 0),
+            this_month_khata_orders: parseFloat(b.this_month_khata_orders || 0),
+            this_month_khata_manual: parseFloat(b.this_month_khata_manual || 0),
+            this_month_khata_paid_back: parseFloat(b.this_month_khata_paid_back || 0),
             prev_month_remaining_khata: parseFloat(b.prev_month_remaining_khata || 0),
             khata_transaction_deduction: b.khata_transaction_deduction === null
               ? null
@@ -827,6 +879,9 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
           name: c.name,
           balance: parseFloat(c.balance || 0),
           this_month_khata: b.this_month_khata,
+          this_month_khata_orders: b.this_month_khata_orders || 0,
+          this_month_khata_manual: b.this_month_khata_manual || 0,
+          this_month_khata_paid_back: b.this_month_khata_paid_back || 0,
           prev_month_remaining_khata: b.prev_month_remaining_khata,
           khata_transaction_deduction: khataTransactionDeductionByEmployee[c.employee_id] ?? null,
           khata_transactions: khataTransactionsByEmployee[c.employee_id] || [],
@@ -1285,6 +1340,11 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         financialAdjustments: financialList
       });
 
+      const activeCarryOut = (carryOutMap[emp.id] || []).filter(c => c.status === 'Completed');
+      const carriedOut = carryTableOk
+        ? round2(activeCarryOut.reduce((s, c) => s + num(c.amount), 0))
+        : round2(savedRecordsMap[emp.id]?.carried_forward_to_next);
+
       // Status determination: unpaid salaries must remain Pending, not Paid
       paymentStatus = 'Pending';
       if (savedRecord?.status === 'Paid' && (paidAmount > 0 || isSavedPaid)) {
@@ -1349,6 +1409,9 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         khata_balance: khataBalance,
         khata_account_balance: khataInfo ? khataInfo.balance : 0,
         this_month_khata: khataInfo ? khataInfo.this_month_khata : 0,
+        this_month_khata_orders: khataInfo ? khataInfo.this_month_khata_orders : 0,
+        this_month_khata_manual: khataInfo ? khataInfo.this_month_khata_manual : 0,
+        this_month_khata_paid_back: khataInfo ? khataInfo.this_month_khata_paid_back : 0,
         prev_month_remaining_khata: khataInfo ? khataInfo.prev_month_remaining_khata : 0,
         khata_transaction_deduction: khataInfo ? khataInfo.khata_transaction_deduction : null,
         khata_transactions: khataInfo ? khataInfo.khata_transactions : [],
@@ -1368,7 +1431,15 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         paid_amount: parseFloat(paidAmount.toFixed(2)),
         total_expense: totalExpense.total,
         expense_breakdown: totalExpense,
-        carried_forward_to_next: parseFloat(savedRecordsMap[emp.id]?.carried_forward_to_next || nextRecordsMap[emp.id]?.last_month_balance || 0),
+        // Amount moved to next month by an active Carry Forward. It leaves this
+        // month, so Remaining = net_salary - paid_amount - carried_out (0 after a carry).
+        carried_forward_to_next: carriedOut,
+        carried_out: carriedOut,
+        remaining_amount: round2(dynamicNetSalary - paidAmount - carriedOut),
+        carry_forwards: [
+          ...(carryOutMap[emp.id] || []).map(c => formatCarryForward(c, 'out')),
+          ...(carryInMap[emp.id] || []).map(c => formatCarryForward(c, 'in'))
+        ],
         status: paymentStatus,
         notes: notes,
         payments: empPayments,
@@ -2353,10 +2424,179 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
 });
 
 // POST carry forward remaining unpaid salary to next month
+// Carry Forward transactions: one row per transfer, kept forever. A delete
+// reverses the transfer and marks the row 'Reversed'; it is never removed.
+// At most one 'Completed' carry per employee and source month (unique index).
+let carryForwardTablePromise = null;
+function ensureCarryForwardTable() {
+  if (!carryForwardTablePromise) {
+    carryForwardTablePromise = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS employee_carry_forwards (
+          id SERIAL PRIMARY KEY,
+          employee_id INTEGER NOT NULL,
+          from_month VARCHAR(7) NOT NULL,
+          to_month VARCHAR(7) NOT NULL,
+          amount NUMERIC(10, 2) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'Completed',
+          performed_by VARCHAR(255),
+          performed_by_id INTEGER,
+          created_at TIMESTAMP DEFAULT NOW(),
+          previous_state JSONB,
+          is_legacy BOOLEAN DEFAULT FALSE,
+          reversed_at TIMESTAMP,
+          reversed_by VARCHAR(255),
+          reversed_by_id INTEGER
+        )`);
+      await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_carry_forward_active
+        ON employee_carry_forwards (employee_id, from_month) WHERE status = 'Completed'`);
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_carry_forward_months
+        ON employee_carry_forwards (from_month, to_month)`);
+      // Carries made before this table existed: record them once, with the user
+      // from their audit log entry when there is one.
+      await pool.query(`
+        INSERT INTO employee_carry_forwards
+          (employee_id, from_month, to_month, amount, status, performed_by, performed_by_id, created_at, is_legacy)
+        SELECT r.employee_id, r.month,
+               TO_CHAR((r.month || '-01')::date + INTERVAL '1 month', 'YYYY-MM'),
+               r.carried_forward_to_next, 'Completed',
+               COALESCE(l.performed_by, 'SYSTEM'), l.performed_by_id,
+               COALESCE(l.created_at, r.paid_date, NOW()), TRUE
+        FROM employee_payroll_records r
+        LEFT JOIN LATERAL (
+          SELECT s.performed_by, s.performed_by_id, s.created_at
+          FROM salary_audit_logs s
+          WHERE s.employee_id = r.employee_id AND s.month = r.month AND s.action = 'CARRY_FORWARD'
+          ORDER BY s.id DESC LIMIT 1
+        ) l ON TRUE
+        WHERE COALESCE(r.carried_forward_to_next, 0) <> 0
+          AND r.month ~ '^[0-9]{4}-[0-9]{2}$'
+          AND NOT EXISTS (
+            SELECT 1 FROM employee_carry_forwards c
+            WHERE c.employee_id = r.employee_id AND c.from_month = r.month
+          )
+        ON CONFLICT DO NOTHING`);
+    })().catch(err => {
+      carryForwardTablePromise = null;
+      throw err;
+    });
+  }
+  return carryForwardTablePromise;
+}
+
+function formatCarryForward(c, direction) {
+  return {
+    id: c.id,
+    employee_id: c.employee_id,
+    direction,
+    type: 'Carry Forward',
+    amount: round2(c.amount),
+    from_month: c.from_month,
+    to_month: c.to_month,
+    performed_by: c.performed_by || 'SYSTEM',
+    performed_by_id: c.performed_by_id,
+    status: c.status,
+    created_at: c.created_at,
+    reversed_at: c.reversed_at,
+    reversed_by: c.reversed_by,
+    is_legacy: !!c.is_legacy
+  };
+}
+
+function activeCarryOf(row) {
+  return (row?.carry_forwards || []).find(c => c.direction === 'out' && c.status === 'Completed') || null;
+}
+
+// Next calendar month for a YYYY-MM string.
+function nextMonthOf(month) {
+  const [year, monthNum] = month.split('-').map(Number);
+  return monthNum === 12 ? `${year + 1}-01` : `${year}-${String(monthNum + 1).padStart(2, '0')}`;
+}
+
+// The month's Final Remaining Amount, computed fresh from the live payroll
+// calculation (salary, previous carry forward, every adjustment, Kafalat,
+// Internet, loans/advances, Khata) minus the cash and card actually paid.
+// The cash/card typed in the pay boxes are used only when the month has no
+// recorded payments yet, the same way the Carry Forward button always did.
+async function computeCarryForward(employeeId, month, enteredCash, enteredBank) {
+  const rows = await computeMonthlyPayrollReport(month, null, { employeeId: Number(employeeId), skipSync: true });
+  const row = rows.find(r => Number(r.id) === Number(employeeId));
+  if (!row) return null;
+
+  const hasPayments = Array.isArray(row.payments) && row.payments.length > 0;
+  let cash = num(row.cash_paid);
+  let bank = num(row.bank_paid);
+  let paymentsSource = hasPayments ? 'recorded' : (row.status === 'Paid' ? 'saved' : 'none');
+  if (!hasPayments && row.status !== 'Paid') {
+    const c = parseFloat(enteredCash);
+    const b = parseFloat(enteredBank);
+    if (!isNaN(c) || !isNaN(b)) {
+      cash = isNaN(c) ? 0 : c;
+      bank = isNaN(b) ? 0 : b;
+      paymentsSource = 'entered';
+    }
+  }
+
+  const net = round2(row.net_salary);
+  const paid = round2(cash + bank);
+  return {
+    row,
+    next_month: nextMonthOf(month),
+    payments_source: paymentsSource,
+    breakdown: {
+      payable_salary: round2(row.payable_salary),
+      previous_carry_forward: round2(row.last_month_balance),
+      other_adjustments_total: round2(num(row.total_adjustments) - num(row.last_month_balance)),
+      total_adjustments: round2(row.total_adjustments),
+      kafalat: round2(row.kafalat),
+      internet: round2(row.internet),
+      loan_advance_deduction: round2(row.advance_deduction),
+      khata_deduction: round2(row.khata_deduction),
+      net_payable: net,
+      cash_paid: round2(cash),
+      bank_paid: round2(bank),
+      total_paid: paid,
+      final_remaining: round2(net - paid)
+    }
+  };
+}
+
+// Preview: the exact amount the Carry Forward button would transfer right now.
+router.get('/carry-forward/preview', authenticateToken, async (req, res) => {
+  const { employee_id, month, cash_paid, bank_paid } = req.query;
+  if (!employee_id || !isValidMonthStr(month)) {
+    return res.status(400).json({ error: 'employee_id and a YYYY-MM month are required' });
+  }
+  try {
+    const cf = await computeCarryForward(employee_id, month, cash_paid, bank_paid);
+    if (!cf) return res.status(404).json({ error: 'Employee not found for this month' });
+    const nextRec = (await pool.query(
+      'SELECT last_month_balance, status FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+      [employee_id, cf.next_month]
+    )).rows[0];
+    const active = activeCarryOf(cf.row);
+    res.json({
+      employee_id: Number(employee_id),
+      month,
+      next_month: cf.next_month,
+      amount: cf.breakdown.final_remaining,
+      breakdown: cf.breakdown,
+      payments_source: cf.payments_source,
+      already_carried: active ? active.amount : 0,
+      active_carry: active,
+      next_month_current_balance: nextRec ? round2(nextRec.last_month_balance) : null,
+      next_month_status: nextRec ? nextRec.status : null
+    });
+  } catch (err) {
+    console.error('Carry forward preview failed:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post('/carry-forward', authenticateToken, async (req, res) => {
   const { employee_id, month, cash_paid, bank_paid, remaining_amount, notes } = req.body;
-  if (!employee_id || !month) {
-    return res.status(400).json({ error: 'employee_id and month are required' });
+  if (!employee_id || !isValidMonthStr(month)) {
+    return res.status(400).json({ error: 'employee_id and a YYYY-MM month are required' });
   }
 
   const performedBy = actorOf(req);
@@ -2370,135 +2610,143 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
     console.error('Schema check notice in carry-forward:', schemaErr.message);
   }
 
+  // 1. Latest Final Remaining Amount, calculated now from the live records
+  //    (never from the browser's copy or the possibly stale saved net_salary).
+  let cf;
+  try {
+    cf = await computeCarryForward(employee_id, month, cash_paid, bank_paid);
+  } catch (calcErr) {
+    console.error('Carry forward calculation failed:', calcErr);
+    return res.status(500).json({ error: 'Could not calculate the remaining amount: ' + calcErr.message });
+  }
+  if (!cf) return res.status(404).json({ error: 'Employee not found for this month' });
+
+  const { row, breakdown: bd } = cf;
+  const nextMonthStr = cf.next_month;
+  const carryAmount = bd.final_remaining;
+  const cashVal = bd.cash_paid;
+  const bankVal = bd.bank_paid;
+  const totalPaid = bd.total_paid;
+  const curNet = bd.net_payable;
+
+  // Only one active Carry Forward per month: to redo it, delete it first.
+  const activeCarry = activeCarryOf(row);
+  if (activeCarry) {
+    if (Math.round(activeCarry.amount * 100) === Math.round(carryAmount * 100)) {
+      return res.json({
+        success: true,
+        message: `${money(carryAmount)} is already carried forward to ${activeCarry.to_month}`,
+        remaining: carryAmount,
+        next_month: activeCarry.to_month,
+        already_carried: true
+      });
+    }
+    return res.status(409).json({
+      error: `${money(activeCarry.amount)} is already carried forward from ${month}. Delete that Carry Forward in Transaction History first, then carry again.`,
+      already_carried: activeCarry.amount,
+      active_carry: activeCarry
+    });
+  }
+
+  // The amount the user confirmed must still be the latest one; otherwise ask again.
+  if (remaining_amount !== undefined && remaining_amount !== null && remaining_amount !== ''
+      && Math.round(parseFloat(remaining_amount) * 100) !== Math.round(carryAmount * 100)) {
+    return res.status(409).json({
+      error: `The remaining amount changed to ${money(carryAmount)} (you confirmed ${money(parseFloat(remaining_amount))}). Please confirm again.`,
+      amount: carryAmount,
+      breakdown: bd,
+      next_month: nextMonthStr
+    });
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    // 1. Calculate next month (YYYY-MM)
-    const [year, monthNum] = month.split('-').map(Number);
-    let nextYear = year;
-    let nextMonthNum = monthNum + 1;
-    if (nextMonthNum > 12) {
-      nextMonthNum = 1;
-      nextYear = year + 1;
-    }
-    const nextMonthStr = `${nextYear}-${String(nextMonthNum).padStart(2, '0')}`;
-
-    // 2. Fetch or update current month's record
     const curRecordRes = await client.query(
-      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2 FOR UPDATE',
       [employee_id, month]
     );
-
-    // Calculate actual total paid from payments table
-    const paymentsRes = await client.query(
-      `SELECT 
-         COALESCE(SUM(CASE WHEN LOWER(payment_method) = 'cash' THEN amount ELSE 0 END), 0) as total_cash,
-         COALESCE(SUM(CASE WHEN LOWER(payment_method) = 'bank' THEN amount ELSE 0 END), 0) as total_bank,
-         COUNT(*) as payment_count
-       FROM employee_payroll_payments
-       WHERE employee_id = $1 AND month = $2`,
-      [employee_id, month]
-    );
-    const hasRecordedPayments = parseInt(paymentsRes.rows[0].payment_count || 0) > 0;
-    let recordedCash = parseFloat(paymentsRes.rows[0].total_cash || 0);
-    let recordedBank = parseFloat(paymentsRes.rows[0].total_bank || 0);
-
-    let cashVal = 0;
-    let bankVal = 0;
-    if (hasRecordedPayments) {
-      cashVal = recordedCash;
-      bankVal = recordedBank;
-    } else if (cash_paid !== undefined && cash_paid !== null && !isNaN(parseFloat(cash_paid))) {
-      cashVal = parseFloat(cash_paid);
-      bankVal = (bank_paid !== undefined && bank_paid !== null && !isNaN(parseFloat(bank_paid))) ? parseFloat(bank_paid) : 0;
-    } else if (curRecordRes.rows.length > 0 && curRecordRes.rows[0].status === 'Paid') {
-      cashVal = parseFloat(curRecordRes.rows[0].cash_paid || curRecordRes.rows[0].paid_amount || 0);
-      bankVal = parseFloat(curRecordRes.rows[0].bank_paid || 0);
-    }
-    const totalPaid = Math.round((cashVal + bankVal) * 100) / 100;
-
-    let curNet = 0;
-    if (curRecordRes.rows.length > 0 && curRecordRes.rows[0].net_salary !== null && parseFloat(curRecordRes.rows[0].net_salary) !== 0) {
-      curNet = parseFloat(curRecordRes.rows[0].net_salary || 0);
-    } else {
-      const empRes = await client.query('SELECT salary FROM employees WHERE id = $1', [employee_id]);
-      curNet = parseFloat(empRes.rows[0]?.salary || 0);
-    }
-
-    // Exact remaining amount derived automatically (supports negative balance!)
-    const calculatedRemaining = Math.round((curNet - totalPaid) * 100) / 100;
-    const carryAmount = (remaining_amount !== undefined && remaining_amount !== null && !isNaN(parseFloat(remaining_amount)))
-      ? parseFloat(remaining_amount)
-      : calculatedRemaining;
-
-    if (carryAmount === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'No remaining balance to carry forward for this employee.' });
-    }
-
-    // Duplicate check: if already carried forward with this exact amount, prevent duplicate operations
-    if (curRecordRes.rows.length > 0 && curRecordRes.rows[0].carried_forward_to_next !== null) {
-      const existingCarried = parseFloat(curRecordRes.rows[0].carried_forward_to_next);
-      if (Math.round(existingCarried * 100) === Math.round(carryAmount * 100) && existingCarried !== 0) {
-        await client.query('COMMIT');
-        return res.json({
-          success: true,
-          message: `Balance of SAR ${carryAmount.toFixed(2)} is already carried forward to ${nextMonthStr}`,
-          remaining: carryAmount,
-          next_month: nextMonthStr,
-          already_carried: true
-        });
-      }
-    }
-
-    const prevCarried = curRecordRes.rows.length > 0 ? parseFloat(curRecordRes.rows[0].carried_forward_to_next || 0) : 0;
-
-    if (curRecordRes.rows.length > 0) {
-      await client.query(
-        `UPDATE employee_payroll_records SET
-           cash_paid = $1,
-           bank_paid = $2,
-           paid_amount = $3,
-           carried_forward_to_next = $4,
-           status = 'Paid',
-           paid_date = COALESCE(paid_date, NOW()),
-           notes = COALESCE($5, notes)
-         WHERE employee_id = $6 AND month = $7`,
-        [cashVal, bankVal, totalPaid, carryAmount, notes || null, employee_id, month]
-      );
-    } else {
-      const empRes = await client.query('SELECT salary FROM employees WHERE id = $1', [employee_id]);
-      const baseSalary = parseFloat(empRes.rows[0]?.salary || 0);
-      curNet = baseSalary;
-      await client.query(
-        `INSERT INTO employee_payroll_records (
-           employee_id, month, base_salary, payable_salary, net_salary,
-           cash_paid, bank_paid, paid_amount, carried_forward_to_next, status, paid_date
-         ) VALUES ($1, $2, $3, $3, $3, $4, $5, $6, $7, 'Paid', NOW())
-         ON CONFLICT (employee_id, month) DO UPDATE SET
-           cash_paid = EXCLUDED.cash_paid,
-           bank_paid = EXCLUDED.bank_paid,
-           paid_amount = EXCLUDED.paid_amount,
-           carried_forward_to_next = EXCLUDED.carried_forward_to_next,
-           status = 'Paid'`,
-        [employee_id, month, baseSalary, cashVal, bankVal, totalPaid, carryAmount]
-      );
-    }
-
-    // 3. Update next month's record if it exists, or insert placeholder
+    const curRec = curRecordRes.rows[0];
     const nextRecordRes = await client.query(
-      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2 FOR UPDATE',
       [employee_id, nextMonthStr]
     );
+    const nextRec = nextRecordRes.rows[0];
 
-    if (nextRecordRes.rows.length > 0) {
-      const nextRec = nextRecordRes.rows[0];
-      const prevBal = parseFloat(nextRec.last_month_balance || 0);
-      const diff = carryAmount - prevBal;
-      const newTotalAdj = Math.round((parseFloat(nextRec.total_adjustments || nextRec.other_adjustments || 0) + diff) * 100) / 100;
-      const newNet = Math.round((parseFloat(nextRec.payable_salary || 0) + newTotalAdj) * 100) / 100;
+    // 2. Someone carried this month meanwhile (double click / two users): change nothing.
+    const prevCarried = curRec ? round2(curRec.carried_forward_to_next) : 0;
+    const nextBalance = nextRec ? round2(nextRec.last_month_balance) : 0;
+    const existing = (await client.query(
+      `SELECT id, amount, to_month FROM employee_carry_forwards
+       WHERE employee_id = $1 AND from_month = $2 AND status = 'Completed' FOR UPDATE`,
+      [employee_id, month]
+    )).rows[0];
+    if (existing) {
+      await client.query('ROLLBACK');
+      return res.json({
+        success: true,
+        message: `${money(existing.amount)} is already carried forward to ${existing.to_month}`,
+        remaining: round2(existing.amount),
+        next_month: existing.to_month,
+        already_carried: true
+      });
+    }
+    // Values the Delete option needs to put both months back exactly.
+    const previousState = {
+      current: curRec ? {
+        exists: true, status: curRec.status, cash_paid: num(curRec.cash_paid), bank_paid: num(curRec.bank_paid),
+        paid_amount: num(curRec.paid_amount), paid_date: curRec.paid_date, carried_forward_to_next: num(curRec.carried_forward_to_next)
+      } : { exists: false },
+      next: nextRec ? {
+        exists: true, last_month_balance: num(nextRec.last_month_balance),
+        total_adjustments: num(nextRec.total_adjustments), net_salary: num(nextRec.net_salary)
+      } : { exists: false, created: carryAmount !== 0 }
+    };
 
+    // 3. Save this month exactly as calculated (so the locked month matches the
+    //    amount carried) and mark it Paid with the carried amount.
+    const frozen = [
+      round2(row.payable_salary), round2(row.deductions), round2(row.last_month_balance),
+      round2(row.advance_deduction), round2(row.bonus), round2(row.last_month_adjustment),
+      round2(row.internet), round2(row.kafalat), round2(row.other_adjustments), round2(row.recurring_adjustments),
+      JSON.stringify(row.dynamic_adjustments || {}), round2(row.total_adjustments), curNet, round2(row.khata_deduction)
+    ];
+    if (curRec) {
+      await client.query(
+        `UPDATE employee_payroll_records SET
+           payable_salary = $1, deductions = $2, last_month_balance = $3,
+           advance_deduction = $4, bonus = $5, last_month_adjustment = $6,
+           internet = $7, kafalat = $8, other_adjustments = $9, recurring_adjustments = $10,
+           dynamic_adjustments = $11, total_adjustments = $12, net_salary = $13, khata_deduction = $14,
+           cash_paid = $15, bank_paid = $16, paid_amount = $17,
+           carried_forward_to_next = $18,
+           status = 'Paid',
+           paid_date = COALESCE(paid_date, NOW()),
+           notes = COALESCE($19, notes)
+         WHERE employee_id = $20 AND month = $21`,
+        [...frozen, cashVal, bankVal, totalPaid, carryAmount, notes || null, employee_id, month]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO employee_payroll_records (
+           employee_id, month, base_salary,
+           payable_salary, deductions, last_month_balance,
+           advance_deduction, bonus, last_month_adjustment,
+           internet, kafalat, other_adjustments, recurring_adjustments,
+           dynamic_adjustments, total_adjustments, net_salary, khata_deduction,
+           cash_paid, bank_paid, paid_amount, carried_forward_to_next, status, paid_date, notes
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'Paid', NOW(), $22)`,
+        [employee_id, month, round2(row.base_salary), ...frozen, cashVal, bankVal, totalPaid, carryAmount, notes || null]
+      );
+    }
+
+    // 4. Next month's carry forward = exactly this month's Final Remaining Amount.
+    //    It replaces (never adds to) any earlier carry, so repeating cannot double it.
+    if (nextRec) {
+      const diff = carryAmount - nextBalance;
+      const newTotalAdj = round2(num(nextRec.total_adjustments) + diff);
+      const newNet = round2(num(nextRec.net_salary) + diff);
       await client.query(
         `UPDATE employee_payroll_records SET
            last_month_balance = $1,
@@ -2507,41 +2755,62 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
          WHERE employee_id = $4 AND month = $5`,
         [carryAmount, newTotalAdj, newNet, employee_id, nextMonthStr]
       );
-    } else {
+    } else if (carryAmount !== 0) {
       const empRes = await client.query('SELECT salary FROM employees WHERE id = $1', [employee_id]);
-      const baseSalary = parseFloat(empRes.rows[0]?.salary || 0);
+      const baseSalary = num(empRes.rows[0]?.salary);
       await client.query(
         `INSERT INTO employee_payroll_records (
            employee_id, month, base_salary, payable_salary, last_month_balance,
            net_salary, total_adjustments, status
-         ) VALUES ($1, $2, $3, $3, $4, $5, $4, 'Pending')
-         ON CONFLICT (employee_id, month) DO UPDATE SET
-           last_month_balance = EXCLUDED.last_month_balance,
-           total_adjustments = EXCLUDED.total_adjustments,
-           net_salary = EXCLUDED.net_salary`,
-        [employee_id, nextMonthStr, baseSalary, carryAmount, (baseSalary + carryAmount)]
+         ) VALUES ($1, $2, $3, $3, $4, $5, $4, 'Pending')`,
+        [employee_id, nextMonthStr, baseSalary, carryAmount, round2(baseSalary + carryAmount)]
       );
     }
 
-    // 4. Log audit entry
+    // 5. Transaction History row (same transaction: all or nothing).
+    let carryRow;
+    try {
+      carryRow = (await client.query(
+        `INSERT INTO employee_carry_forwards
+           (employee_id, from_month, to_month, amount, status, performed_by, performed_by_id, previous_state)
+         VALUES ($1, $2, $3, $4, 'Completed', $5, $6, $7)
+         RETURNING *`,
+        [employee_id, month, nextMonthStr, carryAmount, performedBy, req.user?.id || null, JSON.stringify(previousState)]
+      )).rows[0];
+    } catch (dupErr) {
+      if (dupErr.code === '23505') {
+        await client.query('ROLLBACK');
+        return res.json({ success: true, message: `Already carried forward to ${nextMonthStr}`, next_month: nextMonthStr, already_carried: true });
+      }
+      throw dupErr;
+    }
+
+    // 6. Log
+    const sign = carryAmount > 0 ? 'positive' : carryAmount < 0 ? 'negative' : 'zero';
     await recordSalaryAuditLog(client, {
       employee_id,
       month,
       action: 'CARRY_FORWARD',
       amount: carryAmount,
-      previous_amount: prevCarried,
+      previous_amount: nextRec ? nextBalance : 0,
       new_amount: carryAmount,
-      description: `${performedBy} carried ${carryAmount < 0 ? 'an overpayment of ' : ''}${money(Math.abs(carryAmount))} from ${month} to ${nextMonthStr} (payable ${money(curNet)}, paid ${money(totalPaid)}).`,
+      description: `${performedBy} carried the final remaining amount of ${money(carryAmount)} (${sign}) from ${month} to ${nextMonthStr} (net payable ${money(curNet)}, paid ${money(totalPaid)}).`,
       details: {
         kind: 'carry',
         info: [
-          { label: 'Total payable', value: curNet },
-          { label: 'Paid', value: totalPaid },
+          { label: 'Net payable', value: curNet },
+          { label: 'Cash paid', value: cashVal },
+          { label: 'Card / bank paid', value: bankVal },
+          { label: 'Final remaining', value: carryAmount },
           { label: 'Carried to', value: nextMonthStr }
         ],
+        breakdown: bd,
+        carry_forward_id: carryRow.id,
         changes: diffRows([
-          ['Carried forward', prevCarried, carryAmount],
-          ['Remaining this month', curNet - totalPaid, 0]
+          [`Carry forward in ${nextMonthStr}`, nextRec ? nextBalance : 0, carryAmount],
+          ['Remaining this month', carryAmount, 0],
+          ['Carried forward (this month)', prevCarried, carryAmount],
+          ['Status', curRec?.status || 'Pending', 'Paid']
         ])
       },
       performed_by: performedBy,
@@ -2549,11 +2818,231 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
     });
 
     await client.query('COMMIT');
-    res.json({ 
-      success: true, 
-      message: `Carried forward SAR ${carryAmount.toFixed(2)} to ${nextMonthStr}`,
+    res.json({
+      success: true,
+      message: `Carried forward ${money(carryAmount)} to ${nextMonthStr}`,
+      carry_forward: formatCarryForward(carryRow, 'out'),
       remaining: carryAmount,
+      breakdown: bd,
       next_month: nextMonthStr
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// What deleting a Carry Forward would affect. `blocked` reasons stop the delete;
+// `warnings` need an explicit confirmation.
+async function checkCarryForwardDelete(db, carry) {
+  const blocked = [];
+  const warnings = [];
+  if (!carry) return { blocked: ['Carry Forward not found.'], warnings, next: null };
+  if (carry.status !== 'Completed') {
+    blocked.push('This Carry Forward was already deleted (reversed).');
+    return { blocked, warnings, next: null };
+  }
+  const next = (await db.query(
+    'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+    [carry.employee_id, carry.to_month]
+  )).rows[0] || null;
+  const amount = round2(carry.amount);
+  if (next) {
+    if (next.status === 'Paid') {
+      blocked.push(`${carry.to_month} is already marked Paid and locked. Unlock ${carry.to_month} first.`);
+    }
+    if (amount !== 0 && round2(next.last_month_balance) !== amount) {
+      blocked.push(`${carry.to_month}'s carry forward was changed after this transfer (now ${money(next.last_month_balance)}, transferred ${money(amount)}). It cannot be reversed automatically.`);
+    }
+  }
+  const onward = (await db.query(
+    `SELECT amount, to_month FROM employee_carry_forwards
+     WHERE employee_id = $1 AND from_month = $2 AND status = 'Completed'`,
+    [carry.employee_id, carry.to_month]
+  )).rows[0];
+  if (onward) {
+    blocked.push(`${carry.to_month} was itself carried forward to ${onward.to_month} (${money(onward.amount)}). Delete that Carry Forward first.`);
+  }
+  const pay = (await db.query(
+    `SELECT COUNT(*)::int AS n, COALESCE(SUM(amount), 0) AS total
+     FROM employee_payroll_payments WHERE employee_id = $1 AND month = $2`,
+    [carry.employee_id, carry.to_month]
+  )).rows[0];
+  if (pay.n > 0) {
+    warnings.push(`${carry.to_month} already has ${pay.n} payment(s) totalling ${money(pay.total)}. Those payments stay; only its remaining amount changes.`);
+  }
+  return { blocked, warnings, next };
+}
+
+function canDeleteSalaryTransactions(req) {
+  const role = (req.user?.role || '').trim().toLowerCase();
+  return !(role === 'salary pay operator' || role === 'salary operator' || role.includes('salary'));
+}
+
+router.get('/carry-forwards/:id/delete-check', authenticateToken, async (req, res) => {
+  try {
+    await ensureCarryForwardTable();
+    const carry = (await pool.query('SELECT * FROM employee_carry_forwards WHERE id = $1', [req.params.id])).rows[0];
+    const { blocked, warnings } = await checkCarryForwardDelete(pool, carry);
+    res.json({
+      carry_forward: carry ? formatCarryForward(carry, 'out') : null,
+      allowed: canDeleteSalaryTransactions(req),
+      blocked,
+      warnings
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Delete = reverse a Carry Forward: take the amount back out of the next month,
+// restore the source month's remaining, and mark the row Reversed (kept for audit).
+// Cash/Card payment records are never touched.
+router.delete('/carry-forwards/:id', authenticateToken, async (req, res) => {
+  if (!canDeleteSalaryTransactions(req)) {
+    return res.status(403).json({ error: 'You are not authorized to delete salary transactions.' });
+  }
+  const confirmed = req.query.confirm === 'true' || req.body?.confirm === true;
+  const performedBy = actorOf(req);
+  try {
+    await ensureCarryForwardTable();
+  } catch (e) {
+    return res.status(500).json({ error: e.message });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const carry = (await client.query(
+      'SELECT * FROM employee_carry_forwards WHERE id = $1 FOR UPDATE', [req.params.id]
+    )).rows[0];
+    if (!carry) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Carry Forward not found.' });
+    }
+    // Lock both months before checking, so nothing changes in between.
+    await client.query(
+      'SELECT id FROM employee_payroll_records WHERE employee_id = $1 AND month IN ($2, $3) FOR UPDATE',
+      [carry.employee_id, carry.from_month, carry.to_month]
+    );
+    const { blocked, warnings, next } = await checkCarryForwardDelete(client, carry);
+    if (blocked.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: blocked.join(' '), blocked, warnings });
+    }
+    if (warnings.length && !confirmed) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Please confirm: ' + warnings.join(' '), needs_confirmation: true, blocked, warnings });
+    }
+
+    const amount = round2(carry.amount);
+    const prev = carry.previous_state || {};
+    const cur = (await client.query(
+      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+      [carry.employee_id, carry.from_month]
+    )).rows[0];
+
+    // 1. Source month: no longer carried; back to how it was before the carry.
+    if (cur) {
+      if (prev.current?.exists) {
+        await client.query(
+          `UPDATE employee_payroll_records SET
+             carried_forward_to_next = 0, status = $1, cash_paid = $2, bank_paid = $3,
+             paid_amount = $4, paid_date = $5
+           WHERE employee_id = $6 AND month = $7`,
+          [prev.current.status || 'Pending', num(prev.current.cash_paid), num(prev.current.bank_paid),
+           num(prev.current.paid_amount), prev.current.paid_date || null, carry.employee_id, carry.from_month]
+        );
+      } else if (prev.current && prev.current.exists === false) {
+        // The salary record was created by the carry itself: remove it so the month is
+        // exactly as before. Payments live in employee_payroll_payments and are untouched.
+        await client.query(
+          'DELETE FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+          [carry.employee_id, carry.from_month]
+        );
+      } else {
+        // Carry made before history was recorded: only remove the transfer.
+        await client.query(
+          'UPDATE employee_payroll_records SET carried_forward_to_next = 0 WHERE employee_id = $1 AND month = $2',
+          [carry.employee_id, carry.from_month]
+        );
+      }
+    }
+
+    // 2. Next month: take the transferred amount back out.
+    let nextBefore = null;
+    let nextAfter = null;
+    const nextPayments = next ? (await client.query(
+      'SELECT COUNT(*)::int AS n FROM employee_payroll_payments WHERE employee_id = $1 AND month = $2',
+      [carry.employee_id, carry.to_month]
+    )).rows[0].n : 0;
+    if (next && prev.next?.created && next.status !== 'Paid' && nextPayments === 0) {
+      // Next month's record only existed because of this carry: remove it.
+      nextBefore = round2(next.last_month_balance);
+      nextAfter = 0;
+      await client.query(
+        'DELETE FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+        [carry.employee_id, carry.to_month]
+      );
+    } else if (next) {
+      nextBefore = round2(next.last_month_balance);
+      nextAfter = prev.next?.exists ? round2(prev.next.last_month_balance) : 0;
+      const diff = nextAfter - nextBefore;
+      await client.query(
+        `UPDATE employee_payroll_records SET
+           last_month_balance = $1,
+           total_adjustments = $2,
+           net_salary = $3
+         WHERE employee_id = $4 AND month = $5`,
+        [nextAfter, round2(num(next.total_adjustments) + diff), round2(num(next.net_salary) + diff), carry.employee_id, carry.to_month]
+      );
+    }
+
+    // 3. Keep the transaction, marked Reversed.
+    const reversed = (await client.query(
+      `UPDATE employee_carry_forwards
+       SET status = 'Reversed', reversed_at = NOW(), reversed_by = $1, reversed_by_id = $2
+       WHERE id = $3 AND status = 'Completed'
+       RETURNING *`,
+      [performedBy, req.user?.id || null, carry.id]
+    )).rows[0];
+    if (!reversed) throw new Error('Carry Forward was already reversed.');
+
+    await recordSalaryAuditLog(client, {
+      employee_id: carry.employee_id,
+      month: carry.from_month,
+      action: 'CARRY_FORWARD_DELETED',
+      amount,
+      previous_amount: amount,
+      new_amount: 0,
+      description: `${performedBy} deleted the Carry Forward of ${money(amount)} from ${carry.from_month} to ${carry.to_month} (made by ${carry.performed_by || 'SYSTEM'}). ${carry.to_month}'s carry forward went back to ${money(nextAfter ?? 0)}.`,
+      details: {
+        kind: 'carry',
+        carry_forward_id: carry.id,
+        info: [
+          { label: 'Amount', value: amount },
+          { label: 'From', value: carry.from_month },
+          { label: 'To', value: carry.to_month },
+          { label: 'Originally by', value: carry.performed_by || 'SYSTEM' }
+        ],
+        warnings,
+        changes: diffRows([
+          [`Carry forward in ${carry.to_month}`, nextBefore ?? 0, nextAfter ?? 0],
+          [`Carried out of ${carry.from_month}`, amount, 0],
+          ['Status', cur?.status || 'Pending', prev.current?.exists ? (prev.current.status || 'Pending') : (prev.current ? 'Pending' : cur?.status || 'Pending')]
+        ])
+      },
+      performed_by: performedBy,
+      performed_by_id: req.user?.id
+    });
+
+    await client.query('COMMIT');
+    res.json({
+      success: true,
+      message: `Carry Forward of ${money(amount)} from ${carry.from_month} to ${carry.to_month} was deleted and reversed.`,
+      carry_forward: formatCarryForward(reversed, 'out')
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -2570,6 +3059,7 @@ router.post('/clear-balance', authenticateToken, isAdmin, async (req, res) => {
     return res.status(400).json({ error: 'employee_id and month are required' });
   }
 
+  try { await ensureCarryForwardTable(); } catch (e) { return res.status(500).json({ error: e.message }); }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -2598,6 +3088,12 @@ router.post('/clear-balance', authenticateToken, isAdmin, async (req, res) => {
           carried_forward_to_next = 0
       WHERE employee_id = $1 AND month = $2
     `, [employee_id, prevMonthStr]);
+    // The previous month's Carry Forward is settled too (kept in history as Cleared).
+    await client.query(
+      `UPDATE employee_carry_forwards SET status = 'Cleared', reversed_at = NOW(), reversed_by = $1, reversed_by_id = $2
+       WHERE employee_id = $3 AND from_month = $4 AND status = 'Completed'`,
+      [actorOf(req), req.user?.id || null, employee_id, prevMonthStr]
+    );
 
     // 2. Set current month's last_month_balance, last_month_adjustment, and advance_deduction to 0
     await client.query(`

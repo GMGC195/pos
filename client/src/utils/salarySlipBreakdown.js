@@ -184,8 +184,9 @@ export function getSalarySlipExtras({ slip = {}, netSalary = 0, totalPaid = 0 })
     num(pick(slip.carried_forward_to_next, slip.carry_forward_amount, 0))
   );
 
-  // Outstanding amount still owed to the employee for this period.
-  const remainingPayable = round2(num(netSalary) - num(totalPaid));
+  // Outstanding amount still owed to the employee for this period. An amount
+  // carried forward has moved to next month, so it is no longer remaining here.
+  const remainingPayable = round2(num(netSalary) - num(totalPaid) - currentCarryForward);
 
   return {
     isKhataLinked,

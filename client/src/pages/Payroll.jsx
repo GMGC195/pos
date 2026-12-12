@@ -96,6 +96,75 @@ const confirmAction = (message, onConfirm, confirmText = 'Confirm') => {
   });
 };
 
+// One Carry Forward entry in the employee's Transaction History. It is a transfer
+// between months, not a payment: it never counts toward Cash, Bank or Total Paid.
+function CarryForwardHistoryRow({ c, index, mobile, canDelete, onDelete }) {
+  const amt = parseFloat(c.amount || 0);
+  const amtText = `${amt < 0 ? '−' : ''}${CURRENCY} ${Math.abs(amt).toFixed(2)}`;
+  const active = c.status === 'Completed';
+  const statusLabel = active ? 'Completed' : c.status === 'Reversed' ? 'Deleted (reversed)' : c.status;
+  const route = c.direction === 'in'
+    ? `Received from ${formatMonthDisplay(c.from_month)}`
+    : `${formatMonthDisplay(c.from_month)} → ${formatMonthDisplay(c.to_month)}`;
+  const when = c.created_at
+    ? new Date(c.created_at).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : '-';
+  const badge = (
+    <span style={{ padding: '2px 7px', borderRadius: '4px', fontWeight: 700, fontSize: '10px', background: '#fff7ed', color: '#c2410c', border: '1px solid #fdba74', whiteSpace: 'nowrap' }}>
+      Carry Forward
+    </span>
+  );
+  const statusChip = (
+    <span style={{ fontSize: '9px', fontWeight: 800, padding: '1px 5px', borderRadius: '3px', background: active ? '#dcfce7' : '#f1f5f9', color: active ? '#166534' : '#64748b', whiteSpace: 'nowrap' }}
+      title={!active && c.reversed_by ? `by ${c.reversed_by}${c.reversed_at ? ' on ' + new Date(c.reversed_at).toLocaleString() : ''}` : undefined}>
+      {statusLabel}
+    </span>
+  );
+  const delBtn = canDelete && active && c.direction === 'out' ? (
+    <button type="button" onClick={() => onDelete(c)} title="Delete (reverse) this Carry Forward"
+      style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '2px' }}
+      onMouseEnter={e => e.currentTarget.style.color = '#dc2626'}
+      onMouseLeave={e => e.currentTarget.style.color = '#94a3b8'}>
+      <Trash2 size={12} />
+    </button>
+  ) : null;
+  const amtStyle = { fontWeight: 800, whiteSpace: 'nowrap', color: amt < 0 ? '#b91c1c' : '#c2410c', textDecoration: active ? 'none' : 'line-through' };
+
+  if (mobile) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', background: '#fffbeb', borderRadius: '6px', border: '1px dashed #fdba74', opacity: active ? 1 : 0.7 }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px', flexWrap: 'wrap' }}>
+            {badge}{statusChip}
+            <span style={{ fontSize: '11px', fontWeight: 700, color: '#0369a1' }}>{c.performed_by}</span>
+          </div>
+          <div style={{ fontSize: '10px', color: '#64748b' }}>{route} · {when}</div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span style={{ ...amtStyle, fontSize: '12px' }}>{amtText}</span>
+          {delBtn}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <tr style={{ borderBottom: '1px solid #f1f5f9', background: '#fffbeb', opacity: active ? 1 : 0.7 }}>
+      <td style={{ padding: '5px 8px', color: '#64748b', fontWeight: 600 }}>{index}</td>
+      <td style={{ padding: '5px 8px', color: '#1e293b', fontWeight: 600, whiteSpace: 'nowrap' }}>{when}</td>
+      <td style={{ padding: '5px 8px', color: '#0369a1', fontWeight: 700 }}>{c.performed_by}</td>
+      <td style={{ padding: '5px 8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+          {badge}
+          <span style={{ fontSize: '10px', color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>{route}</span>
+          {statusChip}
+        </div>
+      </td>
+      <td style={{ padding: '5px 8px', textAlign: 'right', ...amtStyle }}>{amtText}</td>
+      <td style={{ padding: '5px 8px', textAlign: 'center' }}>{delBtn}</td>
+    </tr>
+  );
+}
+
 export default function Payroll() {
   const { user } = useAuth()
   const location = useLocation()
@@ -384,6 +453,8 @@ export default function Payroll() {
   const [activeInlineForm, setActiveInlineForm] = useState(null) // 'give' | 'deduct' | null
   const [savingCarryForwardId, setSavingCarryForwardId] = useState(null)
   const [carryForwardModal, setCarryForwardModal] = useState({ isOpen: false, emp: null, amount: null })
+  // Delete (reverse) a Carry Forward from Transaction History
+  const [carryDeleteModal, setCarryDeleteModal] = useState(null)
   const [mobilePayModal, setMobilePayModal] = useState({ isOpen: false, emp: null, cash: '', bank: '' })
   const [overpaymentModal, setOverpaymentModal] = useState({
     isOpen: false,
@@ -757,7 +828,7 @@ export default function Payroll() {
       row.paid_amount = totalPaid;
 
       const net = parseFloat(row.net_salary || 0);
-      const rem = Math.round((net - totalPaid) * 100) / 100;
+      const rem = Math.round((net - totalPaid - (parseFloat(row.carried_out) || 0)) * 100) / 100;
 
       // Do NOT auto-set status = 'Paid' or auto-lock!
       // Status remains fully under user control, or is finalized via "Pay Now" button.
@@ -958,7 +1029,7 @@ export default function Payroll() {
     const bank = parseFloat(emp.bank_paid || 0);
     const totalPaid = Math.round((cash + bank) * 100) / 100;
     const net = parseFloat(emp.net_salary || 0);
-    const rem = Math.round((net - totalPaid) * 100) / 100;
+    const rem = Math.round((net - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
 
     setMobilePayModal({
       isOpen: true,
@@ -1404,90 +1475,112 @@ export default function Payroll() {
     setCustomAdjNotes(adj.notes || '')
   }
 
-  // Carry Forward Remaining Salary to Next Month (Opens Confirmation Modal)
-  const handleCarryForward = (emp) => {
-    if (!emp) return;
+  // Carry Forward: fetch the latest Final Remaining Amount from the server
+  // (all adjustments, Kafalat, Internet, loans, Khata and payments included),
+  // then open the confirmation dialog showing exactly that amount.
+  const handleCarryForward = async (emp) => {
+    if (!emp || savingCarryForwardId) return;
 
-    // Determine actual paid amount
-    const empPayments = emp.payments || [];
-    let cash = 0;
-    let bank = 0;
-    if (empPayments.length > 0) {
-      cash = empPayments
-        .filter(p => (p.payment_method || '').toLowerCase() === 'cash')
-        .reduce((sum, p) => sum + parseFloat(p.amount || 0), 0);
-      bank = empPayments
-        .filter(p => (p.payment_method || '').toLowerCase() === 'bank')
-        .reduce((sum, p) => sum + parseFloat(p.amount || 0), 0);
-    } else if (emp.status === 'Paid') {
-      cash = parseFloat(emp.cash_paid || 0);
-      bank = parseFloat(emp.bank_paid || 0);
-    } else {
-      // For pending employees without recorded payments:
-      // Check if user has entered explicit cash/bank in payInputs
+    // Cash / card typed in the pay boxes count only while no payment is recorded.
+    const hasRecorded = (emp.payments || []).length > 0;
+    const params = { employee_id: emp.id, month: selectedMonth };
+    if (!hasRecorded && emp.status !== 'Paid') {
       const enteredCash = payInputs[emp.id]?.cash;
       const enteredBank = payInputs[emp.id]?.bank;
-      if (enteredCash !== undefined && enteredCash !== '') {
-        cash = parseFloat(enteredCash) || 0;
-      }
-      if (enteredBank !== undefined && enteredBank !== '') {
-        bank = parseFloat(enteredBank) || 0;
-      }
-    }
-    const totalPaid = Math.round((cash + bank) * 100) / 100;
-
-    const baseSal = parseFloat(emp.base_salary || 0);
-    const payableSal = parseFloat(emp.payable_salary !== undefined ? emp.payable_salary : (baseSal - parseFloat(emp.deductions || 0)));
-    const totalAdj = calculateTotalAdjustments ? calculateTotalAdjustments(emp) : parseFloat(emp.total_adjustments || 0);
-    const fallbackNet = Math.round((payableSal + totalAdj) * 100) / 100;
-    const netSalary = (emp.net_salary !== undefined && emp.net_salary !== null) ? parseFloat(emp.net_salary) : fallbackNet;
-    const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
-
-    if (remaining === 0) {
-      toast(`No remaining balance to carry forward for this employee (Remaining: ${CURRENCY} 0.00).`, { icon: 'ℹ️' });
-      return;
+      if (enteredCash !== undefined && enteredCash !== '') params.cash_paid = parseFloat(enteredCash) || 0;
+      if (enteredBank !== undefined && enteredBank !== '') params.bank_paid = parseFloat(enteredBank) || 0;
     }
 
-    // Modal directly uses calculated remaining amount - non editable
-    setCarryForwardModal({ isOpen: true, emp, amount: remaining, cash, bank });
+    setSavingCarryForwardId(emp.id);
+    try {
+      const res = await axios.get('/api/payroll/carry-forward/preview', { params });
+      const p = res.data;
+      if (p.active_carry) {
+        toast.error(`${CURRENCY} ${parseFloat(p.active_carry.amount).toFixed(2)} is already carried forward from this month. Delete it in Transaction History first to carry again.`);
+        return;
+      }
+      setCarryForwardModal({
+        isOpen: true,
+        emp,
+        amount: p.amount,
+        breakdown: p.breakdown,
+        nextMonth: p.next_month,
+        alreadyCarried: p.already_carried,
+        nextMonthStatus: p.next_month_status,
+        cash: params.cash_paid,
+        bank: params.bank_paid
+      });
+    } catch (err) {
+      console.error(err);
+      toast.error(err?.response?.data?.error || 'Could not calculate the remaining amount');
+    } finally {
+      setSavingCarryForwardId(null);
+    }
   };
 
   const executeCarryForwardFromModal = async () => {
     const emp = carryForwardModal.emp;
     if (!emp || savingCarryForwardId) return; // Prevent duplicate clicks
-    const cash = carryForwardModal.cash !== undefined ? carryForwardModal.cash : parseFloat(emp.cash_paid || 0);
-    const bank = carryForwardModal.bank !== undefined ? carryForwardModal.bank : parseFloat(emp.bank_paid || 0);
-    const carryAmount = (carryForwardModal.amount !== undefined && carryForwardModal.amount !== null && !isNaN(parseFloat(carryForwardModal.amount)))
-      ? parseFloat(carryForwardModal.amount)
-      : (Math.round((parseFloat(emp.net_salary || 0) - (cash + bank)) * 100) / 100);
-
-    const [year, monthNum] = selectedMonth.split('-').map(Number);
-    let nextYear = year;
-    let nextMonthNum = monthNum + 1;
-    if (nextMonthNum > 12) {
-      nextMonthNum = 1;
-      nextYear = year + 1;
-    }
-    const nextMonthStr = `${nextYear}-${String(nextMonthNum).padStart(2, '0')}`;
+    const carryAmount = parseFloat(carryForwardModal.amount);
 
     setSavingCarryForwardId(emp.id);
     try {
       const res = await axios.post('/api/payroll/carry-forward', {
         employee_id: emp.id,
         month: selectedMonth,
-        cash_paid: cash,
-        bank_paid: bank,
+        cash_paid: carryForwardModal.cash,
+        bank_paid: carryForwardModal.bank,
         remaining_amount: carryAmount
       });
-      toast.success(res.data?.message || `Carried forward ${CURRENCY} ${carryAmount.toFixed(2)} to ${nextMonthStr} and locked ${selectedMonth}!`);
+      if (res.data?.already_carried) {
+        toast(res.data.message, { icon: 'ℹ️' });
+      } else {
+        toast.success(res.data?.message || `Carried forward ${CURRENCY} ${carryAmount.toFixed(2)}`);
+      }
       setCarryForwardModal({ isOpen: false, emp: null, amount: null });
       setActiveCarryEmpId(null);
       await loadPayroll(true);
     } catch (err) {
       console.error(err);
-      toast.error(err?.response?.data?.error || 'Failed to carry forward salary');
+      if (err?.response?.status === 409 && err.response.data?.amount !== undefined) {
+        // Something changed since the dialog opened: show the new amount and ask again.
+        const d = err.response.data;
+        setCarryForwardModal(prev => ({ ...prev, amount: d.amount, breakdown: d.breakdown, nextMonth: d.next_month }));
+        toast.error(d.error);
+      } else {
+        toast.error(err?.response?.data?.error || 'Failed to carry forward salary');
+      }
     } finally {
       setSavingCarryForwardId(null);
+    }
+  };
+
+  // Delete a Carry Forward: ask the server what it affects, then confirm.
+  const openCarryDelete = async (carry, emp) => {
+    setCarryDeleteModal({ carry, emp, loading: true, blocked: [], warnings: [], deleting: false });
+    try {
+      const res = await axios.get(`/api/payroll/carry-forwards/${carry.id}/delete-check`);
+      setCarryDeleteModal(m => m && m.carry.id === carry.id
+        ? { ...m, loading: false, carry: res.data.carry_forward || carry, blocked: res.data.blocked || [], warnings: res.data.warnings || [], allowed: res.data.allowed }
+        : m);
+    } catch (err) {
+      setCarryDeleteModal(m => m ? { ...m, loading: false, blocked: [err?.response?.data?.error || 'Could not check this Carry Forward.'] } : m);
+    }
+  };
+
+  const confirmCarryDelete = async () => {
+    const m = carryDeleteModal;
+    if (!m || m.deleting || m.loading || m.blocked.length) return;
+    setCarryDeleteModal({ ...m, deleting: true });
+    try {
+      const res = await axios.delete(`/api/payroll/carry-forwards/${m.carry.id}`, { params: { confirm: m.warnings.length ? 'true' : undefined } });
+      toast.success(res.data?.message || 'Carry Forward deleted');
+      setCarryDeleteModal(null);
+      await loadPayroll(true);
+    } catch (err) {
+      const d = err?.response?.data || {};
+      toast.error(d.error || 'Failed to delete Carry Forward');
+      setCarryDeleteModal(cur => cur ? { ...cur, deleting: false, blocked: d.blocked || cur.blocked, warnings: d.warnings || cur.warnings } : cur);
     }
   };
 
@@ -1544,7 +1637,7 @@ export default function Payroll() {
     const bankPaid = parseFloat(emp.bank_paid || 0);
     const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
     const netSalary = parseFloat(emp.net_salary || 0);
-    const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
+    const remaining = Math.round((netSalary - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
     const lastMonthBal = parseFloat(emp.last_month_balance || 0);
     const bonus = parseFloat(emp.bonus || 0);
     const advDeduct = parseFloat(emp.this_month_adv || emp.advance_deduction || 0);
@@ -1991,7 +2084,7 @@ export default function Payroll() {
     const bankPaid = parseFloat(emp.bank_paid || 0);
     const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
     const netSalary = parseFloat(emp.net_salary || 0);
-    const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
+    const remaining = Math.round((netSalary - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
     const khataDeduct = parseFloat(emp.khata_balance || emp.khata_balance_net || 0);
     const otHours = parseFloat(emp.overtime_hours || 0);
     const otPay = parseFloat(emp.overtime_pay || 0);
@@ -2072,7 +2165,7 @@ export default function Payroll() {
     const bankPaid = parseFloat(emp.bank_paid || 0);
     const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
     const netSalary = parseFloat(emp.net_salary || 0);
-    const remaining = Math.round((netSalary - totalPaid) * 100) / 100;
+    const remaining = Math.round((netSalary - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
     const khataExtras = getSalarySlipExtras({ slip: emp, netSalary, totalPaid });
     const khataDeduct = khataExtras.isKhataLinked ? khataExtras.khataDeduction : 0;
     const otHours = parseFloat(emp.overtime_hours || 0);
@@ -3360,6 +3453,21 @@ export default function Payroll() {
                   <div style={{ fontSize: '13px', fontWeight: 800, color: '#e11d48', marginTop: '2px' }}>
                     {CURRENCY} {parseFloat(targetEmpData.this_month_khata || 0).toFixed(2)}
                   </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '4px', marginTop: '3px', color: '#9f1239', lineHeight: 1.3 }}>
+                    <div style={{ minWidth: 0, background: '#ffe4e6', borderRadius: '4px', padding: '2px 4px' }}>
+                      <span style={{ display: 'block', fontSize: '8px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.3px' }}>Order</span>
+                      <strong style={{ display: 'block', fontSize: '10px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{parseFloat(targetEmpData.this_month_khata_orders || 0) < 0 ? '−' : '+'}{Math.abs(parseFloat(targetEmpData.this_month_khata_orders || 0)).toFixed(2)}</strong>
+                    </div>
+                    <div style={{ minWidth: 0, background: '#ffe4e6', borderRadius: '4px', padding: '2px 4px' }}>
+                      <span style={{ display: 'block', fontSize: '8px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.3px' }}>Extra Pay</span>
+                      <strong style={{ display: 'block', fontSize: '10px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{parseFloat(targetEmpData.this_month_khata_manual || 0) < 0 ? '−' : '+'}{Math.abs(parseFloat(targetEmpData.this_month_khata_manual || 0)).toFixed(2)}</strong>
+                    </div>
+                  </div>
+                  {parseFloat(targetEmpData.this_month_khata_paid_back || 0) > 0 && (
+                    <span style={{ fontSize: '8px', color: '#9f1239', display: 'block', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      Paid back: −{parseFloat(targetEmpData.this_month_khata_paid_back).toFixed(2)}
+                    </span>
+                  )}
                   <span style={{ fontSize: '9px', color: '#9f1239', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {targetEmpData.khata_deduction > 0 ? `Deduct: -${CURRENCY} ${parseFloat(targetEmpData.khata_deduction).toFixed(2)}` : 'New charges'}
                   </span>
@@ -3550,9 +3658,9 @@ export default function Payroll() {
             const bank = parseFloat(targetEmpData.bank_paid || 0);
             const totalPaid = Math.round((cash + bank) * 100) / 100;
             const netSal = dynamicNetSalary;
-            const rem = Math.round((netSal - totalPaid) * 100) / 100;
-            const isOverpaid = totalPaid > netSal;
-            const overpaidAmount = isOverpaid ? Math.round((totalPaid - netSal) * 100) / 100 : 0;
+            const rem = Math.round((netSal - totalPaid - (parseFloat(targetEmpData.carried_out) || 0)) * 100) / 100;
+            const isOverpaid = rem < 0;
+            const overpaidAmount = isOverpaid ? -rem : 0;
             const carryVal = carryInputValues[targetEmpData.id] !== undefined 
               ? carryInputValues[targetEmpData.id] 
               : (rem > 0 ? rem.toFixed(2) : '');
@@ -3597,7 +3705,7 @@ export default function Payroll() {
                   </div>
                 )}
                   {/* Payment History Log Table (Installments) */}
-                  {targetEmpData.payments && targetEmpData.payments.length > 0 && (
+                  {((targetEmpData.payments || []).length > 0 || (targetEmpData.carry_forwards || []).length > 0) && (
                     <div style={{
                       background: '#ffffff',
                       border: '1.5px solid #e2e8f0',
@@ -3608,14 +3716,14 @@ export default function Payroll() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
                         <span style={{ fontSize: '11px', fontWeight: 800, color: '#334155', display: 'flex', alignItems: 'center', gap: '5px' }}>
                           <Clock size={13} color="#0284c7" />
-                          Payment History / Installments ({targetEmpData.payments.length})
+                          Transaction History ({(targetEmpData.payments || []).length + (targetEmpData.carry_forwards || []).length})
                         </span>
                       </div>
 
                       {isMobile ? (
                         /* Mobile Responsive View - Cards without horizontal scroll */
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                          {targetEmpData.payments.map((p, idx) => (
+                          {(targetEmpData.payments || []).map((p, idx) => (
                             <div 
                               key={p.id || idx} 
                               style={{ 
@@ -3668,6 +3776,11 @@ export default function Payroll() {
                             </div>
                           ))}
 
+                          {(targetEmpData.carry_forwards || []).map((c, i) => (
+                            <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + i + 1} mobile
+                              canDelete={!isSalaryPayOperator} onDelete={(cf) => openCarryDelete(cf, targetEmpData)} />
+                          ))}
+
                           {/* Mobile Summary */}
                           <div style={{
                             display: 'flex',
@@ -3682,13 +3795,13 @@ export default function Payroll() {
                             fontSize: '10px'
                           }}>
                             <span style={{ color: '#0369a1', fontWeight: 700 }}>
-                              Cash: <b>{CURRENCY} {targetEmpData.payments.filter(p => (p.payment_method || '').toLowerCase() === 'cash').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                              Cash: <b>{CURRENCY} {(targetEmpData.payments || []).filter(p => (p.payment_method || '').toLowerCase() === 'cash').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                             </span>
                             <span style={{ color: '#4338ca', fontWeight: 700 }}>
-                              Bank: <b>{CURRENCY} {targetEmpData.payments.filter(p => (p.payment_method || '').toLowerCase() === 'bank').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                              Bank: <b>{CURRENCY} {(targetEmpData.payments || []).filter(p => (p.payment_method || '').toLowerCase() === 'bank').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                             </span>
                             <span style={{ color: '#059669', fontWeight: 800, background: '#ecfdf5', padding: '2px 6px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
-                              Total: <b>{CURRENCY} {targetEmpData.payments.reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                              Total: <b>{CURRENCY} {(targetEmpData.payments || []).reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                             </span>
                           </div>
                         </div>
@@ -3703,11 +3816,11 @@ export default function Payroll() {
                                 <th style={{ padding: '5px 8px', fontWeight: 700 }}>Paid By</th>
                                 <th style={{ padding: '5px 8px', fontWeight: 700 }}>Method</th>
                                 <th style={{ padding: '5px 8px', fontWeight: 700, textAlign: 'right' }}>Amount</th>
-                                {!isRowLocked && !isSalaryPayOperator && <th style={{ padding: '5px 8px', textAlign: 'center', width: '30px' }}></th>}
+                                <th style={{ padding: '5px 8px', textAlign: 'center', width: '30px' }}></th>
                               </tr>
                             </thead>
                             <tbody>
-                              {targetEmpData.payments.map((p, idx) => (
+                              {(targetEmpData.payments || []).map((p, idx) => (
                                 <tr key={p.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
                                   <td style={{ padding: '5px 8px', color: '#64748b', fontWeight: 600 }}>{idx + 1}</td>
                                   <td style={{ padding: '5px 8px', color: '#1e293b', fontWeight: 600, whiteSpace: 'nowrap' }}>
@@ -3732,8 +3845,8 @@ export default function Payroll() {
                                   <td style={{ padding: '5px 8px', textAlign: 'right', fontWeight: 800, color: '#059669', whiteSpace: 'nowrap' }}>
                                     {CURRENCY} {parseFloat(p.amount || 0).toFixed(2)}
                                   </td>
-                                  {!isRowLocked && !isSalaryPayOperator && (
-                                    <td style={{ padding: '5px 8px', textAlign: 'center' }}>
+                                  <td style={{ padding: '5px 8px', textAlign: 'center' }}>
+                                    {!isRowLocked && !isSalaryPayOperator && (
                                       <button
                                         type="button"
                                         onClick={() => handleDeletePayment(p.id, targetEmpData.id)}
@@ -3744,9 +3857,13 @@ export default function Payroll() {
                                       >
                                         <Trash2 size={12} />
                                       </button>
-                                    </td>
-                                  )}
+                                    )}
+                                  </td>
                                 </tr>
+                              ))}
+                              {(targetEmpData.carry_forwards || []).map((c, i) => (
+                                <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + i + 1}
+                                  canDelete={!isSalaryPayOperator} onDelete={(cf) => openCarryDelete(cf, targetEmpData)} />
                               ))}
                             </tbody>
                             <tfoot>
@@ -3754,17 +3871,23 @@ export default function Payroll() {
                                 <td colSpan={3} style={{ padding: '6px 8px', color: '#334155' }}>
                                   Total Summary:
                                 </td>
-                                <td colSpan={!isRowLocked ? 3 : 2} style={{ padding: '6px 8px', textAlign: 'right' }}>
+                                <td colSpan={3} style={{ padding: '6px 8px', textAlign: 'right' }}>
                                   <div style={{ display: 'inline-flex', gap: '12px', flexWrap: 'wrap', justifyContent: 'flex-end', fontSize: '11px' }}>
                                     <span style={{ color: '#0369a1' }}>
-                                      Total Cash: <b>{CURRENCY} {targetEmpData.payments.filter(p => (p.payment_method || '').toLowerCase() === 'cash').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                                      Total Cash: <b>{CURRENCY} {(targetEmpData.payments || []).filter(p => (p.payment_method || '').toLowerCase() === 'cash').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                                     </span>
                                     <span style={{ color: '#4338ca' }}>
-                                      Total Bank: <b>{CURRENCY} {targetEmpData.payments.filter(p => (p.payment_method || '').toLowerCase() === 'bank').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                                      Total Bank: <b>{CURRENCY} {(targetEmpData.payments || []).filter(p => (p.payment_method || '').toLowerCase() === 'bank').reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                                     </span>
                                     <span style={{ color: '#059669', background: '#ecfdf5', padding: '2px 8px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
-                                      Total Paid Sum: <b>{CURRENCY} {targetEmpData.payments.reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
+                                      Total Paid Sum: <b>{CURRENCY} {(targetEmpData.payments || []).reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                                     </span>
+                                    {parseFloat(targetEmpData.carried_out || 0) !== 0 && (
+                                      <span style={{ color: '#c2410c', background: '#fff7ed', padding: '2px 8px', borderRadius: '4px', border: '1px solid #fdba74' }}
+                                        title="Moved to next month. Not part of Cash, Bank or Total Paid.">
+                                        Carried Forward: <b>{CURRENCY} {parseFloat(targetEmpData.carried_out).toFixed(2)}</b>
+                                      </span>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -5223,9 +5346,9 @@ export default function Payroll() {
                   const bank = parseFloat(item.bank_paid || 0);
                   const totalPaid = Math.round((cash + bank) * 100) / 100;
                   const net = parseFloat(item.net_salary || 0);
-                  const rem = Math.round((net - totalPaid) * 100) / 100;
-                  const isOverpaid = totalPaid > net;
-                  const overpaidAmount = isOverpaid ? Math.round((totalPaid - net) * 100) / 100 : 0;
+                  const rem = Math.round((net - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
+                  const isOverpaid = rem < 0;
+                  const overpaidAmount = isOverpaid ? -rem : 0;
                   const isPaid = !isOverpaid && (item.status === 'Paid' || (totalPaid > 0 && rem <= 0));
                   const isPartial = !isPaid && !isOverpaid && totalPaid > 0 && rem > 0;
 
@@ -5243,7 +5366,7 @@ export default function Payroll() {
                         <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>ID: {item.employee_id} • {item.role || 'Staff'}</div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        {parseFloat(item.carried_forward_to_next || 0) > 0 && (
+                        {parseFloat(item.carried_forward_to_next || 0) !== 0 && (
                           <span style={{
                             fontSize: '10px',
                             fontWeight: 800,
@@ -5318,9 +5441,9 @@ export default function Payroll() {
                           const bank = parseFloat(item.bank_paid || 0);
                           const totalPaid = Math.round((cash + bank) * 100) / 100;
                           const net = parseFloat(item.net_salary || 0);
-                          const rem = Math.round((net - totalPaid) * 100) / 100;
-                          const isOver = totalPaid > net;
-                          const overAmt = isOver ? Math.round((totalPaid - net) * 100) / 100 : 0;
+                          const rem = Math.round((net - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
+                          const isOver = rem < 0;
+                          const overAmt = isOver ? -rem : 0;
                           if (isOver) {
                             return (
                               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -5393,7 +5516,7 @@ export default function Payroll() {
                           {/* Carry Forward Badge or Button */}
                           {(() => {
                             const carried = parseFloat(item.carried_forward_to_next || 0);
-                            if (carried > 0) {
+                            if (carried !== 0) {
                               return (
                                 <span 
                                   style={{ 
@@ -5415,7 +5538,7 @@ export default function Payroll() {
                             const cash = parseFloat(item.cash_paid || 0);
                             const bank = parseFloat(item.bank_paid || 0);
                             const totalPaid = Math.round((cash + bank) * 100) / 100;
-                            const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid) * 100) / 100;
+                            const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
                             if (rem !== 0 && (item.status !== 'Paid' || unlockedRowIds.has(item.id))) {
                               return (
                                 <button
@@ -5540,7 +5663,7 @@ export default function Payroll() {
                   const cash = parseFloat(item.cash_paid || 0);
                   const bank = parseFloat(item.bank_paid || 0);
                   const totalPaid = Math.round((cash + bank) * 100) / 100;
-                  const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid) * 100) / 100;
+                  const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
                   const isPaid = item.status === 'Paid' || (totalPaid > 0 && rem <= 0);
                   const isPartial = !isPaid && totalPaid > 0 && rem > 0;
 
@@ -5772,9 +5895,9 @@ export default function Payroll() {
                           const bank = parseFloat(item.bank_paid || 0);
                           const totalPaid = Math.round((cash + bank) * 100) / 100;
                           const net = parseFloat(item.net_salary || 0);
-                          const rem = Math.round((net - totalPaid) * 100) / 100;
-                          const isOver = totalPaid > net;
-                          const overAmt = isOver ? Math.round((totalPaid - net) * 100) / 100 : 0;
+                          const rem = Math.round((net - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
+                          const isOver = rem < 0;
+                          const overAmt = isOver ? -rem : 0;
                           if (isOver) {
                             return (
                               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
@@ -5799,7 +5922,7 @@ export default function Payroll() {
                       <td style={{ padding: '6px', fontSize: '12px', textAlign: 'center', whiteSpace: 'nowrap', background: '#fffbeb' }}>
                         {(() => {
                           const carried = parseFloat(item.carried_forward_to_next || 0);
-                          if (carried > 0) {
+                          if (carried !== 0) {
                             return (
                               <span 
                                 style={{ 
@@ -5824,8 +5947,8 @@ export default function Payroll() {
                           const cash = parseFloat(item.cash_paid || 0);
                           const bank = parseFloat(item.bank_paid || 0);
                           const totalPaid = Math.round((cash + bank) * 100) / 100;
-                          const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid) * 100) / 100;
-                          if (rem > 0 && canProcessPayments && !isRowLocked) {
+                          const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
+                          if (rem !== 0 && canProcessPayments && !isRowLocked) {
                             return (
                               <button
                                 type="button"
@@ -5904,8 +6027,8 @@ export default function Payroll() {
                               const cash = parseFloat(item.cash_paid || 0);
                               const bank = parseFloat(item.bank_paid || 0);
                               const totalPaid = Math.round((cash + bank) * 100) / 100;
-                              const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid) * 100) / 100;
-                              if (rem > 0) {
+                              const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
+                              if (rem !== 0) {
                                 return (
                                   <button
                                     type="button"
@@ -6022,7 +6145,7 @@ export default function Payroll() {
               const cash = parseFloat(emp.cash_paid || 0);
               const bank = parseFloat(emp.bank_paid || 0);
               const totalPaid = Math.round((cash + bank) * 100) / 100;
-              const rem = Math.round((parseFloat(emp.net_salary || 0) - totalPaid) * 100) / 100;
+              const rem = Math.round((parseFloat(emp.net_salary || 0) - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
               const isPaid = emp.status === 'Paid' || (totalPaid > 0 && rem <= 0);
               const isPartial = !isPaid && totalPaid > 0 && rem > 0;
 
@@ -6174,7 +6297,7 @@ export default function Payroll() {
                 const cash = parseFloat(emp.cash_paid || 0);
                 const bank = parseFloat(emp.bank_paid || 0);
                 const totalPaid = Math.round((cash + bank) * 100) / 100;
-                const rem = Math.round((parseFloat(emp.net_salary || 0) - totalPaid) * 100) / 100;
+                const rem = Math.round((parseFloat(emp.net_salary || 0) - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
                 const isPaid = emp.status === 'Paid' || (totalPaid > 0 && rem <= 0);
                 const isPartial = !isPaid && totalPaid > 0 && rem > 0;
 
@@ -7074,9 +7197,9 @@ export default function Payroll() {
                 const bankPaid = parseFloat(emp.bank_paid || 0);
                 const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
                 const net = parseFloat(emp.net_salary || 0);
-                const rem = Math.round((net - totalPaid) * 100) / 100;
-                const isOver = totalPaid > net;
-                const overAmt = isOver ? Math.round((totalPaid - net) * 100) / 100 : 0;
+                const rem = Math.round((net - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
+                const isOver = rem < 0;
+                const overAmt = isOver ? -rem : 0;
                 const totalEntering = Math.round(((parseFloat(mobilePayModal.cash) || 0) + (parseFloat(mobilePayModal.bank) || 0)) * 100) / 100;
                 const newRem = Math.round((rem - totalEntering) * 100) / 100;
 
@@ -7280,27 +7403,79 @@ export default function Payroll() {
         </div>
       )}
 
+      {/* Delete (reverse) Carry Forward Confirmation */}
+      {carryDeleteModal && (() => {
+        const m = carryDeleteModal;
+        const c = m.carry;
+        const amt = parseFloat(c.amount || 0);
+        const amtText = `${amt < 0 ? '−' : ''}${CURRENCY} ${Math.abs(amt).toFixed(2)}`;
+        const canConfirm = !m.loading && !m.deleting && m.blocked.length === 0 && m.allowed !== false;
+        return (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10003, padding: '16px' }}>
+            <div style={{ background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '420px', maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)', border: '1px solid #fecaca' }}>
+              <div style={{ background: '#fef2f2', padding: '12px 16px', borderBottom: '1px solid #fecaca', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Trash2 size={17} style={{ color: '#dc2626' }} />
+                  <span style={{ fontSize: '15px', fontWeight: 800, color: '#991b1b' }}>Delete Carry Forward</span>
+                </div>
+                <button type="button" onClick={() => setCarryDeleteModal(null)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#991b1b', padding: '4px' }}>
+                  <X size={18} />
+                </button>
+              </div>
+              <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '12px', color: '#334155' }}>
+                <div style={{ fontWeight: 800, color: '#1e293b', textAlign: 'center' }}>{m.emp?.name}</div>
+                <div style={{ background: '#fff7ed', border: '1px solid #fdba74', borderRadius: '8px', padding: '10px', textAlign: 'center' }}>
+                  <div style={{ fontSize: '20px', fontWeight: 900, color: amt < 0 ? '#b91c1c' : '#c2410c' }}>{amtText}</div>
+                  <div style={{ fontWeight: 700, marginTop: '2px' }}>{formatMonthDisplay(c.from_month)} → {formatMonthDisplay(c.to_month)}</div>
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>Carried by {c.performed_by}</div>
+                </div>
+                <div style={{ lineHeight: 1.5 }}>
+                  This reverses the transfer: {amtText} is taken out of {formatMonthDisplay(c.to_month)}'s carry forward and {formatMonthDisplay(c.from_month)}'s remaining amount comes back. Cash and card payments are not changed. The entry stays in history as deleted.
+                </div>
+                {m.loading && <div style={{ color: '#64748b', display: 'flex', alignItems: 'center', gap: '6px' }}><RefreshCw size={13} className="spin" /> Checking the next month…</div>}
+                {m.allowed === false && (
+                  <div style={{ background: '#fef2f2', color: '#b91c1c', borderRadius: '6px', padding: '6px 8px', fontWeight: 600 }}>You are not authorized to delete salary transactions.</div>
+                )}
+                {m.blocked.map((b, i) => (
+                  <div key={'b' + i} style={{ background: '#fef2f2', color: '#b91c1c', borderRadius: '6px', padding: '6px 8px', fontWeight: 600 }}>⛔ {b}</div>
+                ))}
+                {m.warnings.map((w, i) => (
+                  <div key={'w' + i} style={{ background: '#fef3c7', color: '#92400e', borderRadius: '6px', padding: '6px 8px', fontWeight: 600 }}>⚠ {w}</div>
+                ))}
+              </div>
+              <div style={{ background: '#f8fafc', padding: '10px 16px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button type="button" onClick={() => setCarryDeleteModal(null)}
+                  style={{ padding: '7px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '12px', fontWeight: 700, color: '#64748b', cursor: 'pointer' }}>
+                  Cancel
+                </button>
+                <button type="button" disabled={!canConfirm} onClick={confirmCarryDelete}
+                  style={{ padding: '7px 16px', borderRadius: '6px', border: 'none', background: canConfirm ? '#dc2626' : '#fca5a5', fontSize: '12px', fontWeight: 800, color: '#fff', cursor: canConfirm ? 'pointer' : 'not-allowed', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  {m.deleting ? <RefreshCw size={13} className="spin" /> : <Trash2 size={13} />}
+                  {m.warnings.length ? 'Delete anyway' : 'Delete'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Carry Forward Remaining Salary Confirmation Modal (Clean & Shortest Text) */}
       {carryForwardModal.isOpen && carryForwardModal.emp && (() => {
         const emp = carryForwardModal.emp;
-        const cash = parseFloat(emp.cash_paid || 0);
-        const bank = parseFloat(emp.bank_paid || 0);
-        const totalPaid = Math.round((cash + bank) * 100) / 100;
-        const net = parseFloat(emp.net_salary || 0);
-        const rem = Math.round((net - totalPaid) * 100) / 100;
-        const finalCarryAmt = (carryForwardModal.amount !== undefined && carryForwardModal.amount !== null && !isNaN(parseFloat(carryForwardModal.amount))) 
-          ? parseFloat(carryForwardModal.amount) 
-          : rem;
-
-        const [year, monthNum] = selectedMonth.split('-').map(Number);
-        let nextYear = year;
-        let nextMonthNum = monthNum + 1;
-        if (nextMonthNum > 12) {
-          nextMonthNum = 1;
-          nextYear = year + 1;
-        }
-        const nextMonthStr = `${nextYear}-${String(nextMonthNum).padStart(2, '0')}`;
+        const finalCarryAmt = parseFloat(carryForwardModal.amount || 0);
+        const bd = carryForwardModal.breakdown || {};
+        const nextMonthStr = carryForwardModal.nextMonth || selectedMonth;
         const nextMonthName = formatMonthDisplay(nextMonthStr);
+        const amtSign = finalCarryAmt > 0 ? 'positive' : finalCarryAmt < 0 ? 'negative' : 'zero';
+        const signColor = finalCarryAmt > 0 ? '#047857' : finalCarryAmt < 0 ? '#b91c1c' : '#475569';
+        const fmtSigned = (v) => `${v < 0 ? '−' : v > 0 ? '+' : ''}${CURRENCY} ${Math.abs(v).toFixed(2)}`;
+        const fmt = (v) => `${CURRENCY} ${parseFloat(v || 0).toFixed(2)}`;
+        const lines = [
+          ['Payable salary', bd.payable_salary, 1],
+          ['Previous carry forward', bd.previous_carry_forward, 1],
+          ['Adjustments (bonus, loans, Kafalat, Internet, others)', bd.other_adjustments_total, 1],
+          ['Khata deduction', bd.khata_deduction, -1],
+        ];
 
         return (
           <div style={{
@@ -7318,7 +7493,9 @@ export default function Payroll() {
               background: '#fff',
               borderRadius: '12px',
               width: '100%',
-              maxWidth: '380px',
+              maxWidth: '420px',
+              maxHeight: '92vh',
+              overflowY: 'auto',
               boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2)',
               border: '1px solid #fed7aa',
               overflow: 'hidden'
@@ -7362,14 +7539,49 @@ export default function Payroll() {
                   <div style={{ fontSize: '11px', fontWeight: 700, color: '#9a3412', textTransform: 'uppercase' }}>
                     Remaining to Carry Forward
                   </div>
-                  <div style={{ fontSize: '22px', fontWeight: 900, color: '#c2410c', marginTop: '2px' }}>
-                    {CURRENCY} {finalCarryAmt.toFixed(2)}
+                  <div style={{ fontSize: '22px', fontWeight: 900, color: signColor, marginTop: '2px' }}>
+                    {fmtSigned(finalCarryAmt)}
+                  </div>
+                  <div style={{ fontSize: '11px', fontWeight: 800, color: signColor, marginTop: '2px' }}>
+                    {amtSign === 'positive' && 'Positive: still owed to the employee'}
+                    {amtSign === 'negative' && 'Negative: employee was overpaid / owes this amount'}
+                    {amtSign === 'zero' && 'Zero: nothing left to carry'}
                   </div>
                   <div style={{ fontSize: '12px', fontWeight: 800, color: '#047857', marginTop: '4px' }}>
                     ➔ Transfer to {nextMonthName}
                   </div>
                 </div>
 
+                <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 10px', textAlign: 'left', fontSize: '11px', color: '#334155' }}>
+                  {lines.map(([label, v, dir]) => (
+                    <div key={label} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', padding: '1px 0' }}>
+                      <span>{label}</span>
+                      <span style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{fmtSigned(dir * parseFloat(v || 0))}</span>
+                    </div>
+                  ))}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #cbd5e1', marginTop: '3px', paddingTop: '3px', fontWeight: 800 }}>
+                    <span>Net payable</span><span>{fmt(bd.net_payable)}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '1px 0' }}>
+                    <span>Cash paid</span><span style={{ fontWeight: 700 }}>−{fmt(bd.cash_paid)}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '1px 0' }}>
+                    <span>Card / bank paid</span><span style={{ fontWeight: 700 }}>−{fmt(bd.bank_paid)}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #cbd5e1', marginTop: '3px', paddingTop: '3px', fontWeight: 900, color: signColor }}>
+                    <span>Final remaining</span><span>{fmtSigned(finalCarryAmt)}</span>
+                  </div>
+                </div>
+                {parseFloat(carryForwardModal.alreadyCarried || 0) !== 0 && (
+                  <div style={{ fontSize: '11px', color: '#92400e', background: '#fef3c7', borderRadius: '6px', padding: '6px 8px', fontWeight: 600 }}>
+                    Already carried earlier: {fmtSigned(parseFloat(carryForwardModal.alreadyCarried))}. Confirming replaces it with {fmtSigned(finalCarryAmt)} (not added twice).
+                  </div>
+                )}
+                {carryForwardModal.nextMonthStatus === 'Paid' && (
+                  <div style={{ fontSize: '11px', color: '#b91c1c', background: '#fef2f2', borderRadius: '6px', padding: '6px 8px', fontWeight: 600 }}>
+                    {nextMonthName} is already marked Paid.
+                  </div>
+                )}
                 <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>
                   Current month ({selectedMonth}) will be saved & locked.
                 </div>
