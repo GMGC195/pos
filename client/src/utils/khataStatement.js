@@ -164,7 +164,7 @@ export function buildKhataStatementHtml({
       <title>Khata Account Statement - ${escapeHtml(employeeName)}</title>
       <style>
         @page { size: 80mm auto; margin: 0; }
-        * { box-sizing: border-box; }
+        * { box-sizing: border-box; color: #000 !important; }
         html, body { width: 80mm; max-width: 80mm; margin: 0; padding: 0; }
         body {
           color: #000;
@@ -172,38 +172,41 @@ export function buildKhataStatementHtml({
           font-size: 12px;
           font-weight: 600;
           line-height: 1.35;
-          text-rendering: geometricPrecision;
+          background: #fff;
+          -webkit-font-smoothing: antialiased;
+          -moz-osx-font-smoothing: grayscale;
+          text-rendering: optimizeLegibility;
         }
         .statement { width: 80mm; padding: 3mm 3mm 4mm; }
         h1 { margin: 0; font-size: 16px; }
         h2 { margin: 11px 0 5px; font-size: 13px; }
-        .subtitle { color: #000; font-size: 10px; font-weight: 600; }
-        .header { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; border-bottom: 1px solid #111; padding-bottom: 6px; }
-        .employee-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; margin: 8px 0; padding: 5px 6px; background: #f1f5f9; border: 1px solid #999; font-size: 10px; font-weight: 700; }
+        .subtitle { color: #000; font-size: 11px; font-weight: 700; }
+        .header { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; border-bottom: 2px solid #000; padding-bottom: 6px; }
+        .employee-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; margin: 8px 0; padding: 5px 6px; border: 1.5px solid #000; font-size: 12px; font-weight: 700; }
         .employee-line strong { margin-right: 2px; }
-        .employee-separator { font-weight: 700; color: #555; }
+        .employee-separator { font-weight: 700; }
         .summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
-        .summary-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 5px; min-width: 0; padding: 5px 6px; border: 1px solid #bbb; }
-        .label { display: block; color: #000; font-size: 10px; font-weight: 700; text-transform: uppercase; overflow-wrap: anywhere; }
-        .value { display: block; margin-top: 0; font-size: 12px; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
-        .transaction-row { padding: 7px 0; border-top: 1px dashed #555; }
+        .summary-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 5px; min-width: 0; padding: 4px 0; border-bottom: 1px dashed #000; }
+        .label { display: block; color: #000; font-size: 11px; font-weight: 700; text-transform: uppercase; overflow-wrap: anywhere; }
+        .value { display: block; margin-top: 0; font-size: 13px; font-weight: 800; text-align: right; overflow-wrap: anywhere; }
+        .transaction-row { padding: 7px 0; border-top: 1px dashed #000; }
         .transaction-heading { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
         .transaction-heading > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; min-width: 0; }
-        .transaction-heading time { color: #000; font-size: 10px; font-weight: 600; }
+        .transaction-heading time { color: #000; font-size: 11px; font-weight: 600; }
         .transaction-amount { text-align: left; }
         .transaction-description, .payment-method { margin-top: 3px; overflow-wrap: anywhere; }
-        .order-details { margin-top: 5px; padding: 6px; border: 1px solid #aaa; background: #f8fafc; }
+        .order-details { margin-top: 5px; padding: 6px; border: 1px solid #000; }
         .order-heading { font-weight: 700; font-size: 12px; margin-bottom: 3px; }
         .order-meta { color: #000; line-height: 1.4; overflow-wrap: anywhere; }
-        .separator { color: #555; padding: 0 2px; }
+        .separator { padding: 0 2px; }
         .order-items { margin: 5px 0 3px; }
-        .order-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; padding: 4px 0; border-top: 1px dotted #aaa; }
+        .order-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; padding: 4px 0; border-top: 1px dotted #000; }
         .order-item-name { font-weight: 700; overflow-wrap: anywhere; }
-        .order-item-pricing { color: #000; font-size: 10px; font-weight: 600; overflow-wrap: anywhere; }
+        .order-item-pricing { color: #000; font-size: 11px; font-weight: 600; overflow-wrap: anywhere; }
         .order-item-total { font-weight: 700; overflow-wrap: anywhere; }
         .order-total { margin-top: 4px; font-weight: 700; overflow-wrap: anywhere; }
-        .order-reference { margin-top: 4px; color: #333; font-size: 10px; font-style: italic; }
-        .empty { padding: 10px 0; text-align: center; color: #333; border-top: 1px dashed #555; }
+        .order-reference { margin-top: 4px; font-size: 11px; font-style: italic; }
+        .empty { padding: 10px 0; text-align: center; border-top: 1px dashed #000; }
         @media print {
           html, body, .statement {
             width: 80mm;

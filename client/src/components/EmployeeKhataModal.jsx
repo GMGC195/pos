@@ -13,6 +13,7 @@ import {
   buildKhataStatementHtml,
   calculateKhataStatementTotals
 } from '../utils/khataStatement';
+import { printThermalHtml } from '../utils/thermalPrint';
 
 export default function EmployeeKhataModal({
   isOpen,
@@ -107,12 +108,6 @@ export default function EmployeeKhataModal({
       return;
     }
 
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      toast.error('Allow pop-ups to print the Khata statement');
-      return;
-    }
-
     const monthLabel = selectedMonth === 'All' ? 'All Months' : formatMonthDisplay(selectedMonth);
     const statementHtml = buildKhataStatementHtml({
       employee,
@@ -123,21 +118,8 @@ export default function EmployeeKhataModal({
       currency: CURRENCY
     });
 
-    printWindow.document.open();
-    printWindow.document.write(statementHtml);
-    printWindow.document.close();
-    const printAfterLayout = () => {
-      printWindow.focus();
-      printWindow.requestAnimationFrame(() => {
-        printWindow.requestAnimationFrame(() => printWindow.print());
-      });
-    };
-
-    if (printWindow.document.readyState === 'complete') {
-      printAfterLayout();
-    } else {
-      printWindow.addEventListener('load', printAfterLayout, { once: true });
-    }
+    // Same off-screen 80 mm frame as the Payroll salary slip print (a desktop-sized popup gets rescaled and prints blurry)
+    printThermalHtml(statementHtml);
   };
 
   return (

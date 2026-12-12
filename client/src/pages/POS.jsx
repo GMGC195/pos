@@ -301,13 +301,14 @@ const CreditCustomerDropdown = ({
                         fontSize: 13, 
                         cursor: isDeactivated ? 'not-allowed' : 'pointer', 
                         borderBottom: '1px solid var(--surface-2)', 
-                        background: isDeactivated ? 'rgba(0,0,0,0.03)' : (isLimitExceeded ? 'rgba(255,0,0,0.05)' : 'transparent'), 
+                        background: isDeactivated ? 'rgba(0,0,0,0.03)' : 'transparent', 
                         opacity: isDeactivated ? 0.65 : 1,
-                        color: isLimitExceeded ? 'var(--red)' : 'inherit' 
+                        color: '#111827'
                       }}
                     >
                       <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                        <span>{c.name}</span>
+                        <span style={{ color: '#111827' }}>{c.name}</span>
+                        {isLimitExceeded && <span className="khata-limit-dot" title="Credit limit exceeded" />}
                         {c.category === 'Employee' && (
                           <span style={{ fontSize: 9.5, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 5px', borderRadius: 4, fontWeight: 700 }}>
                             Employee {c.is_extra_pay ? '(Extra Pay)' : ''}
@@ -327,7 +328,7 @@ const CreditCustomerDropdown = ({
                             Discount Allowed
                           </span>
                         ) : null}
-                        {isLimitExceeded && <span style={{fontSize: 10, background: 'var(--red)', color: 'white', padding: '2px 4px', borderRadius: 4, marginLeft: 4}}>Limit Exceeded</span>}
+                        {isLimitExceeded && <span style={{fontSize: 10, background: '#dcfce7', color: '#15803d', border: '1px solid #86efac', padding: '1px 5px', borderRadius: 4, marginLeft: 2, fontWeight: 700}}>Limit Exceeded</span>}
                       </div>
                       <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                         {c.phone || 'N/A'} • Bal: {CURRENCY} {Math.abs(c.balance).toFixed(2)} • Limit: {Number(c.credit_limit) > 0 ? `${CURRENCY} ${Number(c.credit_limit).toFixed(2)}` : 'None'}
@@ -479,6 +480,11 @@ export default function POS() {
   useEffect(() => {
     fetchCreditCustomers()
   }, [fetchCreditCustomers])
+
+  // Re-read balances/limits each time Credit is chosen so limit warnings reflect the latest orders and payments
+  useEffect(() => {
+    if (paymentMethod === 'Credit') fetchCreditCustomers()
+  }, [paymentMethod, confirmModal, quickCompleteModal, fetchCreditCustomers])
 
   // Auto-calculate discount for credit customer and strictly unapply if customer not allowed discount
   const creditAutoDiscountRef = useRef(false);
@@ -803,6 +809,31 @@ export default function POS() {
   const tax = subtotal * TAX_RATE
   const total = subtotal + tax
 
+  // Scroll the cart list (not the page) to the most recently added item after it renders
+  const cartItemsRef = useRef(null)
+  const [cartScrollTarget, setCartScrollTarget] = useState(null)
+  useEffect(() => {
+    if (!cartScrollTarget) return
+    let raf2
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const container = cartItemsRef.current
+        if (!container) return
+        const el = Array.from(container.querySelectorAll('[data-cart-id]'))
+          .find(n => n.getAttribute('data-cart-id') === String(cartScrollTarget.id))
+        if (!el) return
+        const cRect = container.getBoundingClientRect()
+        const eRect = el.getBoundingClientRect()
+        let top = container.scrollTop
+        if (eRect.bottom > cRect.bottom) top += eRect.bottom - cRect.bottom + 8
+        else if (eRect.top < cRect.top) top -= cRect.top - eRect.top + 8
+        else return
+        container.scrollTo({ top, behavior: 'smooth' })
+      })
+    })
+    return () => { cancelAnimationFrame(raf1); if (raf2) cancelAnimationFrame(raf2) }
+  }, [cartScrollTarget])
+
   const addToCart = useCallback((item, sizeOpt = null) => {
     if (isManagement) {
       toast.error('Management role is view-only. Adding items is disabled.');
@@ -824,6 +855,9 @@ export default function POS() {
       if (ex) return prev.map(c => c.cartId === cartId ? { ...c, qty: (parseInt(c.qty, 10) || 0) + 1 } : c)
       return [...prev, { ...item, cartId, name: finalName, price: finalPrice, qty: 1 }]
     })
+    // Remember which cart line was just added so the cart list can scroll to it once rendered
+    const addedCartId = sizeOpt && sizeOpt.name !== 'Regular' ? `${item.id}-${sizeOpt.name}` : item.id.toString()
+    setCartScrollTarget(prev => ({ id: addedCartId, n: (prev?.n || 0) + 1 }))
     // Auto-open cart when item is added
     if (window.innerWidth <= 900) {
       setMobilePane('cart');
@@ -1932,7 +1966,7 @@ export default function POS() {
             )}
           </div>
 
-          <div className="cart-items" style={{ flex: 1, overflowY: 'auto' }}>
+          <div className="cart-items" ref={cartItemsRef} style={{ flex: 1, overflowY: 'auto' }}>
             {cart.length === 0
               ? (
                 <div className="cart-empty">
@@ -1942,7 +1976,7 @@ export default function POS() {
                 </div>
               )
               : cart.map(item => (
-                <div key={item.cartId} className="cart-item">
+                <div key={item.cartId} className="cart-item" data-cart-id={item.cartId}>
                   <div className="cart-item-info">
                     <h4>{item.name}</h4>
                     <p>{CURRENCY}{parseFloat(item.price).toFixed(2)} each</p>
@@ -1992,13 +2026,8 @@ export default function POS() {
           </div>
 
           {/* Totals */}
-          <div className="cart-totals" style={{ padding: "16px 24px" }}>
-            <div className="total-row">
-              <span>Subtotal</span>
-              <span>{CURRENCY}{subtotal.toFixed(2)}</span>
-            </div>
-
-            <div className="grand-total-row">
+          <div className="cart-totals" style={{ padding: "6px 20px" }}>
+            <div className="grand-total-row" style={{ padding: 0, marginTop: 0, borderTop: 'none', fontSize: 16 }}>
               <span>TOTAL</span>
               <span style={{ color: 'var(--red)' }}>{CURRENCY}{total.toFixed(2)}</span>
             </div>
@@ -2006,7 +2035,7 @@ export default function POS() {
 
           {/* Payment method */}
           {user?.role?.trim().toLowerCase() !== 'order taker' && (
-            <div style={{ padding: "0 24px 16px" }}>
+            <div style={{ padding: "0 20px 6px" }}>
               <div style={{ display: 'flex', gap: 12, justifyContent: 'center' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input type="radio" name="cartPayment" value="Cash" checked={paymentMethod === 'Cash' || paymentMethod === 'Hold'} onChange={() => setPaymentMethod('Cash')} />

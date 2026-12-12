@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../api';
 import toast from 'react-hot-toast';
+import { THERMAL_SLIP_BASE_CSS, printThermalHtml, escapeSlipHtml } from '../utils/thermalPrint';
+import { SALARY_SLIP_LAYOUT_CSS } from '../utils/salarySlipBreakdown';
 import { 
   Plus, Edit, Trash2, FileText, X, Percent, Tag, Calendar, 
   MessageSquare, Check, AlertTriangle, Filter, ArrowDownRight, 
@@ -407,6 +409,7 @@ export default function Credit() {
 
   // Category Filter & Branch Filter state
   const [categoryFilter, setCategoryFilter] = useState('All');
+  const [khataSearch, setKhataSearch] = useState('');
   const [branchFilter, setBranchFilter] = useState('All');
 
   // Ledger Transaction Entry states: Exactly 3 options (Receive Major Payment, Add Debit, Extra Pay)
@@ -1127,168 +1130,66 @@ export default function Credit() {
       const txDateStr = new Date(t.created_at).toLocaleDateString() + ' ' + new Date(t.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
       return `
-        <div style="padding: 4px 0; border-bottom: 1px dashed #cbd5e1; page-break-inside: avoid;">
-          <div style="display: flex; justify-content: space-between; align-items: baseline; font-size: 11px;">
-            <span style="color: #64748b; font-size: 9.5px;">${txDateStr}</span>
-            <span style="font-weight: 800; font-size: 11.5px; color: ${isDebit ? '#dc2626' : '#16a34a'};">
-              ${isDebit ? '+' : '-'}SAR ${amt.toFixed(2)}
-            </span>
+        <div class="tx">
+          <div class="row">
+            <span class="bold">${escapeSlipHtml(descLine1)}${t.isCancelled ? ' (Cancelled)' : ''}</span>
+            <span class="bold right">${isDebit ? '+' : '-'}SAR ${amt.toFixed(2)}</span>
           </div>
-          <div style="font-weight: 700; color: #0f172a; font-size: 11px; margin-top: 1px;">
-            ${descLine1}
-          </div>
-          ${descLine2 ? `<div style="font-size: 10px; color: #475569; margin-top: 1px; word-break: break-word; line-height: 1.25;">${descLine2}</div>` : ''}
+          <div class="tx-date">${escapeSlipHtml(txDateStr)}</div>
+          ${descLine2 ? `<div class="tx-desc">${escapeSlipHtml(descLine2)}</div>` : ''}
         </div>
       `;
     }).join('');
 
+    const custName = escapeSlipHtml(activeCustomer.name || '');
+    // Same rendering as the Payroll employee salary slip: solid black text, 80 mm frame, no tinted fills
     const html = `<!DOCTYPE html>
     <html>
     <head>
       <meta charset="UTF-8"/>
-      <title></title>
+      <title>Khata Statement - ${custName}</title>
       <style>
-        @page {
-          size: 80mm auto;
-          margin: 0mm;
-        }
-        @media print {
-          html, body {
-            width: 80mm !important;
-            margin: 0 !important;
-            padding: 2mm 3mm !important;
-            background: #ffffff;
-            -webkit-print-color-adjust: exact;
-            print-color-adjust: exact;
-          }
-        }
-        * { box-sizing: border-box; }
-        body {
-          width: 80mm;
-          max-width: 100%;
-          margin: 0;
-          padding: 2mm 3mm;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Courier New", monospace, sans-serif;
-          color: #0f172a;
-          line-height: 1.3;
-          font-size: 11px;
-        }
-        .header {
-          text-align: center;
-          border-bottom: 1.5px dashed #0f172a;
-          padding-bottom: 5px;
-          margin-bottom: 6px;
-        }
-        .cust-name {
-          font-size: 14px;
-          font-weight: 900;
-          text-transform: uppercase;
-          word-break: break-word;
-          margin-bottom: 2px;
-        }
-        .doc-title {
-          font-size: 11.5px;
-          font-weight: 800;
-          letter-spacing: 0.5px;
-        }
-        .period-info {
-          font-size: 9.5px;
-          color: #475569;
-          margin-top: 2px;
-        }
-        .summary-box {
-          border-bottom: 1.5px dashed #0f172a;
-          padding-bottom: 5px;
-          margin-bottom: 6px;
-          font-size: 10.5px;
-        }
-        .summary-row {
-          display: flex;
-          justify-content: space-between;
-          padding: 1px 0;
-        }
-        .summary-label {
-          color: #475569;
-          font-weight: 600;
-        }
-        .summary-val {
-          font-weight: 700;
-          color: #0f172a;
-        }
-        .section-title {
-          font-size: 10px;
-          font-weight: 800;
-          text-transform: uppercase;
-          letter-spacing: 0.5px;
-          color: #475569;
-          margin-bottom: 3px;
-        }
-        .footer {
-          text-align: center;
-          border-top: 1.5px dashed #0f172a;
-          margin-top: 8px;
-          padding-top: 5px;
-          font-size: 9.5px;
-          color: #64748b;
-        }
+        ${THERMAL_SLIP_BASE_CSS}
+        ${SALARY_SLIP_LAYOUT_CSS}
+        .salary-slip .tx { padding: 3px 0; border-bottom: 1px dashed #000; page-break-inside: avoid; break-inside: avoid-page; }
+        .salary-slip .tx-date { font-size: 11px !important; }
+        .salary-slip .tx-desc { font-size: 12px !important; overflow-wrap: anywhere; line-height: 1.3; }
+        .salary-slip .cust-name { font-size: 16px !important; font-weight: 800; text-transform: uppercase; overflow-wrap: anywhere; }
       </style>
     </head>
     <body>
-      <div class="header">
-        <div class="cust-name">${activeCustomer.name}</div>
-        <div class="doc-title">KHATA STATEMENT</div>
-        <div class="period-info">Period: ${periodLabel}</div>
-        <div class="period-info">Month: ${statementMonth}</div>
-      </div>
+      <div class="salary-slip">
+        <div class="center">
+          <div class="cust-name">${custName}</div>
+          <div class="bold slip-title" style="font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.5px;">KHATA STATEMENT</div>
+          <div style="font-size: 10px; margin-top: 2px;">Period: ${escapeSlipHtml(periodLabel)}</div>
+          <div style="font-size: 10px;">Month: ${escapeSlipHtml(statementMonth)}</div>
+        </div>
 
-      <div class="summary-box">
-        <div class="summary-row">
-          <span class="summary-label">Opening Balance:</span>
-          <span class="summary-val">SAR ${openBal.toFixed(2)}</span>
-        </div>
-        <div class="summary-row">
-          <span class="summary-label">Total Bills (Charges):</span>
-          <span class="summary-val" style="color: #dc2626;">SAR ${totalBills.toFixed(2)}</span>
-        </div>
-        <div class="summary-row">
-          <span class="summary-label">Total Payments Received:</span>
-          <span class="summary-val" style="color: #16a34a;">SAR ${totalPayments.toFixed(2)}</span>
-        </div>
-        <div class="summary-row" style="border-top: 1px dotted #94a3b8; margin-top: 3px; padding-top: 3px; font-size: 12px; font-weight: 900;">
-          <span class="summary-label" style="font-weight: 800; color: #0f172a;">Closing Balance:</span>
-          <span class="summary-val" style="color: ${closingBal > 0 ? '#dc2626' : (closingBal < 0 ? '#16a34a' : '#0f172a')};">
-            SAR ${Math.abs(closingBal).toFixed(2)} ${closingBal > 0 ? '(Due)' : (closingBal < 0 ? '(Adv)' : '(0.00)')}
-          </span>
-        </div>
-      </div>
+        <div class="divider-double"></div>
 
-      <div class="section-title">Transactions (${sortedTxs.length})</div>
-      <div>
-        ${itemsHtml || '<div style="padding: 8px 0; text-align: center; color: #94a3b8; font-style: italic;">No transactions in this period.</div>'}
-      </div>
+        <div class="row"><span>Opening Balance:</span><span class="right">SAR ${openBal.toFixed(2)}</span></div>
+        <div class="row"><span>Total Bills (Charges):</span><span class="right">SAR ${totalBills.toFixed(2)}</span></div>
+        <div class="row"><span>Total Payments Received:</span><span class="right">SAR ${totalPayments.toFixed(2)}</span></div>
+        <div class="divider-solid"></div>
+        <div class="row bold">
+          <span>Closing Balance:</span>
+          <span class="right">SAR ${Math.abs(closingBal).toFixed(2)} ${closingBal > 0 ? '(Due)' : (closingBal < 0 ? '(Adv)' : '')}</span>
+        </div>
 
-      <div class="footer">
-        <div>Printed: ${new Date().toLocaleString()}</div>
-        <div style="margin-top: 2px; font-weight: 700;">*** Thank You ***</div>
+        <div class="divider-dashed"></div>
+        <div class="row-title">Transactions (${sortedTxs.length})</div>
+        <div>
+          ${itemsHtml || '<div class="center" style="padding: 6px 0;">No transactions in this period.</div>'}
+        </div>
+
+        <div class="center" style="margin-top: 8px; font-size: 10px;">Printed: ${escapeSlipHtml(new Date().toLocaleString())}</div>
+        <div class="center bold" style="margin-top: 4px; font-size: 11px; letter-spacing: 0.5px;">Thank You</div>
       </div>
     </body>
     </html>`;
 
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    document.body.appendChild(iframe);
-    iframe.contentDocument.write(html);
-    iframe.contentDocument.close();
-    setTimeout(() => {
-      iframe.contentWindow.focus();
-      iframe.contentWindow.print();
-      setTimeout(() => document.body.removeChild(iframe), 1500);
-    }, 400);
+    printThermalHtml(html);
   };
 
   // 2. Redesigned Detailed PDF Statement Download (Multi-page, Product Breakdown, jsPDF + AutoTable + Arabic Font & Shaping)
@@ -1721,445 +1622,208 @@ export default function Credit() {
       const xlsxModule = await import('xlsx-js-style');
       const XLSX = xlsxModule.default || xlsxModule;
 
-      const borderThin = {
+      const border = {
         top: { style: 'thin', color: { rgb: 'CBD5E1' } },
         bottom: { style: 'thin', color: { rgb: 'CBD5E1' } },
         left: { style: 'thin', color: { rgb: 'CBD5E1' } },
         right: { style: 'thin', color: { rgb: 'CBD5E1' } }
       };
+      const MONEY = '#,##0.00';
+      const DATE_FMT = 'dd-mmm-yyyy hh:mm';
+      const font = (extra = {}) => ({ name: 'Calibri', sz: 10, color: { rgb: '0F172A' }, ...extra });
+      const txt = (v, extra = {}) => ({ v: v == null ? '' : String(v), t: 's', s: { font: font(extra.font), alignment: { horizontal: 'left', vertical: 'center', wrapText: true, ...(extra.alignment || {}) }, border, ...(extra.fill ? { fill: extra.fill } : {}) } });
+      const numCell = (v, fmt = MONEY, extra = {}) => (v === '' || v == null || Number.isNaN(Number(v)))
+        ? { v: '', t: 's', s: { border, ...(extra.fill ? { fill: extra.fill } : {}) } }
+        : { v: Number(v), t: 'n', z: fmt, s: { font: font(extra.font), alignment: { horizontal: 'right', vertical: 'center' }, border, numFmt: fmt, ...(extra.fill ? { fill: extra.fill } : {}) } };
+      // Excel serial date (local time) so dates sort and filter as real dates
+      const excelDate = (d) => {
+        const dt = new Date(d);
+        if (Number.isNaN(dt.getTime())) return '';
+        return (Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate(), dt.getHours(), dt.getMinutes(), dt.getSeconds()) - Date.UTC(1899, 11, 30)) / 86400000;
+      };
+      const headerCell = (v, rgb = '1E3A8A') => ({ v, t: 's', s: { font: font({ bold: true, color: { rgb: 'FFFFFF' } }), fill: { fgColor: { rgb } }, alignment: { horizontal: 'center', vertical: 'center', wrapText: true }, border } });
 
       const rows = [];
-      const rowHeights = [];
+      const heights = [];
       const merges = [];
+      const NCOLS = 18;
+      const blankRow = () => Array.from({ length: NCOLS }, () => ({ v: '', t: 's' }));
 
-      // Row 0: Merged Main Header Banner (A1:N1)
-      const headerTitle = `${(activeCustomer.name || 'CUSTOMER').toUpperCase()} – KHATA STATEMENT`;
-      const titleRow = [];
-      for (let c = 0; c < 14; c++) {
-        titleRow.push({
-          v: c === 0 ? headerTitle : '',
-          t: 's',
-          s: {
-            font: { bold: true, sz: 14, color: { rgb: 'FFFFFF' } },
-            fill: { fgColor: { rgb: '1E293B' } },
-            alignment: { horizontal: 'center', vertical: 'center' },
-            border: borderThin
-          }
-        });
-      }
-      rows.push(titleRow);
-      rowHeights.push({ hpt: 32 });
-      merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: 13 } });
+      // ── Title (outside the data table, so merging here does not affect sorting/filtering)
+      const title = blankRow();
+      title[0] = { v: `${(activeCustomer.name || 'CUSTOMER').toUpperCase()} – KHATA STATEMENT`, t: 's', s: { font: font({ bold: true, sz: 15, color: { rgb: 'FFFFFF' } }), fill: { fgColor: { rgb: '0F172A' } }, alignment: { horizontal: 'left', vertical: 'center' } } };
+      for (let c = 1; c < NCOLS; c++) title[c] = { v: '', t: 's', s: { fill: { fgColor: { rgb: '0F172A' } } } };
+      rows.push(title); heights.push({ hpt: 30 }); merges.push({ s: { r: 0, c: 0 }, e: { r: 0, c: NCOLS - 1 } });
 
-      // Row 1: Merged Subtitle Banner (A2:N2)
-      const subtitleText = `Statement Period: ${periodLabel}    |    Statement Month: ${statementMonth}    |    Generated: ${new Date().toLocaleString()}`;
-      const subtitleRow = [];
-      for (let c = 0; c < 14; c++) {
-        subtitleRow.push({
-          v: c === 0 ? subtitleText : '',
-          t: 's',
-          s: {
-            font: { bold: true, sz: 9.5, color: { rgb: '334155' } },
-            fill: { fgColor: { rgb: 'F1F5F9' } },
-            alignment: { horizontal: 'center', vertical: 'center' },
-            border: borderThin
-          }
-        });
-      }
-      rows.push(subtitleRow);
-      rowHeights.push({ hpt: 20 });
-      merges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: 13 } });
+      const sub = blankRow();
+      sub[0] = { v: `Statement Period: ${periodLabel}   |   Month: ${statementMonth}   |   Generated: ${new Date().toLocaleString()}`, t: 's', s: { font: font({ italic: true, sz: 9, color: { rgb: '475569' } }), alignment: { horizontal: 'left', vertical: 'center' } } };
+      rows.push(sub); heights.push({ hpt: 18 }); merges.push({ s: { r: 1, c: 0 }, e: { r: 1, c: NCOLS - 1 } });
 
-      // Row 2: Customer Meta & Balances Info
-      // A3:D3 (cols 0-3): Customer & Category
-      // E3:I3 (cols 4-8): Opening Balance
-      // J3:N3 (cols 9-13): Closing Balance
-      const custText = `Customer: ${activeCustomer.name || 'Customer'}${activeCustomer.category ? ` (${activeCustomer.category})` : ''}${activeCustomer.company_name ? ` • ${activeCustomer.company_name}` : ''}`;
-      const openBalText = `Opening Balance: SAR ${openBal.toFixed(2)}`;
-      const closeBalText = `Closing Balance: SAR ${Math.abs(closingBal).toFixed(2)} ${closingBal > 0 ? '(Due)' : (closingBal < 0 ? '(Advance)' : '(0.00)')}`;
-
-      const metaRow = [];
-      for (let c = 0; c < 14; c++) {
-        let v = '';
-        let fontColor = '0F172A';
-        let bgColor = 'F8FAFC';
-
-        if (c === 0) {
-          v = custText;
-        } else if (c === 4) {
-          v = openBalText;
-        } else if (c === 9) {
-          v = closeBalText;
-          fontColor = closingBal > 0 ? 'DC2626' : (closingBal < 0 ? '16A34A' : '0F172A');
-          bgColor = closingBal > 0 ? 'FEF2F2' : (closingBal < 0 ? 'F0FDF4' : 'F8FAFC');
-        }
-
-        metaRow.push({
-          v,
-          t: 's',
-          s: {
-            font: { bold: true, sz: 9.5, color: { rgb: fontColor } },
-            fill: { fgColor: { rgb: bgColor } },
-            alignment: { horizontal: 'center', vertical: 'center' },
-            border: borderThin
-          }
-        });
-      }
-      rows.push(metaRow);
-      rowHeights.push({ hpt: 22 });
-      merges.push({ s: { r: 2, c: 0 }, e: { r: 2, c: 3 } });
-      merges.push({ s: { r: 2, c: 4 }, e: { r: 2, c: 8 } });
-      merges.push({ s: { r: 2, c: 9 }, e: { r: 2, c: 13 } });
-
-      // Row 3: Blank spacing row
-      rows.push(Array(14).fill({ v: '', t: 's' }));
-      rowHeights.push({ hpt: 8 });
-
-      // Row 4: Column Headers
-      const colHeaders = [
-        'Transaction Date',
-        'Payment Month',
-        'Bill / Invoice Number',
-        'Transaction Type',
-        'Activity / Description',
-        'Product Name',
-        'Product Description',
-        'Quantity',
-        'Unit Price (SAR)',
-        'Debit Amount (SAR)',
-        'Credit / Received (SAR)',
-        'Total Amount (SAR)',
-        'Payment Method',
-        'Related Bill Number'
+      // ── A. Person information: headings across columns, values directly below
+      const limitVal = Number(activeCustomer.credit_limit) || 0;
+      const accountInfo = [
+        ['Name', txt(activeCustomer.name || '', { font: { bold: true, sz: 11 } })],
+        ['Account Type', txt(activeCustomer.category || 'Regular Customer')],
+        ['Classification', txt(activeCustomer.is_extra_pay ? 'Extra Pay' : 'Regular')],
+        ['Contact', txt(activeCustomer.phone || '')],
+        ['Company', txt(activeCustomer.company_name || '')],
+        ['Branch', txt(activeCustomer.branch || '')],
+        ['Account Status', txt(activeCustomer.status || (activeCustomer.is_active === false ? 'Deactivated' : 'Active'))],
+        ['Credit Limit', numCell(limitVal)],
+        ['Opening Balance', numCell(openBal, MONEY, { font: { bold: true } })],
+        ['Total Bills', numCell(totalBills, MONEY, { font: { bold: true, color: { rgb: 'B91C1C' } } })],
+        ['Total Payments', numCell(totalPayments, MONEY, { font: { bold: true, color: { rgb: '15803D' } } })],
+        ['Closing Balance', numCell(closingBal, MONEY, { font: { bold: true, sz: 11, color: { rgb: closingBal > 0 ? 'B91C1C' : (closingBal < 0 ? '15803D' : '0F172A') } }, fill: { fgColor: { rgb: 'FEF9C3' } } })],
+        ['Balance Status', txt(closingBal > 0 ? 'Due' : (closingBal < 0 ? 'Advance' : 'Settled'), { font: { bold: true } })]
       ];
-      rows.push(
-        colHeaders.map(h => ({
-          v: h,
-          t: 's',
-          s: {
-            font: { bold: true, sz: 9.5, color: { rgb: 'FFFFFF' } },
-            fill: { fgColor: { rgb: '334155' } },
-            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-            border: borderThin
-          }
-        }))
-      );
-      rowHeights.push({ hpt: 28 });
+      const infoHead = blankRow();
+      const infoVals = blankRow();
+      accountInfo.forEach(([label, cell], i) => {
+        infoHead[i] = headerCell(label, '0F766E');
+        infoVals[i] = { ...cell, s: { ...cell.s, fill: cell.s.fill || { fgColor: { rgb: 'F0FDFA' } } } };
+      });
+      rows.push(infoHead); heights.push({ hpt: 24 });
+      rows.push(infoVals); heights.push({ hpt: 22 });
 
-      // Data Rows
+      rows.push(blankRow()); heights.push({ hpt: 10 });
+
+      // ── B/C. Orders & transactions table (no merged cells inside)
+      const tableHeaders = [
+        'Sr. No.', 'Date', 'Billing Month', 'Bill / Slip No.', 'Order ID', 'Transaction Type', 'Classification',
+        'Item Name', 'Item Category', 'Quantity', 'Unit Price', 'Line Amount', 'Discount',
+        'Bill Amount (Debit)', 'Paid Amount (Credit)', 'Payment Method', 'Status', 'Comments'
+      ];
+      const headerRowIdx = rows.length;
+      rows.push(tableHeaders.map(h => headerCell(h))); heights.push({ hpt: 30 });
+
+      const firstDataRow = rows.length;
+      let sr = 0;
+      const zebra = (n) => (n % 2 === 0 ? { fgColor: { rgb: 'F8FAFC' } } : { fgColor: { rgb: 'FFFFFF' } });
+
       sortedTxs.forEach((t) => {
-        const isOrder = t.type === 'CREDIT_ORDER' || t.order_id;
+        sr += 1;
+        const fill = zebra(sr);
+        const isOrder = t.type === 'CREDIT_ORDER';
         const isPayment = t.type === 'PAYMENT';
         const isCharge = t.type === 'CHARGE';
-        const txDate = new Date(t.created_at).toLocaleString();
-        const payMonth = t.billing_month ? formatMonthDisplay(t.billing_month) : (t.created_at ? formatMonthDisplay(t.created_at.slice(0, 7)) : '');
-        const billNum = t.slip_number ? `Bill #${t.slip_number}` : (t.order_id ? `#${t.order_id}` : '');
-        const amt = parseFloat(t.amount || 0);
+        const amount = parseFloat(t.amount || 0) || 0;
+        const date = excelDate(t.created_at);
+        const month = t.billing_month ? formatMonthDisplay(t.billing_month) : (t.created_at ? formatMonthDisplay(String(t.created_at).slice(0, 7)) : '');
+        const slip = t.slip_number ? `#${t.slip_number}` : '';
+        const typeLabel = isOrder ? 'Order' : isPayment ? (t.order_id ? 'Order Payment' : 'Payment Received') : isCharge ? 'Manual Charge' : (t.type || 'Adjustment');
+        const status = t.isCancelled ? 'Cancelled' : isOrder ? 'Credit' : isPayment ? 'Paid' : isCharge ? 'Charged' : '';
+        // Cancelled orders are listed but carry no debit, matching the statement totals
+        const debit = (!t.isCancelled && (isOrder || isCharge)) ? amount : '';
+        const credit = (!t.isCancelled && isPayment) ? amount : '';
+        const discount = isOrder ? (parseFloat(t.linked_order_discount || 0) || '') : '';
+        const items = isOrder && Array.isArray(t.order_items) && t.order_items.length > 0 ? t.order_items : [null];
+        const comments = t.comments || '';
+        const statusFont = t.isCancelled ? { color: { rgb: '64748B' }, italic: true } : (isPayment ? { color: { rgb: '15803D' }, bold: true } : { bold: true });
 
-        if (isOrder && Array.isArray(t.order_items) && t.order_items.length > 0) {
-          t.order_items.forEach((item, idx) => {
-            const q = parseFloat(item.qty || 1);
-            const uPrice = parseFloat(item.unit_price || 0);
-            const lineAmt = q * uPrice;
-            const desc = idx === 0 ? `Order ${billNum} – Products Sale` : `Item in ${billNum}`;
-            const prodName = item.item_name || '';
-            const prodDesc = item.description || '';
-
-            const textLen = Math.max(desc.length, prodName.length, prodDesc.length);
-            const hpt = textLen > 50 ? 34 : (textLen > 25 ? 26 : 20);
-
-            rows.push([
-              { v: txDate, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: payMonth, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: billNum, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: 'Order / Sale', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: desc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-              { v: prodName, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-              { v: prodDesc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-              { v: q, t: 'n', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: uPrice, t: 'n', z: '#,##0.00', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-              { v: lineAmt, t: 'n', z: '#,##0.00', s: { font: { bold: true, color: { rgb: 'DC2626' } }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-              { v: '', t: 's', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-              { v: lineAmt, t: 'n', z: '#,##0.00', s: { font: { bold: true }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-              { v: t.payment_method || '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-              { v: billNum, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } }
-            ]);
-            rowHeights.push({ hpt });
-          });
-        } else if (isOrder) {
-          const desc = t.comments || `Order ${billNum}`;
-          const prodDesc = t.comments || '';
-          const textLen = Math.max(desc.length, prodDesc.length);
-          const hpt = textLen > 50 ? 34 : (textLen > 25 ? 26 : 20);
-
+        items.forEach((item, idx) => {
+          const first = idx === 0;
+          const qty = item ? (parseFloat(item.qty) || 0) : (isOrder || isCharge ? 1 : '');
+          const unit = item ? (parseFloat(item.unit_price) || 0) : ((isOrder || isCharge) ? amount : '');
+          const line = item ? qty * unit : ((isOrder || isCharge) ? amount : '');
           rows.push([
-            { v: txDate, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: payMonth, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: billNum, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: 'Order / Sale', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: desc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: 'General Order', t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: prodDesc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: 1, t: 'n', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { font: { bold: true, color: { rgb: 'DC2626' } }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { font: { bold: true }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: t.payment_method || '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: billNum, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } }
+            numCell(sr, '0', { fill, font: { bold: true } }),
+            numCell(date, DATE_FMT, { fill }),
+            txt(month, { fill }),
+            txt(slip, { fill, alignment: { horizontal: 'center' } }),
+            t.order_id ? numCell(t.order_id, '0', { fill }) : txt('', { fill }),
+            txt(typeLabel, { fill }),
+            txt(t.classification || 'Regular', { fill }),
+            txt(item ? item.item_name : (isOrder ? 'General Order' : (isCharge ? (comments || 'Manual Charge') : '')), { fill }),
+            txt(item ? (item.description || '') : '', { fill }),
+            numCell(qty, '0.##', { fill }),
+            numCell(unit, MONEY, { fill }),
+            numCell(line, MONEY, { fill }),
+            // order-level amounts only on the first row of each order so SUM never double counts
+            numCell(first ? discount : '', MONEY, { fill }),
+            numCell(first ? debit : '', MONEY, { fill, font: { bold: true, color: { rgb: 'B91C1C' } } }),
+            numCell(first ? credit : '', MONEY, { fill, font: { bold: true, color: { rgb: '15803D' } } }),
+            txt(t.payment_method || (isPayment ? 'Cash' : ''), { fill }),
+            txt(status, { fill, font: statusFont }),
+            txt(first ? comments : '', { fill })
           ]);
-          rowHeights.push({ hpt });
-        } else if (isPayment) {
-          const desc = `Payment Received (${t.payment_method || 'Cash'})${t.comments ? ` – ${t.comments}` : ''}`;
-          const prodDesc = t.comments || '';
-          const textLen = Math.max(desc.length, prodDesc.length);
-          const hpt = textLen > 50 ? 34 : (textLen > 25 ? 26 : 20);
-
-          rows.push([
-            { v: txDate, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: payMonth, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: 'Payment Received', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: desc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: prodDesc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { font: { bold: true, color: { rgb: '16A34A' } }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { font: { bold: true }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: t.payment_method || 'Cash', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: t.slip_number ? `Bill #${t.slip_number}` : '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } }
-          ]);
-          rowHeights.push({ hpt });
-        } else {
-          // Manual charge or adjustment
-          const desc = t.comments || 'Manual Charge / Adjustment';
-          const typeLabel = isCharge ? 'Manual Debit' : (t.type === 'DEBIT_ADJUSTMENT' ? 'Debit Adjustment' : (t.type === 'CREDIT_ADJUSTMENT' ? 'Credit Adjustment' : (t.type || 'Adjustment')));
-          const isDebitAdj = isCharge || t.type === 'DEBIT_ADJUSTMENT';
-
-          rows.push([
-            { v: txDate, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: payMonth, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: billNum || '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: typeLabel, t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: desc, t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: '', t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: t.comments || '', t: 's', s: { alignment: { horizontal: 'left', vertical: 'center', wrapText: true }, border: borderThin } },
-            { v: 1, t: 'n', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: isDebitAdj ? amt : '', t: isDebitAdj ? 'n' : 's', z: '#,##0.00', s: { font: { bold: true, color: { rgb: isDebitAdj ? 'DC2626' : '000000' } }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: !isDebitAdj ? amt : '', t: !isDebitAdj ? 'n' : 's', z: '#,##0.00', s: { font: { bold: true, color: { rgb: '16A34A' } }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: amt, t: 'n', z: '#,##0.00', s: { font: { bold: true }, alignment: { horizontal: 'right', vertical: 'center' }, border: borderThin } },
-            { v: t.payment_method || '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } },
-            { v: billNum || '', t: 's', s: { alignment: { horizontal: 'center', vertical: 'center' }, border: borderThin } }
-          ]);
-          rowHeights.push({ hpt: 22 });
-        }
+          heights.push({ hpt: 18 });
+        });
       });
 
-      // Bottom Summary Block
-      rows.push(Array(14).fill({ v: '', t: 's' }));
-      rowHeights.push({ hpt: 10 });
+      const lastDataRow = Math.max(rows.length - 1, firstDataRow);
+      if (rows.length === firstDataRow) {
+        const empty = blankRow();
+        empty[0] = txt('No transactions in this period', { font: { italic: true, color: { rgb: '64748B' } } });
+        rows.push(empty); heights.push({ hpt: 18 });
+      }
 
-      const buildSummaryRow = (label, amtVal, colorRgb, isDebit) => {
-        const sRow = [];
-        for (let c = 0; c < 14; c++) {
-          if (c === 0) {
-            sRow.push({
-              v: label,
-              t: 's',
-              s: {
-                font: { bold: true, sz: 10, color: { rgb: '1E293B' } },
-                fill: { fgColor: { rgb: 'F8FAFC' } },
-                alignment: { horizontal: 'right', vertical: 'center' },
-                border: borderThin
-              }
-            });
-          } else if (c < 9) {
-            sRow.push({
-              v: '',
-              t: 's',
-              s: { fill: { fgColor: { rgb: 'F8FAFC' } }, border: borderThin }
-            });
-          } else if (c === 9 && isDebit) {
-            sRow.push({
-              v: amtVal,
-              t: 'n',
-              z: '#,##0.00',
-              s: {
-                font: { bold: true, sz: 10, color: { rgb: colorRgb } },
-                fill: { fgColor: { rgb: 'F8FAFC' } },
-                alignment: { horizontal: 'right', vertical: 'center' },
-                border: borderThin
-              }
-            });
-          } else if (c === 10 && !isDebit) {
-            sRow.push({
-              v: amtVal,
-              t: 'n',
-              z: '#,##0.00',
-              s: {
-                font: { bold: true, sz: 10, color: { rgb: colorRgb } },
-                fill: { fgColor: { rgb: 'F8FAFC' } },
-                alignment: { horizontal: 'right', vertical: 'center' },
-                border: borderThin
-              }
-            });
-          } else if (c === 11) {
-            sRow.push({
-              v: amtVal,
-              t: 'n',
-              z: '#,##0.00',
-              s: {
-                font: { bold: true, sz: 10, color: { rgb: colorRgb } },
-                fill: { fgColor: { rgb: 'F8FAFC' } },
-                alignment: { horizontal: 'right', vertical: 'center' },
-                border: borderThin
-              }
-            });
-          } else {
-            sRow.push({
-              v: '',
-              t: 's',
-              s: { fill: { fgColor: { rgb: 'F8FAFC' } }, border: borderThin }
-            });
-          }
-        }
-        return sRow;
+      // ── Totals (formulas over the table; debit/credit are order-level so no double counting)
+      const col = (c) => XLSX.utils.encode_col(c);
+      const rng = (c) => `${col(c)}${firstDataRow + 1}:${col(c)}${lastDataRow + 1}`;
+      rows.push(blankRow()); heights.push({ hpt: 8 });
+      const totalsStyle = { font: font({ bold: true, sz: 11 }), fill: { fgColor: { rgb: 'FEF9C3' } }, alignment: { horizontal: 'right', vertical: 'center' }, border };
+      const fRow = (label, formula, value, color) => {
+        const r = blankRow();
+        r[11] = { v: label, t: 's', s: { ...totalsStyle, alignment: { horizontal: 'right', vertical: 'center' } } };
+        r[12] = { v: '', t: 's', s: totalsStyle };
+        r[13] = { v: value, t: 'n', f: formula, z: MONEY, s: { ...totalsStyle, numFmt: MONEY, font: font({ bold: true, sz: 11, color: { rgb: color } }) } };
+        rows.push(r); heights.push({ hpt: 22 });
+        return rows.length; // 1-based row number of this totals row
       };
+      const openRowNo = fRow('Opening Balance', null, openBal, '0F172A');
+      delete rows[openRowNo - 1][13].f;
+      const billsRowNo = fRow('Total Bills (Debit)', `SUM(${rng(13)})`, totalBills, 'B91C1C');
+      const paidRowNo = fRow('Total Payments (Credit)', `SUM(${rng(14)})`, totalPayments, '15803D');
+      fRow('Closing Balance', `N${openRowNo}+N${billsRowNo}-N${paidRowNo}`, closingBal, closingBal > 0 ? 'B91C1C' : (closingBal < 0 ? '15803D' : '0F172A'));
 
-      // Row: Total Bills
-      const rIdxBills = rows.length;
-      rows.push(buildSummaryRow('Total Bills (Orders):', totalBills, 'DC2626', true));
-      rowHeights.push({ hpt: 22 });
-      merges.push({ s: { r: rIdxBills, c: 0 }, e: { r: rIdxBills, c: 8 } });
-
-      // Row: Total Payments
-      const rIdxPmts = rows.length;
-      rows.push(buildSummaryRow('Total Payments Received:', totalPayments, '16A34A', false));
-      rowHeights.push({ hpt: 22 });
-      merges.push({ s: { r: rIdxPmts, c: 0 }, e: { r: rIdxPmts, c: 8 } });
-
-      // Row: Opening Balance
-      const rIdxOpen = rows.length;
-      const openRow = [];
-      for (let c = 0; c < 14; c++) {
-        if (c === 0) {
-          openRow.push({
-            v: 'Opening Balance:',
-            t: 's',
-            s: {
-              font: { bold: true, sz: 10, color: { rgb: '334155' } },
-              fill: { fgColor: { rgb: 'F1F5F9' } },
-              alignment: { horizontal: 'right', vertical: 'center' },
-              border: borderThin
-            }
-          });
-        } else if (c < 9) {
-          openRow.push({ v: '', t: 's', s: { fill: { fgColor: { rgb: 'F1F5F9' } }, border: borderThin } });
-        } else if (c === 11) {
-          openRow.push({
-            v: openBal,
-            t: 'n',
-            z: '#,##0.00',
-            s: {
-              font: { bold: true, sz: 10, color: { rgb: '0F172A' } },
-              fill: { fgColor: { rgb: 'F1F5F9' } },
-              alignment: { horizontal: 'right', vertical: 'center' },
-              border: borderThin
-            }
-          });
-        } else {
-          openRow.push({ v: '', t: 's', s: { fill: { fgColor: { rgb: 'F1F5F9' } }, border: borderThin } });
-        }
-      }
-      rows.push(openRow);
-      rowHeights.push({ hpt: 22 });
-      merges.push({ s: { r: rIdxOpen, c: 0 }, e: { r: rIdxOpen, c: 8 } });
-
-      // Row: Closing Balance
-      const rIdxClose = rows.length;
-      const closeColor = closingBal > 0 ? 'DC2626' : (closingBal < 0 ? '16A34A' : '0F172A');
-      const closeBg = closingBal > 0 ? 'FEF2F2' : (closingBal < 0 ? 'F0FDF4' : 'F1F5F9');
-      const closeLabel = `Closing Balance ${closingBal > 0 ? '(Due / Outstanding):' : (closingBal < 0 ? '(Advance):' : ':')}`;
-      const closeRow = [];
-      for (let c = 0; c < 14; c++) {
-        if (c === 0) {
-          closeRow.push({
-            v: closeLabel,
-            t: 's',
-            s: {
-              font: { bold: true, sz: 10.5, color: { rgb: closeColor } },
-              fill: { fgColor: { rgb: closeBg } },
-              alignment: { horizontal: 'right', vertical: 'center' },
-              border: borderThin
-            }
-          });
-        } else if (c < 9) {
-          closeRow.push({ v: '', t: 's', s: { fill: { fgColor: { rgb: closeBg } }, border: borderThin } });
-        } else if (c === 11) {
-          closeRow.push({
-            v: closingBal,
-            t: 'n',
-            z: '#,##0.00',
-            s: {
-              font: { bold: true, sz: 10.5, color: { rgb: closeColor } },
-              fill: { fgColor: { rgb: closeBg } },
-              alignment: { horizontal: 'right', vertical: 'center' },
-              border: borderThin
-            }
-          });
-        } else {
-          closeRow.push({ v: '', t: 's', s: { fill: { fgColor: { rgb: closeBg } }, border: borderThin } });
-        }
-      }
-      rows.push(closeRow);
-      rowHeights.push({ hpt: 24 });
-      merges.push({ s: { r: rIdxClose, c: 0 }, e: { r: rIdxClose, c: 8 } });
-
-      // Row: Generated At footer
-      const rIdxGen = rows.length;
-      const genRow = [];
-      for (let c = 0; c < 14; c++) {
-        genRow.push({
-          v: c === 0 ? `Printed / Exported On: ${new Date().toLocaleString()}` : '',
-          t: 's',
-          s: {
-            font: { italic: true, sz: 9, color: { rgb: '64748B' } },
-            alignment: { horizontal: 'center', vertical: 'center' }
-          }
-        });
-      }
-      rows.push(genRow);
-      rowHeights.push({ hpt: 18 });
-      merges.push({ s: { r: rIdxGen, c: 0 }, e: { r: rIdxGen, c: 13 } });
-
-      // Create sheet & attach properties
       const ws = XLSX.utils.aoa_to_sheet(rows);
       ws['!merges'] = merges;
-      ws['!rows'] = rowHeights;
+      ws['!rows'] = heights;
       ws['!cols'] = [
-        { wch: 19 }, // Transaction Date
-        { wch: 16 }, // Payment Month
-        { wch: 16 }, // Bill / Invoice Number
-        { wch: 16 }, // Transaction Type
-        { wch: 32 }, // Activity / Description
-        { wch: 22 }, // Product Name
-        { wch: 22 }, // Product Description
-        { wch: 9 },  // Quantity
-        { wch: 14 }, // Unit Price
-        { wch: 16 }, // Debit Amount
-        { wch: 16 }, // Credit / Received
-        { wch: 16 }, // Total Amount
-        { wch: 15 }, // Payment Method
-        { wch: 16 }  // Related Bill Number
+        { wch: 8 }, { wch: 18 }, { wch: 14 }, { wch: 12 }, { wch: 10 }, { wch: 17 }, { wch: 14 },
+        { wch: 28 }, { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 14 }, { wch: 11 },
+        { wch: 17 }, { wch: 17 }, { wch: 15 }, { wch: 12 }, { wch: 30 }
       ];
+      ws['!autofilter'] = { ref: `A${headerRowIdx + 1}:${col(NCOLS - 1)}${lastDataRow + 1}` };
+      ws['!margins'] = { left: 0.3, right: 0.3, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 };
 
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Khata Statement');
+      // Print the table header on every page
+      wb.Workbook = { Names: [{ Name: '_xlnm.Print_Titles', Sheet: 0, Ref: `'Khata Statement'!$${headerRowIdx + 1}:$${headerRowIdx + 1}` }] };
+
+      // xlsx-js-style cannot write frozen panes, so add the pane to the sheet XML before saving
+      const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+      let bytes = out;
+      try {
+        const CFB = XLSX.CFB;
+        const zip = CFB.read(new Uint8Array(out), { type: 'array' });
+        const entry = CFB.find(zip, '/xl/worksheets/sheet1.xml');
+        if (entry && entry.content) {
+          const xml = new TextDecoder().decode(entry.content);
+          const topLeft = `A${headerRowIdx + 2}`;
+          const pane = `<sheetView workbookViewId="0"><pane ySplit="${headerRowIdx + 1}" topLeftCell="${topLeft}" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="${topLeft}" sqref="${topLeft}"/></sheetView>`;
+          const patched = xml.replace(/<sheetView\b[^>]*\/>/, pane);
+          if (patched !== xml) {
+            entry.content = new TextEncoder().encode(patched);
+            entry.size = entry.content.length;
+            bytes = CFB.write(zip, { fileType: 'zip', type: 'array' });
+          }
+        }
+      } catch (freezeErr) {
+        console.warn('Could not freeze header row, exporting without it:', freezeErr);
+      }
+
       const safeName = (activeCustomer.name || 'Customer').replace(/[^a-zA-Z0-9]/g, '_');
-      XLSX.writeFile(wb, `Khata_Statement_${safeName}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Khata_Statement_${safeName}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast.success('Excel statement downloaded successfully!');
     } catch (err) {
       console.error('Error exporting Excel statement:', err);
@@ -2438,8 +2102,13 @@ export default function Credit() {
   };
 
   // Filtered customer listing based on category tab & branch overlap
+  const khataSearchTerm = khataSearch.trim().toLowerCase();
   const filteredCustomers = customers.filter(c => {
     if (!customerMatchesBranch(c, branchFilter)) return false;
+    if (khataSearchTerm) {
+      const haystack = [c.name, c.company_name, c.phone].filter(Boolean).join(' ').toLowerCase();
+      if (!haystack.includes(khataSearchTerm)) return false;
+    }
     if (categoryFilter === 'All') return true;
     if (categoryFilter === 'Employee') return c.category === 'Employee';
     if (categoryFilter === 'Company') return c.category === 'Company';
@@ -2680,6 +2349,30 @@ export default function Credit() {
               </span>
             </button>
           ))}
+
+          {/* Compact search: filters employees, customers and companies by name */}
+          <div style={{ position: 'relative', width: 220 }}>
+            <Search size={14} style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
+            <input
+              type="text"
+              placeholder="Search name..."
+              value={khataSearch}
+              onChange={e => setKhataSearch(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Escape') setKhataSearch(''); }}
+              aria-label="Search Khata accounts by name"
+              style={{ width: '100%', padding: '6px 26px 6px 28px', borderRadius: 8, border: '1px solid var(--surface-3)', background: 'var(--bg, #fff)', outline: 'none', fontSize: 13, boxSizing: 'border-box', height: 32 }}
+            />
+            {khataSearch && (
+              <button
+                type="button"
+                onClick={() => setKhataSearch('')}
+                title="Clear search"
+                style={{ position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 2, display: 'flex' }}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Overall Balance Summary Pill */}
@@ -2733,7 +2426,7 @@ export default function Credit() {
             {loading ? (
               <tr><td colSpan={(isAdmin || isManagement) ? 8 : 7} style={{ padding: 32, textAlign: 'center' }}>Loading...</td></tr>
             ) : filteredCustomers.length === 0 ? (
-              <tr><td colSpan={(isAdmin || isManagement) ? 8 : 7} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>No credit customers found.</td></tr>
+              <tr><td colSpan={(isAdmin || isManagement) ? 8 : 7} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>{khataSearchTerm ? `No accounts match "${khataSearch.trim()}".` : 'No credit customers found.'}</td></tr>
             ) : (
               sortedAndFilteredCustomers.map((c, index) => {
                 const effLim = Number(c.credit_limit) > 0 ? Number(c.credit_limit) : 100;

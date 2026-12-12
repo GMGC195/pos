@@ -16,6 +16,16 @@ const {
   round2,
   num
 } = require('../utils/salaryLog');
+const { isSalaryMonthLocked, salaryLockMessage, monthOfDate, editableWindow } = require('../utils/salaryLock');
+
+// Months older than the rolling editing window (current + two previous) are read-only
+// for everyone, Admin and Developer included. Returns true when it has already replied.
+function rejectLockedSalaryMonth(res, ...months) {
+  const locked = months.find(m => m && isSalaryMonthLocked(m));
+  if (!locked) return false;
+  res.status(423).json({ error: salaryLockMessage(locked), locked: true, month: locked });
+  return true;
+}
 
 // remaining_amount on a recurring loan shrinks with every Paid month, so the amount actually
 // handed over is kept in principal_amount; Total Expense counts it in the loan's start month.
@@ -314,89 +324,205 @@ const getMonthName = (monthStr) => {
   return `${months[monthNum - 1]} ${year}`;
 };
 
-async function settleEmployeeKhataForPayroll(client, employeeId, month, khataDeductVal, performedBy = 'System') {
-  const deductAmt = Math.round(parseFloat(khataDeductVal || 0) * 100) / 100;
-  if (deductAmt <= 0) return;
+// Khata the salary of `month` must deduct, calculated now from the ledger with the
+// same rule the payroll report uses: this month's Khata (salary-deduction payments
+// excluded) plus earlier unsettled Khata when the employee has no payroll record for
+// the previous month.
+async function computeKhataDueForSalary(client, custId, employeeId, month) {
+  const prevMonth = (() => {
+    const [y, m] = month.split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 2, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  })();
+  const r = (await client.query(
+    `SELECT
+       COALESCE(SUM(CASE WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $2 THEN
+         CASE WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
+              WHEN type IN ('PAYMENT', 'ORDER_CANCELLED')
+                AND COALESCE(classification, '') != 'Salary Deduction'
+                AND COALESCE(payment_method, '') != 'Salary Deduction' THEN -amount
+              ELSE 0 END
+       ELSE 0 END), 0) AS this_month,
+       COALESCE(SUM(CASE WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $2 THEN
+         CASE WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
+              WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -amount
+              ELSE 0 END
+       ELSE 0 END), 0) AS earlier
+     FROM credit_transactions WHERE credit_customer_id = $1`,
+    [custId, month]
+  )).rows[0];
+  const hasPrev = (await client.query(
+    'SELECT 1 FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employeeId, prevMonth]
+  )).rows.length > 0;
+  const thisMonth = Math.max(0, round2(r.this_month));
+  const prior = hasPrev ? 0 : Math.max(0, round2(r.earlier));
+  return round2(thisMonth + prior);
+}
 
-  const khataCustRes = await client.query('SELECT id, balance, name FROM credit_customers WHERE employee_id = $1', [employeeId]);
-  if (khataCustRes.rows.length === 0) return;
-
+/**
+ * Close the employee's Khata for a salary month once that salary is Paid.
+ * Runs inside the caller's transaction (salary, Khata and record change together).
+ *
+ *  - The amount settled is the Khata due now (not a stale copy saved earlier). If the
+ *    salary record deducted a different amount, the record is corrected first, so the
+ *    same Khata is deducted from salary exactly once and the month's Khata becomes 0.
+ *  - When the Khata is more than the salary, net salary goes negative; that negative
+ *    remaining is what the next month receives (carry forward / previous balance).
+ *  - One 'Salary Deduction' payment per month: repeating changes nothing.
+ * Returns { settled, amount, netSalary } or null when the employee has no Khata account.
+ */
+async function settleEmployeeKhataForPayroll(client, employeeId, month, _khataDeductVal, performedBy = 'System', performedById = null) {
+  const khataCustRes = await client.query(
+    'SELECT id, balance, name FROM credit_customers WHERE employee_id = $1 ORDER BY id LIMIT 1 FOR UPDATE',
+    [employeeId]
+  );
+  if (khataCustRes.rows.length === 0) return null;
   const cust = khataCustRes.rows[0];
+
+  const rec = (await client.query(
+    'SELECT khata_deduction, net_salary, paid_amount, status FROM employee_payroll_records WHERE employee_id = $1 AND month = $2 FOR UPDATE',
+    [employeeId, month]
+  )).rows[0];
+
   const empRes = await client.query('SELECT name, employee_id FROM employees WHERE id = $1', [employeeId]);
   const empName = empRes.rows[0]?.name || cust.name || 'Employee';
   const empCode = empRes.rows[0]?.employee_id || `EMP-${employeeId}`;
   const prevMonthName = getMonthName(month);
   const nextMonth = getNextMonthStr(month);
+  const ref = `(Ref: PR-${month}-${employeeId})`;
 
-  // 1. Settle in current payroll month (PAYMENT deduction)
-  const existingTx = await client.query(
-    "SELECT id FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Salary Deduction'",
-    [cust.id, month]
-  );
+  const due = await computeKhataDueForSalary(client, cust.id, employeeId, month);
 
-  if (existingTx.rows.length === 0) {
+  // 1. The salary must deduct exactly the Khata being settled.
+  let netSalary = rec ? round2(rec.net_salary) : null;
+  if (rec && Math.round(num(rec.khata_deduction) * 100) !== Math.round(due * 100)) {
+    const oldDed = round2(rec.khata_deduction);
+    const newNet = round2(num(rec.net_salary) + oldDed - due);
     await client.query(
-      `INSERT INTO credit_transactions (
-        credit_customer_id, type, amount, payment_method, classification, comments, billing_month, created_at
-      ) VALUES ($1, 'PAYMENT', $2, 'Salary Deduction', 'Salary Deduction', $3, $4, NOW())`,
-      [cust.id, deductAmt, `${prevMonthName} salary paid – Khata deduction settled (Ref: PR-${month}-${employeeId})`, month]
+      'UPDATE employee_payroll_records SET khata_deduction = $1, net_salary = $2 WHERE employee_id = $3 AND month = $4',
+      [due, newNet, employeeId, month]
     );
-    await client.query(
-      'UPDATE credit_customers SET balance = balance - $1 WHERE id = $2',
-      [deductAmt, cust.id]
-    );
+    await recordSalaryAuditLog(client, {
+      employee_id: employeeId,
+      employee_name: empName,
+      employee_code: empCode,
+      month,
+      action: 'KHAATA_DEDUCTION_UPDATED',
+      amount: due,
+      previous_amount: oldDed,
+      new_amount: due,
+      description: `Khaata deduction for ${month} updated to the current Khaata ${money(due)} (was ${money(oldDed)}) when the salary was paid. Net salary ${money(rec.net_salary)} → ${money(newNet)}.`,
+      details: {
+        kind: 'khata',
+        changes: diffRows([
+          ['Khaata deduction', oldDed, due],
+          ['Net salary', round2(rec.net_salary), newNet],
+          ['Remaining', round2(num(rec.net_salary) - num(rec.paid_amount)), round2(newNet - num(rec.paid_amount))]
+        ])
+      },
+      performed_by: performedBy,
+      performed_by_id: performedById
+    });
+    netSalary = newNet;
   }
 
-  // 2. Settlement History entry in next month (SETTLEMENT_NOTICE)
-  const noticeComments = `${prevMonthName.split(' ')[0]} salary paid – Previous month Khata cleared`;
-  const existingNotice = await client.query(
-    "SELECT id FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Settlement History'",
-    [cust.id, nextMonth]
-  );
+  // 2. One salary-deduction payment for the month, equal to the amount deducted.
+  const existing = (await client.query(
+    `SELECT id, amount FROM credit_transactions
+     WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Salary Deduction'
+     ORDER BY id FOR UPDATE`,
+    [cust.id, month]
+  )).rows;
+  const alreadySettled = round2(existing.reduce((s, t) => s + num(t.amount), 0));
+  let changed = false;
+  if (Math.round(alreadySettled * 100) !== Math.round(due * 100)) {
+    changed = true;
+    // Replace whatever was there with a single entry for the exact amount.
+    if (existing.length > 0) {
+      await client.query('DELETE FROM credit_transactions WHERE id = ANY($1::int[])', [existing.map(t => t.id)]);
+    }
+    if (due > 0) {
+      await client.query(
+        `INSERT INTO credit_transactions (
+          credit_customer_id, type, amount, payment_method, classification, comments, billing_month, created_at
+        ) VALUES ($1, 'PAYMENT', $2, 'Salary Deduction', 'Salary Deduction', $3, $4, NOW())`,
+        [cust.id, due, `${prevMonthName} salary paid – Khata deduction settled ${ref}`, month]
+      );
+    }
+    await client.query('UPDATE credit_customers SET balance = balance - $1 WHERE id = $2', [round2(due - alreadySettled), cust.id]);
+  }
 
-  if (existingNotice.rows.length === 0) {
+  // 3. Settlement History entry in next month (informational, no balance effect)
+  const noticeComments = `${prevMonthName.split(' ')[0]} salary paid – Previous month Khata cleared`;
+  const existingNotice = (await client.query(
+    "SELECT id, amount FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Settlement History'",
+    [cust.id, nextMonth]
+  )).rows;
+  if (due <= 0) {
+    if (existingNotice.length) {
+      await client.query("DELETE FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Settlement History'", [cust.id, nextMonth]);
+    }
+  } else if (existingNotice.length === 0) {
     await client.query(
       `INSERT INTO credit_transactions (
         credit_customer_id, type, amount, payment_method, classification, comments, billing_month, created_at
       ) VALUES ($1, 'SETTLEMENT_NOTICE', $2, 'Salary Settlement', 'Settlement History', $3, $4, NOW())`,
-      [cust.id, deductAmt, `${noticeComments} (Emp: ${empName}, Ref: PR-${month}-${employeeId})`, nextMonth]
+      [cust.id, due, `${noticeComments} (Emp: ${empName}, Ref: PR-${month}-${employeeId})`, nextMonth]
     );
+  } else if (Math.round(num(existingNotice[0].amount) * 100) !== Math.round(due * 100)) {
+    await client.query('UPDATE credit_transactions SET amount = $1 WHERE id = $2', [due, existingNotice[0].id]);
   }
 
-  // 3. Salary audit log
-  await recordSalaryAuditLog(client, {
-    employee_id: employeeId,
-    employee_name: empName,
-    employee_code: empCode,
-    month: month,
-    action: 'KHAATA_DEDUCTED',
-    amount: deductAmt,
-    previous_amount: 0,
-    new_amount: deductAmt,
-    description: `${performedBy} deducted ${money(deductAmt)} Khaata from ${empName}'s ${month} salary. Settlement history recorded in ${nextMonth}.`,
-    details: {
-      kind: 'khata',
-      info: [{ label: 'Khaata deducted', value: deductAmt }, { label: 'Settlement recorded in', value: nextMonth }]
-    },
-    performed_by: performedBy
-  });
+  // 4. Salary audit log (only when the Khata actually changed)
+  if (changed && due > 0) {
+    const excess = netSalary !== null && netSalary < 0 ? round2(-netSalary) : 0;
+    await recordSalaryAuditLog(client, {
+      employee_id: employeeId,
+      employee_name: empName,
+      employee_code: empCode,
+      month: month,
+      action: 'KHAATA_DEDUCTED',
+      amount: due,
+      previous_amount: alreadySettled,
+      new_amount: due,
+      description: `${performedBy} deducted ${money(due)} Khaata from ${empName}'s ${month} salary; ${month} Khaata is now settled (0).` +
+        (excess > 0 ? ` Khaata exceeded the salary by ${money(excess)}, which goes to ${nextMonth} as a negative remaining amount.` : '') +
+        ` Settlement history recorded in ${nextMonth}.`,
+      details: {
+        kind: 'khata',
+        info: [
+          { label: 'Khaata deducted', value: due },
+          ...(excess > 0 ? [{ label: `Excess to ${nextMonth}`, value: -excess }] : []),
+          { label: 'Settlement recorded in', value: nextMonth }
+        ]
+      },
+      performed_by: performedBy,
+      performed_by_id: performedById
+    });
+  }
+
+  return { settled: due > 0, amount: due, netSalary };
 }
 
-async function revertEmployeeKhataForPayroll(client, employeeId, month, performedBy = 'System') {
-  const khataCustRes = await client.query('SELECT id, balance, name FROM credit_customers WHERE employee_id = $1', [employeeId]);
+async function revertEmployeeKhataForPayroll(client, employeeId, month, performedBy = 'System', performedById = null) {
+  const khataCustRes = await client.query(
+    'SELECT id, balance, name FROM credit_customers WHERE employee_id = $1 ORDER BY id LIMIT 1 FOR UPDATE',
+    [employeeId]
+  );
   if (khataCustRes.rows.length === 0) return;
 
   const cust = khataCustRes.rows[0];
   const nextMonth = getNextMonthStr(month);
 
-  // 1. Find existing payment transaction
-  const existingTx = await client.query(
-    "SELECT id, amount FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Salary Deduction'",
+  // 1. Remove the month's salary-deduction payment(s) and give the Khata balance back.
+  //    Nothing there (already reverted) = nothing to do, so this can never apply twice.
+  const existingTx = (await client.query(
+    "SELECT id, amount FROM credit_transactions WHERE credit_customer_id = $1 AND billing_month = $2 AND classification = 'Salary Deduction' FOR UPDATE",
     [cust.id, month]
-  );
-  if (existingTx.rows.length > 0) {
-    const txAmt = parseFloat(existingTx.rows[0].amount || 0);
-    await client.query('DELETE FROM credit_transactions WHERE id = $1', [existingTx.rows[0].id]);
+  )).rows;
+  if (existingTx.length > 0) {
+    const txAmt = round2(existingTx.reduce((sum, t) => sum + num(t.amount), 0));
+    await client.query('DELETE FROM credit_transactions WHERE id = ANY($1::int[])', [existingTx.map(t => t.id)]);
     await client.query('UPDATE credit_customers SET balance = balance + $1 WHERE id = $2', [txAmt, cust.id]);
     await recordSalaryAuditLog(client, {
       employee_id: employeeId,
@@ -405,9 +531,10 @@ async function revertEmployeeKhataForPayroll(client, employeeId, month, performe
       amount: Math.abs(txAmt),
       previous_amount: Math.abs(txAmt),
       new_amount: 0,
-      description: `${performedBy} reverted the ${money(Math.abs(txAmt))} Khaata deduction from ${month} (salary unmarked as Paid).`,
+      description: `${performedBy} reverted the ${money(Math.abs(txAmt))} Khaata deduction from ${month} (salary no longer Paid). The ${month} Khaata is open again.`,
       details: { kind: 'khata', info: [{ label: 'Khaata deduction reverted', value: Math.abs(txAmt) }] },
-      performed_by: performedBy
+      performed_by: performedBy,
+      performed_by_id: performedById
     });
   }
 
@@ -534,6 +661,7 @@ router.post('/leave', authenticateToken, isAdmin, async (req, res) => {
   if (!employee_id || !date) {
     return res.status(400).json({ error: 'Employee ID and date are required' });
   }
+  if (rejectLockedSalaryMonth(res, monthOfDate(date))) return;
 
   try {
     // Delete existing records for that employee on that date to prevent duplicates
@@ -560,6 +688,7 @@ router.delete('/leave', authenticateToken, isAdmin, async (req, res) => {
   if (!employee_id || !date) {
     return res.status(400).json({ error: 'Employee ID and date are required' });
   }
+  if (rejectLockedSalaryMonth(res, monthOfDate(date))) return;
 
   try {
     const result = await pool.query(
@@ -1269,9 +1398,11 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       let khataDeduction = 0;
 
       if (isKhataRegistered) {
-        if (savedRecord && savedRecord.khata_deduction !== undefined && savedRecord.khata_deduction !== null) {
+        if (isSavedPaid && savedRecord.khata_deduction !== undefined && savedRecord.khata_deduction !== null) {
+          // Paid: the amount actually deducted and settled stays frozen
           khataDeduction = parseFloat(savedRecord.khata_deduction);
         } else if (khataBalance > 0) {
+          // Not paid yet: always the live Khata (a saved copy goes stale when new orders arrive)
           // Full Khata balance is deducted, allowing Net Salary to be negative when Khata exceeds salary
           khataDeduction = Math.round(khataBalance * 100) / 100;
         }
@@ -1281,7 +1412,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       const dynamicNetSalary = Math.round((earnedSalary + totalAdjustments - khataDeduction) * 100) / 100;
 
       // Auto-sync database employee_payroll_records for pending records so it never holds stale data
-      if (savedRecord && !isSavedPaid && !opts.skipSync) {
+      if (savedRecord && !isSavedPaid && !opts.skipSync && !isSalaryMonthLocked(month)) {
         pool.query(
           `UPDATE employee_payroll_records SET 
             advance_deduction = $1, bonus = $2, last_month_adjustment = $3, 
@@ -2168,6 +2299,7 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
   if (!employee_id || !month) {
     return res.status(400).json({ error: 'Employee ID and month are required' });
   }
+  if (rejectLockedSalaryMonth(res, month)) return;
 
   const client = await pool.connect();
   try {
@@ -2293,7 +2425,7 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       }
 
       // Deduct Khata balance and create settlement transaction if employee is registered in Khata
-      await settleEmployeeKhataForPayroll(client, employee_id, month, parseFloat(khata_deduction || 0), performedBy);
+      await settleEmployeeKhataForPayroll(client, employee_id, month, parseFloat(khata_deduction || 0), performedBy, req.user?.id);
       
       // Also update remaining_amount in employee_recurring_adjustments
       // We will deduct the monthly amount for any active deductions
@@ -2326,7 +2458,7 @@ router.post('/record', authenticateToken, isAdmin, async (req, res) => {
       }
 
       // Revert Khata settlement if status changes back from Paid
-      await revertEmployeeKhataForPayroll(client, employee_id, month, performedBy);
+      await revertEmployeeKhataForPayroll(client, employee_id, month, performedBy, req.user?.id);
     }
 
     // Update employee master salary if base_salary is provided
@@ -2585,7 +2717,9 @@ router.get('/carry-forward/preview', authenticateToken, async (req, res) => {
       already_carried: active ? active.amount : 0,
       active_carry: active,
       next_month_current_balance: nextRec ? round2(nextRec.last_month_balance) : null,
-      next_month_status: nextRec ? nextRec.status : null
+      next_month_status: nextRec ? nextRec.status : null,
+      locked: isSalaryMonthLocked(month),
+      locked_message: isSalaryMonthLocked(month) ? salaryLockMessage(month) : null
     });
   } catch (err) {
     console.error('Carry forward preview failed:', err);
@@ -2598,6 +2732,7 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
   if (!employee_id || !isValidMonthStr(month)) {
     return res.status(400).json({ error: 'employee_id and a YYYY-MM month are required' });
   }
+  if (rejectLockedSalaryMonth(res, month)) return;
 
   const performedBy = actorOf(req);
 
@@ -2741,6 +2876,12 @@ router.post('/carry-forward', authenticateToken, async (req, res) => {
       );
     }
 
+    // Carry Forward marks the month Paid, so its Khata is settled now (same transaction).
+    // The carried amount already has this Khata deducted, so nothing is counted twice.
+    if (curRec?.status !== 'Paid') {
+      await settleEmployeeKhataForPayroll(client, employee_id, month, round2(row.khata_deduction), performedBy, req.user?.id);
+    }
+
     // 4. Next month's carry forward = exactly this month's Final Remaining Amount.
     //    It replaces (never adds to) any earlier carry, so repeating cannot double it.
     if (nextRec) {
@@ -2840,6 +2981,9 @@ async function checkCarryForwardDelete(db, carry) {
   const blocked = [];
   const warnings = [];
   if (!carry) return { blocked: ['Carry Forward not found.'], warnings, next: null };
+  if (isSalaryMonthLocked(carry.from_month)) {
+    blocked.push(salaryLockMessage(carry.from_month));
+  }
   if (carry.status !== 'Completed') {
     blocked.push('This Carry Forward was already deleted (reversed).');
     return { blocked, warnings, next: null };
@@ -2922,6 +3066,10 @@ router.delete('/carry-forwards/:id', authenticateToken, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Carry Forward not found.' });
     }
+    if (isSalaryMonthLocked(carry.from_month)) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ error: salaryLockMessage(carry.from_month), locked: true, month: carry.from_month });
+    }
     // Lock both months before checking, so nothing changes in between.
     await client.query(
       'SELECT id FROM employee_payroll_records WHERE employee_id = $1 AND month IN ($2, $3) FOR UPDATE',
@@ -2969,6 +3117,12 @@ router.delete('/carry-forwards/:id', authenticateToken, async (req, res) => {
           [carry.employee_id, carry.from_month]
         );
       }
+    }
+
+    // The month is no longer Paid (or no longer exists): reopen its Khata.
+    const restoredStatus = prev.current?.exists ? (prev.current.status || 'Pending') : (prev.current ? null : 'Paid');
+    if (cur && cur.status === 'Paid' && restoredStatus !== 'Paid') {
+      await revertEmployeeKhataForPayroll(client, carry.employee_id, carry.from_month, performedBy, req.user?.id);
     }
 
     // 2. Next month: take the transferred amount back out.
@@ -3058,6 +3212,7 @@ router.post('/clear-balance', authenticateToken, isAdmin, async (req, res) => {
   if (!employee_id || !month) {
     return res.status(400).json({ error: 'employee_id and month are required' });
   }
+  if (rejectLockedSalaryMonth(res, month)) return;
 
   try { await ensureCarryForwardTable(); } catch (e) { return res.status(500).json({ error: e.message }); }
   const client = await pool.connect();
@@ -3180,6 +3335,7 @@ router.post('/payments', authenticateToken, async (req, res) => {
   if (!employee_id || !month) {
     return res.status(400).json({ error: 'employee_id and month are required' });
   }
+  if (rejectLockedSalaryMonth(res, month)) return;
 
   const isSalaryPayOp = isSalaryPayOperatorRole(req.user?.role);
   if (isSalaryPayOp) {
@@ -3288,7 +3444,7 @@ router.post('/payments', authenticateToken, async (req, res) => {
 
     // Auto-record Khata settlement if fully Paid and employee has Khata deduction
     if (newStatus === 'Paid' && curRecordRes.rows[0]?.status !== 'Paid') {
-      await settleEmployeeKhataForPayroll(client, employee_id, month, parseFloat(curRecordRes.rows[0]?.khata_deduction || 0), paidBy);
+      await settleEmployeeKhataForPayroll(client, employee_id, month, parseFloat(curRecordRes.rows[0]?.khata_deduction || 0), paidBy, req.user?.id);
     }
 
     // 5. Write audit log entry: one SALARY_PAID entry per payment, whatever the methods
@@ -3375,6 +3531,10 @@ router.delete('/payments/:id', authenticateToken, async (req, res) => {
     }
 
     const { employee_id, month, amount, payment_method } = payRes.rows[0];
+    if (isSalaryMonthLocked(month)) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ error: salaryLockMessage(month), locked: true, month });
+    }
 
     // Delete the entry
     await client.query('DELETE FROM employee_payroll_payments WHERE id = $1', [id]);
@@ -3394,11 +3554,16 @@ router.delete('/payments/:id', authenticateToken, async (req, res) => {
     const totalPaid = Math.round((totalCash + totalBank) * 100) / 100;
 
     const curRecRes = await client.query(
-      'SELECT net_salary FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
+      'SELECT net_salary, status FROM employee_payroll_records WHERE employee_id = $1 AND month = $2 FOR UPDATE',
       [employee_id, month]
     );
     const netSalary = parseFloat(curRecRes.rows[0]?.net_salary || 0);
     const newStatus = (totalPaid >= netSalary && netSalary > 0) ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Pending');
+
+    // Salary no longer fully paid: the Khata settled with it is reopened.
+    if (curRecRes.rows[0]?.status === 'Paid' && newStatus !== 'Paid') {
+      await revertEmployeeKhataForPayroll(client, employee_id, month, performedBy, req.user?.id);
+    }
 
     await client.query(
       `UPDATE employee_payroll_records SET
@@ -3480,6 +3645,9 @@ router.post('/records/clear', authenticateToken, async (req, res) => {
   if ((scope === 'current_month' || scope === 'previous_months') && !month) {
     return res.status(400).json({ error: 'Month parameter is required for the chosen scope.' });
   }
+  if ((scope === 'current_month' || scope === 'previous_months') && rejectLockedSalaryMonth(res, month)) return;
+  // Bulk clearing only reaches months inside the editing window; locked months stay as they are.
+  const lockFloor = editableWindow().earliest;
 
   const performedBy = actorOf(req);
   const client = await pool.connect();
@@ -3528,11 +3696,11 @@ router.post('/records/clear', authenticateToken, async (req, res) => {
       message = `Successfully cleared ${deletedRecordsCount} salary records and ${deletedPaymentsCount} payments for ${month}. Calculations reset cleanly.`;
     } else if (scope === 'previous_months') {
       // Delete all payments prior to this month
-      const payDel = await client.query('DELETE FROM employee_payroll_payments WHERE month < $1', [month]);
+      const payDel = await client.query('DELETE FROM employee_payroll_payments WHERE month < $1 AND month >= $2', [month, lockFloor]);
       deletedPaymentsCount = payDel.rowCount || 0;
 
-      // Delete all records prior to this month
-      const recDel = await client.query('DELETE FROM employee_payroll_records WHERE month < $1', [month]);
+      // Delete all records prior to this month (locked months are kept)
+      const recDel = await client.query('DELETE FROM employee_payroll_records WHERE month < $1 AND month >= $2', [month, lockFloor]);
       deletedRecordsCount = recDel.rowCount || 0;
 
       // Reset current month's last_month_balance to 0 so past balances do not carry over
@@ -3546,28 +3714,28 @@ router.post('/records/clear', authenticateToken, async (req, res) => {
       await recordSalaryAuditLog(client, {
         month,
         action: 'PREVIOUS_RECORDS_DELETED',
-        description: `${performedBy} deleted all historical salary records (${deletedRecordsCount} records, ${deletedPaymentsCount} payments) prior to ${month}`,
+        description: `${performedBy} deleted salary records (${deletedRecordsCount} records, ${deletedPaymentsCount} payments) from ${lockFloor} up to (not including) ${month}; months before ${lockFloor} are locked and were kept`,
         performed_by: performedBy
       });
 
-      message = `Successfully deleted ${deletedRecordsCount} previous records and ${deletedPaymentsCount} previous payments prior to ${month}.`;
+      message = `Successfully deleted ${deletedRecordsCount} previous records and ${deletedPaymentsCount} previous payments prior to ${month}. Months before ${lockFloor} are permanently locked and were not changed.`;
     } else if (scope === 'all') {
       // Delete all payments across all months
-      const payDel = await client.query('DELETE FROM employee_payroll_payments');
+      const payDel = await client.query('DELETE FROM employee_payroll_payments WHERE month >= $1', [lockFloor]);
       deletedPaymentsCount = payDel.rowCount || 0;
 
-      // Delete all records across all months
-      const recDel = await client.query('DELETE FROM employee_payroll_records');
+      // Delete records in every editable month (locked months are kept)
+      const recDel = await client.query('DELETE FROM employee_payroll_records WHERE month >= $1', [lockFloor]);
       deletedRecordsCount = recDel.rowCount || 0;
 
       // Record audit log entry
       await recordSalaryAuditLog(client, {
         action: 'ALL_SALARY_RECORDS_WIPED',
-        description: `${performedBy} wiped all salary records (${deletedRecordsCount} records, ${deletedPaymentsCount} payments) across all months`,
+        description: `${performedBy} wiped salary records (${deletedRecordsCount} records, ${deletedPaymentsCount} payments) from ${lockFloor} onward; months before ${lockFloor} are locked and were kept`,
         performed_by: performedBy
       });
 
-      message = `Successfully deleted all ${deletedRecordsCount} salary records and ${deletedPaymentsCount} payments across all months.`;
+      message = `Successfully deleted ${deletedRecordsCount} salary records and ${deletedPaymentsCount} payments from ${lockFloor} onward. Months before ${lockFloor} are permanently locked and were not changed.`;
     }
 
     await client.query('COMMIT');
@@ -3790,6 +3958,7 @@ router.post('/recurring-adjustments', authenticateToken, isAdmin, async (req, re
   }
   const startDate = start_date || new Date().toISOString().split('T')[0];
   const logMonth = String(startDate).substring(0, 7);
+  if (rejectLockedSalaryMonth(res, logMonth)) return;
   const before = await getSalarySnapshot(employee_id, logMonth);
   const client = await pool.connect();
   try {
@@ -3843,6 +4012,7 @@ router.post('/recurring-adjustments', authenticateToken, isAdmin, async (req, re
 
 // DELETE recurring adjustment
 router.delete('/recurring-adjustments/:id', authenticateToken, isAdmin, async (req, res) => {
+  if (rejectLockedSalaryMonth(res, isValidMonthStr(req.query.month) ? req.query.month : null)) return;
   let before = null;
   let pre = null;
   try {
@@ -3905,6 +4075,7 @@ router.delete('/recurring-adjustments/:id', authenticateToken, isAdmin, async (r
 // PUT (Edit) recurring adjustment
 router.put('/recurring-adjustments/:id', authenticateToken, isAdmin, async (req, res) => {
   const { custom_label, amount, action_type, remaining_amount, notes, month } = req.body;
+  if (rejectLockedSalaryMonth(res, isValidMonthStr(month) ? month : null)) return;
   let before = null;
   try {
     const pre = (await pool.query(
@@ -3980,6 +4151,7 @@ const handlePostFinancialAdjustment = async (req, res) => {
   }
 
   const logMonth = String(date || new Date().toISOString().split('T')[0]).substring(0, 7);
+  if (rejectLockedSalaryMonth(res, logMonth)) return;
   const before = await getSalarySnapshot(employee_id, logMonth);
   const client = await pool.connect();
   try {
@@ -4044,6 +4216,7 @@ const handleDeleteFinancialAdjustment = async (req, res) => {
     if (pre.rows[0]) {
       const d = pre.rows[0].date;
       const m = d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : String(d || '').substring(0, 7);
+      if (rejectLockedSalaryMonth(res, m)) return;
       req._salaryBefore = await getSalarySnapshot(pre.rows[0].employee_id, m);
     }
   } catch (preErr) {
@@ -4115,11 +4288,13 @@ const handleDeleteFinancialAdjustment = async (req, res) => {
 const handlePutFinancialAdjustment = async (req, res) => {
   const { type, custom_label, action_type, amount, date, notes } = req.body;
   let before = null;
+  if (date && rejectLockedSalaryMonth(res, monthOfDate(date))) return;
   try {
     const pre = await pool.query('SELECT employee_id, date FROM employee_financial_adjustments WHERE id = $1', [req.params.id]);
     if (pre.rows[0]) {
       const d = pre.rows[0].date;
       const m = d instanceof Date ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` : String(d || '').substring(0, 7);
+      if (rejectLockedSalaryMonth(res, m)) return;
       before = await getSalarySnapshot(pre.rows[0].employee_id, m);
     }
   } catch (preErr) {

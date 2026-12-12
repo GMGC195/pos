@@ -17,6 +17,8 @@ import EditAttendanceModal from '../components/EditAttendanceModal'
 import EmployeeKhataModal from '../components/EmployeeKhataModal'
 import { getSaudiCurrentMonthStr, getSaudiPreviousMonthStr, formatSaudiDateTime, formatMonthDisplay } from '../utils/timezone'
 import { printSalarySlipViaRawBT } from '../utils/rawbtPrinter'
+import { THERMAL_SLIP_BASE_CSS } from '../utils/thermalPrint'
+import { isSalaryMonthLocked, salaryLockMessage } from '../utils/salaryLock'
 import { BRAND_NAME } from '../branding'
 import SalaryActivityLog from '../components/SalaryActivityLog'
 import {
@@ -429,6 +431,17 @@ export default function Payroll() {
   const [unlockedRowIds, setUnlockedRowIds] = useState(new Set())
   const [unlockPromptEmp, setUnlockPromptEmp] = useState(null)
 
+  // Rolling editing window: months older than current + two previous are read-only for
+  // every role (the server enforces the same rule; this only explains it up front).
+  const salaryMonthLocked = isSalaryMonthLocked(selectedMonth)
+  const salaryLockMsg = salaryMonthLocked ? salaryLockMessage(selectedMonth) : ''
+  const isRowEditLocked = (row) => salaryMonthLocked || (row?.status === 'Paid' && !unlockedRowIds.has(row?.id))
+  const guardSalaryMonthLock = () => {
+    if (!salaryMonthLocked) return false
+    toast.error(salaryLockMsg, { id: 'salary-month-lock', duration: 6000 })
+    return true
+  }
+
   // Employee Detail Modal State
   const [selectedEmployeeForModal, setSelectedEmployeeForModal] = useState(null)
   const [empRecurringAdjs, setEmpRecurringAdjs] = useState([])
@@ -709,7 +722,8 @@ export default function Payroll() {
 
   // Clear previous month carryover balance & advance/loan balance to 0.00
   const handleClearPastBalance = (empId, empName) => {
-    const isLocked = editableData[empId]?.status === 'Paid' && !unlockedRowIds.has(empId);
+    if (guardSalaryMonthLock()) return;
+    const isLocked = isRowEditLocked(editableData[empId]);
     if (isLocked) {
       toast.error('Record is marked as Paid and locked. Please unlock first.');
       return;
@@ -767,6 +781,7 @@ export default function Payroll() {
 
   // Recalculate Net Salary dynamically when standard fields change
   const handleFieldChange = (empId, field, value) => {
+    if (salaryMonthLocked) return;
     setEditableData(prev => {
       const row = { ...prev[empId] }
       row[field] = value;
@@ -792,6 +807,7 @@ export default function Payroll() {
   
   // Recalculate when dynamic adjustments change
   const handleDynamicFieldChange = (empId, label, value) => {
+    if (salaryMonthLocked) return;
     setEditableData(prev => {
       const row = { ...prev[empId] }
       row.dynamic_adjustments = {
@@ -819,6 +835,7 @@ export default function Payroll() {
   }
 
   const handlePaidChange = (empId, field, value) => {
+    if (salaryMonthLocked) return;
     setEditableData(prev => {
       const row = { ...prev[empId] }
       row[field] = value;
@@ -843,8 +860,9 @@ export default function Payroll() {
   }
 
   const handleQuickPayRemaining = (emp) => {
+    if (guardSalaryMonthLock()) return;
     if (!emp) return;
-    const isLocked = emp.status === 'Paid' && !unlockedRowIds.has(emp.id);
+    const isLocked = isRowEditLocked(emp);
     if (isLocked) {
       toast.error('Record is marked as Paid and locked. Please unlock first.');
       return;
@@ -866,6 +884,7 @@ export default function Payroll() {
   }
 
   const executePayment = async (empId, cashVal, bankVal) => {
+    if (guardSalaryMonthLock()) return;
     setPayingRowId(empId);
     try {
       const res = await axios.post('/api/payroll/payments', {
@@ -953,6 +972,7 @@ export default function Payroll() {
   };
 
   const handlePayNow = async (empId, shouldPrint = false) => {
+    if (guardSalaryMonthLock()) return;
     const row = editableData[empId];
     if (!row) return;
 
@@ -1024,6 +1044,7 @@ export default function Payroll() {
   };
 
   const handleOpenMobilePay = (emp) => {
+    if (guardSalaryMonthLock()) return;
     if (!emp) return;
     const cash = parseFloat(emp.cash_paid || 0);
     const bank = parseFloat(emp.bank_paid || 0);
@@ -1040,6 +1061,7 @@ export default function Payroll() {
   };
 
   const handleConfirmMobilePay = async (shouldPrint = false) => {
+    if (guardSalaryMonthLock()) return;
     if (!mobilePayModal.emp) return;
     const emp = mobilePayModal.emp;
     const empId = emp.id;
@@ -1083,6 +1105,7 @@ export default function Payroll() {
   };
 
   const handleDeletePayment = (paymentId, empId) => {
+    if (guardSalaryMonthLock()) return;
     confirmAction('Are you sure you want to delete this payment record?', async () => {
       setSavingRowId(empId);
       try {
@@ -1129,6 +1152,7 @@ export default function Payroll() {
   };
 
   const handleTextChange = (empId, field, value) => {
+    if (salaryMonthLocked) return;
     setEditableData(prev => {
       const row = { ...prev[empId] }
       row[field] = value;
@@ -1205,6 +1229,7 @@ export default function Payroll() {
   }
 
   const handleSaveLeave = async (e) => {
+    if (guardSalaryMonthLock()) return;
     e.preventDefault()
     if (!leaveEmployeeId) {
       toast.error('Please select an employee')
@@ -1272,12 +1297,13 @@ export default function Payroll() {
   }
 
   const handleSaveAll = () => {
+    if (guardSalaryMonthLock()) return;
     confirmAction('Are you sure you want to save all payroll records for ' + selectedMonth + '?', async () => {
       setSavingAll(true);
       try {
         const rowsToSave = Object.values(editableData).filter(row => {
           // If row is Paid and not unlocked, skip it
-          if (row.status === 'Paid' && !unlockedRowIds.has(row.id)) return false;
+          if (isRowEditLocked(row)) return false;
           return true;
         });
 
@@ -1302,6 +1328,7 @@ export default function Payroll() {
   };
   
   const handleSaveRow = async (empId) => {
+    if (guardSalaryMonthLock()) return;
     setSavingRowId(empId);
     try {
       const row = editableData[empId];
@@ -1324,6 +1351,7 @@ export default function Payroll() {
   }
 
   const handleExecuteUnlock = async (emp) => {
+    if (guardSalaryMonthLock()) return;
     if (!emp) return;
     if (!isAdmin) {
       toast.error('Only Admin or Developer can unlock records');
@@ -1452,6 +1480,7 @@ export default function Payroll() {
   }
 
   const handleEditAdj = (adj, type) => {
+    if (guardSalaryMonthLock()) return;
     setEditingAdjId(adj.id)
     setEditingAdjType(type)
     const isGive = (adj.action_type === 'Add' || adj.action_type === 'Give');
@@ -1479,6 +1508,7 @@ export default function Payroll() {
   // (all adjustments, Kafalat, Internet, loans, Khata and payments included),
   // then open the confirmation dialog showing exactly that amount.
   const handleCarryForward = async (emp) => {
+    if (guardSalaryMonthLock()) return;
     if (!emp || savingCarryForwardId) return;
 
     // Cash / card typed in the pay boxes count only while no payment is recorded.
@@ -1519,6 +1549,7 @@ export default function Payroll() {
   };
 
   const executeCarryForwardFromModal = async () => {
+    if (guardSalaryMonthLock()) return;
     const emp = carryForwardModal.emp;
     if (!emp || savingCarryForwardId) return; // Prevent duplicate clicks
     const carryAmount = parseFloat(carryForwardModal.amount);
@@ -1557,6 +1588,7 @@ export default function Payroll() {
 
   // Delete a Carry Forward: ask the server what it affects, then confirm.
   const openCarryDelete = async (carry, emp) => {
+    if (guardSalaryMonthLock()) return;
     setCarryDeleteModal({ carry, emp, loading: true, blocked: [], warnings: [], deleting: false });
     try {
       const res = await axios.get(`/api/payroll/carry-forwards/${carry.id}/delete-check`);
@@ -1569,6 +1601,7 @@ export default function Payroll() {
   };
 
   const confirmCarryDelete = async () => {
+    if (guardSalaryMonthLock()) return;
     const m = carryDeleteModal;
     if (!m || m.deleting || m.loading || m.blocked.length) return;
     setCarryDeleteModal({ ...m, deleting: true });
@@ -1700,64 +1733,7 @@ export default function Payroll() {
         <meta charset="utf-8" />
         <title>Salary Slip - ${emp.name} - ${monthFormatted}</title>
         <style>
-          * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            color: #000000 !important;
-          }
-          body {
-            width: 100%;
-            max-width: 68mm;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            font-size: 11px;
-            font-weight: 500;
-            line-height: 1.35;
-            padding: 0 1mm;
-            margin: 0 !important;
-            background: #fff;
-            -webkit-font-smoothing: antialiased;
-            -moz-osx-font-smoothing: grayscale;
-            text-rendering: optimizeLegibility;
-          }
-          .center { text-align: center; }
-          .bold { font-weight: 700; }
-          .divider-solid {
-            border-top: 1.5px solid #000;
-            margin: 4px 0;
-          }
-          .divider-double {
-            border-top: 2px solid #000;
-            margin: 5px 0;
-          }
-          .divider-dashed {
-            border-top: 1px dashed #000;
-            margin: 4px 0;
-          }
-          .row {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            padding: 1.5px 0;
-            font-size: 11px;
-            font-weight: 500;
-            width: 100%;
-            box-sizing: border-box;
-          }
-          .row-title {
-            font-size: 11px;
-            font-weight: 700;
-            text-transform: uppercase;
-            margin-top: 3px;
-          }
-          .right { 
-            text-align: right; 
-            white-space: nowrap;
-            margin-left: auto;
-            padding-left: 4px;
-            padding-right: 1mm;
-            box-sizing: border-box;
-          }
+          ${THERMAL_SLIP_BASE_CSS}
           ${SALARY_SLIP_LAYOUT_CSS}
         </style>
       </head>
@@ -2863,9 +2839,10 @@ export default function Payroll() {
   };
 
   const handleAddCustomAdj = async (e) => {
+    if (guardSalaryMonthLock()) return;
     e.preventDefault();
     if (!currentEmpData) return;
-    const isLocked = currentEmpData.status === 'Paid' && !unlockedRowIds.has(currentEmpData.id);
+    const isLocked = isRowEditLocked(currentEmpData);
     if (isLocked) {
       toast.error('Record is marked as Paid and locked. Please unlock the record to add or edit adjustments.');
       return;
@@ -2966,8 +2943,9 @@ export default function Payroll() {
   }
 
   const executeDelete = async () => {
+    if (guardSalaryMonthLock()) return;
     const { id, type } = confirmDelete;
-    const isLocked = currentEmpData?.status === 'Paid' && !unlockedRowIds.has(currentEmpData?.id);
+    const isLocked = isRowEditLocked(currentEmpData);
     if (isLocked && type !== 'Adjustment Column') {
       toast.error('Record is marked as Paid and locked. Please unlock the record first.');
       setConfirmDelete({ isOpen: false, id: null, type: null });
@@ -3080,7 +3058,7 @@ export default function Payroll() {
   const renderEmployeeDetailBody = (targetEmpData) => {
     if (!targetEmpData) return null;
 
-    const isRowLocked = targetEmpData.status === 'Paid' && !unlockedRowIds.has(targetEmpData.id);
+    const isRowLocked = isRowEditLocked(targetEmpData);
     const baseSal = parseFloat(targetEmpData.base_salary || 0);
     const expHours = parseFloat(targetEmpData.expected_hours || 0);
     const expMins = targetEmpData.expected_minutes !== undefined ? targetEmpData.expected_minutes : (expHours * 60);
@@ -4100,6 +4078,7 @@ export default function Payroll() {
                           type="button"
                           disabled={savingCarryForwardId === targetEmpData.id}
                           onClick={() => {
+                            if (guardSalaryMonthLock()) return;
                             if (isRowLocked) {
                               setUnlockPromptEmp(targetEmpData);
                             } else {
@@ -4277,7 +4256,7 @@ export default function Payroll() {
                       {showActions && isRowLocked && (
                         <button 
                           type="button"
-                          onClick={() => setUnlockPromptEmp(targetEmpData)}
+                          onClick={() => { if (!guardSalaryMonthLock()) setUnlockPromptEmp(targetEmpData) }}
                           className="btn"
                           style={{ 
                             width: isMobile ? '100%' : 'auto',
@@ -4294,10 +4273,10 @@ export default function Payroll() {
                             border: '1.5px solid #fde68a',
                             cursor: 'pointer'
                           }}
-                          title="Record is marked as Paid and locked. Click to unlock."
+                          title={salaryMonthLocked ? salaryLockMsg : "Record is marked as Paid and locked. Click to unlock."}
                         >
                           <Lock size={12} style={{ color: '#d97706' }} />
-                          Locked
+                          {salaryMonthLocked ? 'Permanently Locked' : 'Locked'}
                         </button>
                       )}
                     </div>
@@ -4323,12 +4302,12 @@ export default function Payroll() {
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 700 }}>
               <Lock size={16} style={{ color: '#d97706', flexShrink: 0 }} />
-              <span>Record is marked as Paid and locked. Please unlock the record to add or modify adjustments.</span>
+              <span>{salaryMonthLocked ? salaryLockMsg : 'Record is marked as Paid and locked. Please unlock the record to add or modify adjustments.'}</span>
             </div>
-            {showActions && (
+            {showActions && !salaryMonthLocked && (
               <button 
                 type="button" 
-                onClick={() => setUnlockPromptEmp(targetEmpData)}
+                onClick={() => { if (!guardSalaryMonthLock()) setUnlockPromptEmp(targetEmpData) }}
                 style={{
                   padding: '6px 14px',
                   borderRadius: '6px',
@@ -5161,6 +5140,17 @@ export default function Payroll() {
           )}
         </div>
 
+        {salaryMonthLocked && (
+          <div
+            role="status"
+            title={salaryLockMsg}
+            onClick={() => toast(salaryLockMsg, { id: 'salary-month-lock', icon: '🔒', duration: 6000 })}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fee2e2', color: '#991b1b', border: '1px solid #fecaca', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: 800, cursor: 'help', flexShrink: 0 }}
+          >
+            <Lock size={12} /> Locked month · read-only
+          </div>
+        )}
+
         {/* Action Buttons & Refresh Button */}
         <div style={{ display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap', marginLeft: isMobile ? '0' : 'auto' }}>
           {showActions && (
@@ -5472,21 +5462,21 @@ export default function Payroll() {
                           <button
                             type="button"
                             onClick={() => handleOpenMobilePay(item)}
-                            disabled={item.status === 'Paid' && !unlockedRowIds.has(item.id)}
+                            disabled={isRowEditLocked(item)}
                             style={{
                               background: '#16a34a',
                               color: '#fff',
                               border: 'none',
                               padding: '5px 12px',
                               borderRadius: '6px',
-                              cursor: (item.status === 'Paid' && !unlockedRowIds.has(item.id)) ? 'not-allowed' : 'pointer',
+                              cursor: (isRowEditLocked(item)) ? 'not-allowed' : 'pointer',
                               display: 'inline-flex',
                               alignItems: 'center',
                               gap: '4px',
                               fontSize: '11px',
                               fontWeight: 800,
                               boxShadow: '0 1px 3px rgba(22, 163, 74, 0.25)',
-                              opacity: (item.status === 'Paid' && !unlockedRowIds.has(item.id)) ? 0.6 : 1
+                              opacity: (isRowEditLocked(item)) ? 0.6 : 1
                             }}
                             title="Pay Salary"
                           >
@@ -5539,7 +5529,7 @@ export default function Payroll() {
                             const bank = parseFloat(item.bank_paid || 0);
                             const totalPaid = Math.round((cash + bank) * 100) / 100;
                             const rem = Math.round((parseFloat(item.net_salary || 0) - totalPaid - (parseFloat(item.carried_out) || 0)) * 100) / 100;
-                            if (rem !== 0 && (item.status !== 'Paid' || unlockedRowIds.has(item.id))) {
+                            if (rem !== 0 && !isRowEditLocked(item)) {
                               return (
                                 <button
                                   type="button"
@@ -5567,7 +5557,7 @@ export default function Payroll() {
                             }
                             return null;
                           })()}
-                          {(item.status === 'Paid' && !unlockedRowIds.has(item.id)) ? (
+                          {(isRowEditLocked(item)) ? (
                             <button 
                               type="button"
                               onClick={() => { if (!isSalaryPayOperator) setUnlockPromptEmp(item); }}
@@ -5657,7 +5647,7 @@ export default function Payroll() {
                   const baseSal = parseFloat(item.base_salary || 0);
                   const payable = parseFloat(item.payable_salary !== undefined ? item.payable_salary : (baseSal - parseFloat(item.deductions || 0)));
                   const payableDiff = Math.round((payable - baseSal) * 100) / 100;
-                  const isRowLocked = item.status === 'Paid' && !unlockedRowIds.has(item.id);
+                  const isRowLocked = isRowEditLocked(item);
                   const totalAdj = calculateTotalAdjustments(item);
 
                   const cash = parseFloat(item.cash_paid || 0);

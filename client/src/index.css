@@ -3503,3 +3503,18 @@ tbody tr:hover td {
 .clickable-ledger-row:hover {
   background-color: rgba(255, 184, 0, 0.12) !important;
 }
+
+/* Credit dropdown: small blinking dot beside customers over their credit limit */
+.khata-limit-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #16a34a;
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.25);
+  animation: khataLimitBlink 1s ease-in-out infinite;
+}
+@keyframes khataLimitBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.15; }
+}
