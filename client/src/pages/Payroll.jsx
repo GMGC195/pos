@@ -1,11 +1,11 @@
-import React, { useEffect, useState, useMemo } from 'react'
-import { useLocation } from 'react-router-dom'
+import React, { useEffect, useState, useMemo, useRef } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import axios from '../api'
 import { 
   Calculator, Settings, User, Clock, CalendarDays, Plus, Banknote, Users, 
   TrendingUp, Search, RefreshCw, X, AlertTriangle, AlertCircle, FileText, Percent, 
   CheckCircle, HelpCircle, Edit2, Printer, Save, Trash2, MoreVertical, Lock,
-  Table, Unlock, RotateCcw, ArrowRightCircle, CreditCard, BookOpen, FileSpreadsheet, Download, ListChecks
+  Table, Unlock, RotateCcw, ArrowRightCircle, CreditCard, BookOpen, FileSpreadsheet, Download, ListChecks, ArrowLeft
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
 import { CURRENCY } from '../config'
@@ -170,6 +170,10 @@ function CarryForwardHistoryRow({ c, index, mobile, canDelete, onDelete }) {
 export default function Payroll() {
   const { user } = useAuth()
   const location = useLocation()
+  const navigate = useNavigate()
+  // Opened from the Salary Spreadsheet: show that employee and offer a way back
+  const cameFromSalarySpreadsheet = location.state?.from === 'salary-spreadsheet'
+  const pendingOpenEmpIdRef = useRef(location.state?.employeeId ? Number(location.state.employeeId) : null)
   const userRoleLower = (user?.role || '').toString().toLowerCase().trim().replace(/[-_]/g, ' ')
   const isDeveloper = userRoleLower === 'developer'
   const isAdmin = userRoleLower === 'admin' || isDeveloper
@@ -469,6 +473,9 @@ export default function Payroll() {
   // Delete (reverse) a Carry Forward from Transaction History
   const [carryDeleteModal, setCarryDeleteModal] = useState(null)
   const [mobilePayModal, setMobilePayModal] = useState({ isOpen: false, emp: null, cash: '', bank: '' })
+  // Employees whose payment request is in flight. A ref (not state) so a fast double tap
+  // is blocked before React re-renders the disabled button.
+  const payInFlightRef = useRef(new Set())
   const [overpaymentModal, setOverpaymentModal] = useState({
     isOpen: false,
     empId: null,
@@ -885,6 +892,8 @@ export default function Payroll() {
 
   const executePayment = async (empId, cashVal, bankVal) => {
     if (guardSalaryMonthLock()) return;
+    if (payInFlightRef.current.has(empId)) return false; // duplicate click while the first request runs
+    payInFlightRef.current.add(empId);
     setPayingRowId(empId);
     try {
       const res = await axios.post('/api/payroll/payments', {
@@ -907,7 +916,11 @@ export default function Payroll() {
         previous_paid_amount,
         remaining
       } = res.data;
-      toast.success(message || 'Payment recorded successfully!');
+      toast.success(message || 'Payment recorded successfully!', { id: 'salary-payment', duration: 3500 });
+
+      // The server accepted the payment: close the mobile Cash & Card popup if it is open for
+      // this employee (whether paid directly or via the overpayment / Khata confirmation).
+      setMobilePayModal(m => (m.isOpen && m.emp?.id === empId ? { isOpen: false, emp: null, cash: '', bank: '' } : m));
 
       // Clear input fields
       setPayInputs(prev => ({
@@ -964,9 +977,10 @@ export default function Payroll() {
     } catch (error) {
       console.error(error);
       const errMsg = error?.response?.data?.error || error.message || 'Failed to record payment.';
-      toast.error(errMsg);
+      toast.error(errMsg, { id: 'salary-payment', duration: 5000 });
       return false;
     } finally {
+      payInFlightRef.current.delete(empId);
       setPayingRowId(null);
     }
   };
@@ -1077,7 +1091,7 @@ export default function Payroll() {
 
     const net = parseFloat(emp.net_salary || 0);
     const curPaid = Math.round((parseFloat(emp.cash_paid || 0) + parseFloat(emp.bank_paid || 0)) * 100) / 100;
-    const currentRem = Math.round((net - curPaid) * 100) / 100;
+    const currentRem = Math.round((net - curPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
     const totalEntered = Math.round((cashVal + bankVal) * 100) / 100;
     const threshold = currentRem > 0 ? currentRem : 0;
 
@@ -1097,7 +1111,25 @@ export default function Payroll() {
       return;
     }
 
-    setMobilePayModal({ isOpen: false, emp: null, cash: '', bank: '' });
+    // Same Khata deduction confirmation as the desktop Pay Now
+    const khataDeduct = parseFloat(emp.khata_deduction || 0);
+    if (emp.is_khata_registered && khataDeduct > 0) {
+      setKhataPayConfirmation({
+        isOpen: true,
+        empId,
+        row: emp,
+        cashVal,
+        bankVal,
+        khataAmount: khataDeduct,
+        netPayable: net,
+        month: selectedMonth,
+        shouldPrint
+      });
+      return;
+    }
+
+    // The popup stays open until the server confirms; executePayment closes it on success
+    // and leaves it open (with the error toast) if the payment fails.
     const payResult = await executePayment(empId, cashVal, bankVal);
     if (payResult && payResult.success && shouldPrint) {
       handlePrintSalarySlip(payResult.updatedRow);
@@ -3047,6 +3079,26 @@ export default function Payroll() {
     ? (editableData[selectedEmployeeForModal.id] || selectedEmployeeForModal)
     : (viewMode === 'detail' ? selectedDetailEmp : null);
 
+  // Arriving from the Salary Spreadsheet with an employee: open exactly that employee
+  useEffect(() => {
+    const id = pendingOpenEmpIdRef.current
+    if (!id) return
+    setViewMode('detail')
+    setSelectedBranchFilter('ALL')
+    setSearchQuery('')
+    setSelectedDetailEmpId(id)
+  }, [])
+  useEffect(() => {
+    const id = pendingOpenEmpIdRef.current
+    if (!id || !filteredEmployees.some(e => e.id === id)) return
+    pendingOpenEmpIdRef.current = null
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const card = isMobile ? document.querySelector(`[data-mobile-emp-id="${id}"]`) : null
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      else window.scrollTo({ top: 0, behavior: 'smooth' })
+    }))
+  }, [filteredEmployees.length, isMobile])
+
   useEffect(() => {
     if (viewMode === 'detail' && selectedDetailEmp && (!selectedEmployeeForModal || selectedEmployeeForModal.id !== selectedDetailEmp.id)) {
       setSelectedEmployeeForModal(selectedDetailEmp);
@@ -3887,8 +3939,8 @@ export default function Payroll() {
                     {/* Left: Inputs & Primary Action Buttons */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                       {/* Payment Controls */}
-                      {isSalaryPayOperator ? (
-                        /* Salary Payable User: Clean Pay Now button opening popup modal */
+                      {(isSalaryPayOperator || isMobile) ? (
+                        /* Salary Payable User, and everyone on mobile: Pay Now opens the Cash & Card popup */
                         !isRowLocked && canProcessPayments && (
                           <button 
                             type="button"
@@ -5004,6 +5056,15 @@ export default function Payroll() {
 
   return (
     <div className="payroll-page" style={{ padding: '0 4px 12px 4px', maxWidth: '100%', margin: '0 auto', fontFamily: 'var(--font-family)', background: 'var(--background)' }}>
+      {cameFromSalarySpreadsheet && (
+        <button
+          type="button"
+          onClick={() => navigate('/salary-spreadsheet')}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: '2px 0 8px', padding: '7px 12px', borderRadius: 8, border: '1px solid #bfdbfe', background: '#eff6ff', color: '#1d4ed8', fontSize: 12.5, fontWeight: 800, cursor: 'pointer' }}
+        >
+          <ArrowLeft size={14} /> Back to Salary Spreadsheet
+        </button>
+      )}
       {/* Top Controls Bar */}
       <div style={{ 
         background: 'var(--surface)', 
@@ -5458,7 +5519,7 @@ export default function Payroll() {
                     {/* Action buttons */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
                       <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                        {isSalaryPayOperator && canProcessPayments && (
+                        {canProcessPayments && (
                           <button
                             type="button"
                             onClick={() => handleOpenMobilePay(item)}
@@ -6146,6 +6207,7 @@ export default function Payroll() {
                 <div 
                   key={emp.id}
                   data-mobile-card="true"
+                  data-mobile-emp-id={emp.id}
                   style={{
                     borderRadius: '10px',
                     border: border,
@@ -7806,9 +7868,12 @@ export default function Payroll() {
                 type="button"
                 disabled={payingRowId === khataPayConfirmation.empId}
                 onClick={async () => {
-                  const { empId, cashVal, bankVal } = khataPayConfirmation;
+                  const { empId, cashVal, bankVal, shouldPrint } = khataPayConfirmation;
                   setKhataPayConfirmation(null);
-                  await executePayment(empId, cashVal, bankVal);
+                  const payResult = await executePayment(empId, cashVal, bankVal);
+                  if (payResult && payResult.success && shouldPrint) {
+                    handlePrintSalarySlip(payResult.updatedRow);
+                  }
                 }}
                 style={{
                   padding: '8px 18px',

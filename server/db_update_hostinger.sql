@@ -156,6 +156,7 @@ ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS carried_forward_to
 ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS total_adjustments NUMERIC(10, 2) DEFAULT 0;
 ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS advance_deduction NUMERIC(10, 2) DEFAULT 0;
 ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS recurring_adjustments NUMERIC(10, 2) DEFAULT 0;
+ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS khata_deduction NUMERIC(10, 2) DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS payroll_adjustment_types (
   id SERIAL PRIMARY KEY,

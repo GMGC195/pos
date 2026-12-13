@@ -548,6 +548,24 @@ router.get('/export/accounts', async (req, res) => {
 });
 
 // Add a new credit customer
+// An employee Khata reaches Payroll only through credit_customers.employee_id, so the
+// link must point at a real employee and an employee can have only one Khata (Payroll
+// and the salary settlement read a single account per employee).
+// Returns an error message, or null when the link is fine.
+async function checkEmployeeKhataLink(employeeId, excludeCustomerId = null) {
+  if (!Number.isInteger(employeeId) || employeeId <= 0) return 'Select a valid employee to link.';
+  const emp = await pool.query('SELECT id FROM employees WHERE id = $1', [employeeId]);
+  if (emp.rows.length === 0) return 'The selected employee no longer exists. Choose another employee.';
+  const other = await pool.query(
+    'SELECT id, name FROM credit_customers WHERE employee_id = $1 AND ($2::int IS NULL OR id <> $2) ORDER BY id LIMIT 1',
+    [employeeId, excludeCustomerId]
+  );
+  if (other.rows.length > 0) {
+    return `This employee is already linked to the Khata account "${other.rows[0].name}". An employee can have only one Khata account.`;
+  }
+  return null;
+}
+
 router.post('/', async (req, res) => {
   const userRole = req.user?.role?.trim().toLowerCase();
   if (userRole === 'management') {
@@ -592,6 +610,11 @@ router.post('/', async (req, res) => {
   const finalEmployeeId = finalCategory === 'Employee' && employee_id ? parseInt(employee_id, 10) : null;
 
   try {
+    if (finalEmployeeId !== null) {
+      const linkError = await checkEmployeeKhataLink(finalEmployeeId);
+      if (linkError) return res.status(400).json({ error: linkError });
+    }
+
     const checkQuery = `SELECT id, name, phone FROM credit_customers WHERE LOWER(name) = LOWER($1) ${phone ? 'OR phone = $2' : ''}`;
     const checkParams = phone ? [name.trim(), phone.trim()] : [name.trim()];
     const existing = await pool.query(checkQuery, checkParams);
@@ -669,6 +692,14 @@ router.put('/:id', async (req, res) => {
   } = req.body;
 
   try {
+    // Linking (or re-linking) an employee: same checks as when the account is created.
+    const linkTarget = employee_id && (category === undefined || category === 'Employee')
+      ? parseInt(employee_id, 10) : null;
+    if (linkTarget !== null) {
+      const linkError = await checkEmployeeKhataLink(linkTarget, parseInt(id, 10));
+      if (linkError) return res.status(400).json({ error: linkError });
+    }
+
     const checkQuery = `SELECT id, name, phone FROM credit_customers WHERE id != $1 AND (LOWER(name) = LOWER($2) ${phone ? 'OR phone = $3' : ''})`;
     const checkParams = phone ? [id, (name || '').trim(), phone.trim()] : [id, (name || '').trim()];
     const existing = await pool.query(checkQuery, checkParams);

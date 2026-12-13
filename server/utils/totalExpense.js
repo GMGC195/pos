@@ -4,13 +4,15 @@
 //
 //   salary actually paid (every payment method)
 // + money withheld from salary but spent on the employee's behalf
-//   (Kafalat, Internet, Khata consumption, other salary deductions)
+//   (Kafalat, Khata consumption, other salary deductions)
 // + loans and advances newly handed to the employee this month
 //
 // Amounts that would count the same money twice are reported but never added:
 //   - bonuses/additions: they raise net salary, so the cash/card payment already contains them
 //   - installments of loans given in an earlier month: that loan was counted when it was given
 //   - previous month remaining / carry forward: counted only when it is actually paid
+//
+// Internet deducted from salary is NOT an expense: it is reported under not_added only.
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const num = (v) => {
@@ -174,7 +176,8 @@ function computeTotalExpense(p) {
   (p.recurringAdjustments || []).forEach(adj => classify(adj, true));
   (p.financialAdjustments || []).forEach(adj => classify(adj, false));
 
-  const total = salaryPaid + kafalat + internet + khata + otherDeductions + newLoans + newAdvances;
+  // Internet stays deducted from salary but is not a business expense.
+  const total = salaryPaid + kafalat + khata + otherDeductions + newLoans + newAdvances;
 
   return {
     total: round2(total),
@@ -184,13 +187,13 @@ function computeTotalExpense(p) {
       bank_paid: round2(bankPaid),
       other_paid: round2(otherPaid),
       kafalat: round2(kafalat),
-      internet: round2(internet),
       khata: round2(khata),
       other_deductions: round2(otherDeductions),
       new_loans: round2(newLoans),
       new_advances: round2(newAdvances)
     },
     not_added: {
+      internet: round2(internet),
       additions_in_salary: round2(additionsInSalary),
       loan_recoveries: round2(loanRecoveries)
     },

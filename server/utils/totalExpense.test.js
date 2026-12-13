@@ -38,8 +38,11 @@ test('spec example: counts payments, withheld amounts and new disbursements, not
     ]
   });
 
-  // 10,000 + 3,000 + 1,000 + 500 + 1,500 + 2,000 + 1,000 (bonus is inside the cash already)
-  assert.equal(result.total, 19000);
+  // 10,000 + 3,000 + 1,000 + 1,500 + 2,000 + 1,000 (bonus is inside the cash already;
+  // the 500 Internet is deducted from salary but is not an expense)
+  assert.equal(result.total, 18500);
+  assert.equal(result.not_added.internet, 500);
+  assert.equal(result.components.internet, undefined);
   assert.equal(result.components.new_loans, 2000);
   assert.equal(result.components.new_advances, 1000);
   assert.equal(result.not_added.loan_recoveries, 500);
@@ -121,4 +124,15 @@ test('a loan continued after an edit in a later month is a recovery, not a new l
   assert.equal(result.components.new_loans, 0);
   assert.equal(result.untracked_loans, 0);
   assert.equal(result.not_added.loan_recoveries, 700);
+});
+
+test('Internet deduction never adds to Total Expense', () => {
+  const withNet = computeTotalExpense({ ...base, payments: [{ payment_method: 'cash', amount: '1000' }], internet: 300 });
+  const without = computeTotalExpense({ ...base, payments: [{ payment_method: 'cash', amount: '1000' }], internet: 0 });
+  assert.equal(withNet.total, without.total);
+  assert.equal(withNet.total, 1000);
+  // Internet entered as a spreadsheet column or a one-time adjustment is ignored as well
+  const viaColumn = computeTotalExpense({ ...base, internet: 0, adjustmentTypes: [{ label: 'Internet', action: 'Deduct' }], dynamicAdjustments: { Internet: 250 },
+    financialAdjustments: [{ action_type: 'Deduct', custom_label: 'Internet', amount: '200', date: '2026-12-02' }] });
+  assert.equal(viaColumn.total, 0);
 });

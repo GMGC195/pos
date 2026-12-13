@@ -582,6 +582,7 @@ const runWithStartupRetry = async (fn, maxRetries = 3) => {
         total_adjustments NUMERIC(10, 2) DEFAULT 0,
         advance_deduction NUMERIC(10, 2) DEFAULT 0,
         recurring_adjustments NUMERIC(10, 2) DEFAULT 0,
+        khata_deduction NUMERIC(10, 2) DEFAULT 0,
         last_month_balance NUMERIC(10, 2) DEFAULT 0,
         carried_forward_to_next NUMERIC(10, 2) DEFAULT 0,
         cash_paid NUMERIC(10, 2) DEFAULT 0,
@@ -607,6 +608,15 @@ const runWithStartupRetry = async (fn, maxRetries = 3) => {
       await pool.query('ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS advance_deduction NUMERIC(10, 2) DEFAULT 0');
       await pool.query('ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS recurring_adjustments NUMERIC(10, 2) DEFAULT 0');
     } catch (e) {}
+
+    // Khata deducted from this month's salary. Payroll reports, record saves and the
+    // Khata settlement on Pay read and write it; older databases never got the column.
+    // Kept outside the try above so a failure is logged instead of silently skipped.
+    try {
+      await pool.query('ALTER TABLE employee_payroll_records ADD COLUMN IF NOT EXISTS khata_deduction NUMERIC(10, 2) DEFAULT 0');
+    } catch (e) {
+      console.error('Could not add employee_payroll_records.khata_deduction:', e.message);
+    }
 
     // Create payroll adjustment types table for dynamic columns
     await pool.query(`

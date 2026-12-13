@@ -4539,6 +4539,53 @@ router.get('/payments-all', authenticateToken, async (req, res) => {
   }
 });
 
+// GET salary register: the saved salary record of every employee and month (read-only).
+// One row per employee per month, straight from employee_payroll_records, so it shows
+// exactly what was saved. Remaining = net - paid - carried forward (same rule as Payroll).
+router.get('/records-register', authenticateToken, async (req, res) => {
+  const { month, employee_id } = req.query;
+  try {
+    const hasCarryTable = (await pool.query("SELECT to_regclass('employee_carry_forwards') AS t")).rows[0].t !== null;
+    const carriedExpr = hasCarryTable
+      ? `COALESCE((SELECT SUM(cf.amount) FROM employee_carry_forwards cf
+           WHERE cf.employee_id = r.employee_id AND cf.from_month = r.month AND cf.status = 'Completed'), 0)`
+      : '0';
+    const params = [];
+    let where = 'WHERE 1=1';
+    if (month && month !== 'All') {
+      params.push(month);
+      where += ' AND r.month = $' + params.length;
+    }
+    if (employee_id) {
+      params.push(employee_id);
+      where += ' AND r.employee_id = $' + params.length;
+    }
+    const result = await pool.query(
+      `SELECT r.id, r.employee_id, r.month, e.name AS employee_name, e.employee_id AS employee_code, e.branch,
+              COALESCE(r.base_salary, 0) AS base_salary,
+              COALESCE(r.payable_salary, 0) AS payable_salary,
+              COALESCE(r.total_adjustments, 0) AS total_adjustments,
+              COALESCE(r.khata_deduction, 0) AS khata_deduction,
+              COALESCE(r.net_salary, 0) AS net_salary,
+              COALESCE(r.cash_paid, 0) AS cash_paid,
+              COALESCE(r.bank_paid, 0) AS bank_paid,
+              COALESCE(r.paid_amount, 0) AS paid_amount,
+              ${carriedExpr} AS carried_out,
+              COALESCE(r.status, 'Pending') AS status,
+              r.paid_date
+       FROM employee_payroll_records r
+       LEFT JOIN employees e ON e.id = r.employee_id
+       ${where}
+       ORDER BY r.month DESC, e.name ASC`,
+      params
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Error in /records-register:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // GET salary audit logs
 // Salary financial activity log, newest first. Filters: month ('YYYY-MM'), employee_id,
 // action (exact), search (employee, user or description). Legacy entries are returned as stored.

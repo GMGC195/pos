@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { Toaster } from 'react-hot-toast'
+import ToastAutoResume from './components/ToastAutoResume'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { queryClient } from './queryClient'
 import { AuthProvider } from './contexts/AuthContext'
@@ -31,6 +32,7 @@ const AttendanceReports    = lazy(() => import('./pages/AttendanceReports'))
 const TodayAttendance      = lazy(() => import('./pages/TodayAttendance'))
 const Payroll              = lazy(() => import('./pages/Payroll'))
 const SalarySpreadsheet    = lazy(() => import('./pages/SalarySpreadsheet'))
+const SalaryLogs           = lazy(() => import('./pages/SalaryLogs'))
 const Logs                 = lazy(() => import('./pages/Logs'))
 const EditAttendanceLogs   = lazy(() => import('./pages/EditAttendanceLogs'))
 const EmployeePortal       = lazy(() => import('./pages/EmployeePortal'))
@@ -69,6 +71,7 @@ export default function App() {
               toastOptions={{ style: { fontSize: '14px', borderRadius: '8px' } }}
               containerStyle={{ zIndex: 2147483647 }}
             />
+            <ToastAutoResume />
             <BrowserRouter>
           <Suspense fallback={<PageLoader />}>
             <Routes>
@@ -109,7 +112,7 @@ export default function App() {
                 <Route path="/attendance-reports" element={<ProtectedRoute allowedRoles={['Admin', 'Management', 'HR Manager']}><AttendanceReports /></ProtectedRoute>} />
                 <Route path="/payroll"            element={<ProtectedRoute allowedRoles={['Admin', 'Developer', 'Management', 'HR Manager', 'Salary Pay Operator']}><Payroll /></ProtectedRoute>} />
                 <Route path="/logs"               element={<ProtectedRoute allowedRoles={['Admin', 'Management', 'HR Manager']}><Logs /></ProtectedRoute>} />
-                <Route path="/salary-spreadsheet" element={<Navigate to="/logs" replace />} />
+                <Route path="/salary-spreadsheet" element={<ProtectedRoute allowedRoles={['Admin', 'Developer', 'Management', 'HR Manager']}><SalaryLogs /></ProtectedRoute>} />
                 <Route path="/edited-logs"        element={<ProtectedRoute allowedRoles={['Admin', 'HR Manager', 'Operator']}><EditAttendanceLogs /></ProtectedRoute>} />
 
                 {/* Settings & Support (Protected) */}

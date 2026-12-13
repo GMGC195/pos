@@ -627,6 +627,13 @@ export default function Credit() {
       return;
     }
 
+    // Payroll finds an employee's Khata only through this link, so an Employee account
+    // in "Select Registered Employee" mode must have an employee chosen.
+    if (category === 'Employee' && employeeSelectMode === 'registered' && !selectedEmployeeId) {
+      toast.error('Choose the employee to link, or select Manual Entry.');
+      return;
+    }
+
     const payload = {
       name,
       phone,
@@ -2454,7 +2461,14 @@ export default function Credit() {
                           <span style={{ fontSize: 11, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
                             Employee {c.is_extra_pay ? '• Extra Pay' : ''} {c.employee_id ? '🔗' : ''}
                           </span>
-                        ) : c.category === 'Company' ? (
+                        ) : null}
+                        {c.category === 'Employee' && !c.employee_id ? (
+                          <span title="Not linked to an employee: this Khata does not appear in Payroll & Salary and is not deducted from salary. Edit the account and select the employee to link it."
+                            style={{ fontSize: 10.5, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
+                            Not linked to payroll
+                          </span>
+                        ) : null}
+                        {c.category === 'Employee' ? null : c.category === 'Company' ? (
                           <span style={{ fontSize: 11, background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
                             Company {c.company_name ? `(${c.company_name})` : ''}
                           </span>
@@ -2880,6 +2894,13 @@ export default function Credit() {
                           Manual Entry
                         </label>
                       </div>
+
+                      {employeeSelectMode === 'manual' && (
+                        <div style={{ fontSize: 11.5, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, padding: '6px 10px', lineHeight: 1.4 }}>
+                          Manual entries are not linked to an employee, so this Khata will not appear in Payroll &amp; Salary
+                          and will not be deducted from salary. To link it, choose Select Registered Employee.
+                        </div>
+                      )}
 
                       {/* Option A Dropdown: Registered Employees from Manage Employees */}
                       {employeeSelectMode === 'registered' && (

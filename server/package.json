@@ -8,6 +8,7 @@
     "dev": "nodemon server.js",
     "build": "npm install --prefix ../client && npm run build --prefix ../client",
     "migrate:sequences": "node migrations/update_order_sequences_ranges.js",
+    "migrate:khata-deduction": "node migrations/add_khata_deduction_to_payroll_records.js",
     "migrate:hostinger": "node run_hostinger_migration.js",
     "migrate:internal-branch": "node migrate_internal_branch_schema.js"
   },

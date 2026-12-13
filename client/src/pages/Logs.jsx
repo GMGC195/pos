@@ -31,6 +31,7 @@ import { CURRENCY } from '../config';
 import { useAuth } from '../contexts/AuthContext';
 import { BRAND_NAME } from '../branding';
 import SalaryActivityLog, { actionMeta, normalizeSalaryLog } from '../components/SalaryActivityLog';
+import { SalaryExpensesTable, SalaryPaymentsTable } from '../components/SalaryLogTables';
 import { getSaudiCurrentMonthStr, getSaudiPreviousMonthStr, formatSaudiDateTime } from '../utils/timezone';
 
 export default function Logs() {
@@ -713,138 +714,16 @@ export default function Logs() {
       {/* Main Content Area */}
       {activeTab === 'salary' && salarySubView === 'expenses' ? (
         /* Salary Expenses Spreadsheet */
-        <div style={{ background: 'var(--surface)', border: '1px solid var(--surface-3)', borderRadius: 12, overflow: 'hidden' }}>
-          <div style={{ padding: '12px 16px', background: 'var(--surface-2)', borderBottom: '1px solid var(--surface-3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontWeight: 800, fontSize: 13, color: 'var(--text)' }}>Monthly Salary Expenses Sheet ({selectedMonth})</span>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{payrollExpensesData.length} Employees</span>
-          </div>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
-              <thead>
-                <tr style={{ background: 'var(--surface-2)', borderBottom: '2px solid var(--surface-3)', color: 'var(--text-secondary)', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 14px' }}>#</th>
-                  <th style={{ padding: '10px 14px' }}>Employee</th>
-                  <th style={{ padding: '10px 14px' }}>Branch</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Base (SAR)</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Base Earned</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Net Payable</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Paid</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Remaining</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'center' }}>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {payrollExpensesData.length === 0 ? (
-                  <tr>
-                    <td colSpan={9} style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)' }}>
-                      No payroll calculations found for {selectedMonth}.
-                    </td>
-                  </tr>
-                ) : (
-                  payrollExpensesData.map((emp, idx) => {
-                    const paid = parseFloat(emp.cash_paid || 0) + parseFloat(emp.bank_paid || 0);
-                    const net = parseFloat(emp.net_salary || 0);
-                    const rem = Math.round((net - paid) * 100) / 100;
-                    return (
-                      <tr key={emp.id} style={{ borderBottom: '1px solid var(--surface-2)' }}>
-                        <td style={{ padding: '10px 14px', textAlign: 'center', color: 'var(--text-muted)' }}>{idx + 1}</td>
-                        <td style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text)' }}>{emp.name}</td>
-                        <td style={{ padding: '10px 14px', color: 'var(--text-secondary)' }}>{emp.branch || 'Branch 1'}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right' }}>{parseFloat(emp.base_salary || 0).toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right' }}>{parseFloat(emp.payable_salary || emp.base_salary || 0).toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: '#166534' }}>{net.toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: '#0369a1' }}>{paid.toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: rem > 0 ? '#b91c1c' : '#15803d' }}>{rem.toFixed(2)}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'center' }}>
-                          <span style={{
-                            padding: '3px 8px',
-                            borderRadius: 6,
-                            fontSize: 11,
-                            fontWeight: 700,
-                            background: rem <= 0 ? '#dcfce7' : (paid > 0 ? '#fef3c7' : '#fee2e2'),
-                            color: rem <= 0 ? '#15803d' : (paid > 0 ? '#b45309' : '#b91c1c')
-                          }}>
-                            {rem <= 0 ? 'Paid' : (paid > 0 ? 'Partial' : 'Pending')}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <SalaryExpensesTable rows={payrollExpensesData} month={selectedMonth} />
       ) : activeTab === 'salary' && salarySubView === 'paid' ? (
         /* Salary Paid Records */
-        <div style={{ background: 'var(--surface)', border: '1px solid var(--surface-3)', borderRadius: 12, overflow: 'hidden' }}>
-          <div style={{ padding: '12px 16px', background: 'var(--surface-2)', borderBottom: '1px solid var(--surface-3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontWeight: 800, fontSize: 13, color: 'var(--text)' }}>Salary Paid Transaction Records ({selectedMonth})</span>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{salaryPaymentsData.length} Payments</span>
-          </div>
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
-              <thead>
-                <tr style={{ background: 'var(--surface-2)', borderBottom: '2px solid var(--surface-3)', color: 'var(--text-secondary)', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 14px' }}>#</th>
-                  <th style={{ padding: '10px 14px' }}>Payment Date</th>
-                  <th style={{ padding: '10px 14px' }}>Employee</th>
-                  <th style={{ padding: '10px 14px' }}>Method</th>
-                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Amount (SAR)</th>
-                  <th style={{ padding: '10px 14px' }}>Reference</th>
-                  <th style={{ padding: '10px 14px' }}>Paid By</th>
-                  {isAdmin && <th style={{ padding: '10px 14px', textAlign: 'center' }}>Action</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {salaryPaymentsData.length === 0 ? (
-                  <tr>
-                    <td colSpan={isAdmin ? 8 : 7} style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)' }}>
-                      No payment transactions found for {selectedMonth}.
-                    </td>
-                  </tr>
-                ) : (
-                  salaryPaymentsData.map((p, idx) => (
-                    <tr key={p.id} style={{ borderBottom: '1px solid var(--surface-2)' }}>
-                      <td style={{ padding: '10px 14px', textAlign: 'center', color: 'var(--text-muted)' }}>{idx + 1}</td>
-                      <td style={{ padding: '10px 14px' }}>{formatTimestamp(p.payment_date || p.created_at)}</td>
-                      <td style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text)' }}>{p.employee_name || '-'}</td>
-                      <td style={{ padding: '10px 14px' }}>
-                        <span style={{ fontWeight: 700, color: (p.payment_method || '').toLowerCase() === 'bank' ? '#0284c7' : '#16a34a' }}>
-                          {p.payment_method || 'Cash'}
-                        </span>
-                      </td>
-                      <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 800, color: '#166534' }}>
-                        {CURRENCY} {parseFloat(p.amount || 0).toFixed(2)}
-                      </td>
-                      <td style={{ padding: '10px 14px', color: 'var(--text-secondary)' }}>{p.reference || '-'}</td>
-                      <td style={{ padding: '10px 14px', color: 'var(--text-secondary)' }}>{p.paid_by || 'Admin'}</td>
-                      {isAdmin && (
-                        <td style={{ padding: '10px 14px', textAlign: 'center' }}>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSalaryPayment(p)}
-                            disabled={deletingPaymentId === p.id}
-                            style={{
-                              background: 'transparent',
-                              border: 'none',
-                              color: '#ef4444',
-                              cursor: deletingPaymentId === p.id ? 'not-allowed' : 'pointer',
-                              padding: 4
-                            }}
-                            title="Delete Payment Record"
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <SalaryPaymentsTable
+          payments={salaryPaymentsData}
+          month={selectedMonth}
+          isAdmin={isAdmin}
+          onDelete={handleDeleteSalaryPayment}
+          deletingId={deletingPaymentId}
+        />
       ) : activeTab === 'salary' ? (
         /* Salary financial activity: who changed which employee's money, old vs new */
         <SalaryActivityLog

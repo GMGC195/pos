@@ -93,6 +93,7 @@ const navGroups = [
       { to: '/today-attendance', icon: <Clock size={18} strokeWidth={2.2} />, label: 'Today Attendance', roles: ['Admin', 'Management', 'HR Manager', 'Operator'] },
       { to: '/attendance-reports', icon: <CalendarRange size={18} strokeWidth={2.2} />, label: 'Attendance Sheet', roles: ['Admin', 'Management', 'HR Manager'] },
       { to: '/payroll', icon: <Calculator size={18} strokeWidth={2.2} />, label: 'Payroll & Salary', roles: ['Admin', 'Management', 'HR Manager', 'Salary Pay Operator'] },
+      { to: '/salary-spreadsheet', icon: <FileSpreadsheet size={18} strokeWidth={2.2} />, label: 'Salary Spreadsheet', roles: ['Admin', 'Management', 'HR Manager'] },
       { to: '/logs', icon: <History size={18} strokeWidth={2.2} />, label: 'Logs', roles: ['Admin', 'Management', 'HR Manager'] },
       { to: '/edited-logs', icon: <AlertTriangle size={18} strokeWidth={2.2} />, label: 'Edit Attendance Logs', roles: ['Admin', 'HR Manager', 'Operator'] },
     ]
@@ -470,6 +471,7 @@ export default function Layout() {
     '/today-attendance': "Today's Attendance Panel",
     '/attendance-reports': 'Attendance Sheet',
     '/payroll': isSalaryPayOp ? 'Salary Pay Operations' : 'Employee Payroll & Slips',
+    '/salary-spreadsheet': 'Salary Spreadsheet',
     '/settings': 'System Settings',
     '/help-support': 'Help & Support Center',
     '/edited-logs': 'Edit Attendance Audit Logs',
