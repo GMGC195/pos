@@ -136,3 +136,14 @@ test('Internet deduction never adds to Total Expense', () => {
     financialAdjustments: [{ action_type: 'Deduct', custom_label: 'Internet', amount: '200', date: '2026-12-02' }] });
   assert.equal(viaColumn.total, 0);
 });
+
+test('Khata credit returned through the salary is not counted as extra expense', () => {
+  // Salary 1000; employee took 5 on Khata and paid 10 in, so 5 credit is added: 1005 paid.
+  const r = computeTotalExpense({
+    month: '2026-12', baseSalary: 1000,
+    payments: [{ payment_method: 'Cash', amount: 1005 }],
+    kafalat: 0, internet: 0, khataDeduction: -5,
+    dynamicAdjustments: {}, adjustmentTypes: [], recurringAdjustments: [], financialAdjustments: []
+  });
+  assert.equal(r.total, 1000);
+});

@@ -282,7 +282,7 @@ export default function EmployeeKhataModal({
                           color: isSettlementNotice ? '#1d4ed8' : isSalaryDeduct ? '#047857' : isDebit ? '#b91c1c' : '#15803d',
                           border: `1px solid ${isSettlementNotice ? '#bfdbfe' : isSalaryDeduct ? '#a7f3d0' : isDebit ? '#fecaca' : '#bbf7d0'}`
                         }}>
-                          {isSettlementNotice ? 'Settlement History' : isSalaryDeduct ? 'Salary Deduction' : t.type}
+                          {isSettlementNotice ? 'Settlement History' : isSalaryDeduct ? (amt < 0 ? 'Salary Credit' : 'Salary Deduction') : t.type}
                         </span>
                       </td>
                       <td style={{ padding: '8px 10px', maxWidth: 260 }}>

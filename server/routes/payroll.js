@@ -354,8 +354,10 @@ async function computeKhataDueForSalary(client, custId, employeeId, month) {
   const hasPrev = (await client.query(
     'SELECT 1 FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employeeId, prevMonth]
   )).rows.length > 0;
-  const thisMonth = Math.max(0, round2(r.this_month));
-  const prior = hasPrev ? 0 : Math.max(0, round2(r.earlier));
+  // Signed: positive = the employee owes the shop (deducted from salary),
+  // negative = the employee paid more than they took (added to salary).
+  const thisMonth = round2(r.this_month);
+  const prior = hasPrev ? 0 : round2(r.earlier);
   return round2(thisMonth + prior);
 }
 
@@ -441,12 +443,17 @@ async function settleEmployeeKhataForPayroll(client, employeeId, month, _khataDe
     if (existing.length > 0) {
       await client.query('DELETE FROM credit_transactions WHERE id = ANY($1::int[])', [existing.map(t => t.id)]);
     }
-    if (due > 0) {
+    if (due !== 0) {
+      // Signed amount: positive = Khata deducted from salary; negative = Khata credit
+      // (extra paid by the employee) added to salary. Either way the month's Khata becomes 0.
+      const comment = due > 0
+        ? `${prevMonthName} salary paid – Khata deduction settled ${ref}`
+        : `${prevMonthName} salary paid – Khata credit ${money(-due)} added to salary ${ref}`;
       await client.query(
         `INSERT INTO credit_transactions (
           credit_customer_id, type, amount, payment_method, classification, comments, billing_month, created_at
         ) VALUES ($1, 'PAYMENT', $2, 'Salary Deduction', 'Salary Deduction', $3, $4, NOW())`,
-        [cust.id, due, `${prevMonthName} salary paid – Khata deduction settled ${ref}`, month]
+        [cust.id, due, comment, month]
       );
     }
     await client.query('UPDATE credit_customers SET balance = balance - $1 WHERE id = $2', [round2(due - alreadySettled), cust.id]);
@@ -474,6 +481,22 @@ async function settleEmployeeKhataForPayroll(client, employeeId, month, _khataDe
   }
 
   // 4. Salary audit log (only when the Khata actually changed)
+  if (changed && due < 0) {
+    await recordSalaryAuditLog(client, {
+      employee_id: employeeId,
+      employee_name: empName,
+      employee_code: empCode,
+      month: month,
+      action: 'KHAATA_DEDUCTED',
+      amount: due,
+      previous_amount: alreadySettled,
+      new_amount: due,
+      description: `${performedBy} added ${money(-due)} Khaata credit (extra paid by ${empName}) to the ${month} salary; ${month} Khaata is now settled (0).`,
+      details: { kind: 'khata', info: [{ label: 'Khaata credit added to salary', value: round2(-due) }] },
+      performed_by: performedBy,
+      performed_by_id: performedById
+    });
+  }
   if (changed && due > 0) {
     const excess = netSalary !== null && netSalary < 0 ? round2(-netSalary) : 0;
     await recordSalaryAuditLog(client, {
@@ -1389,10 +1412,12 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       const khataInfo = khataMap[emp.id] || null;
       const isKhataRegistered = !!khataInfo;
       // Month-specific Khata deduction:
-      const thisMKhata = Math.max(0, parseFloat(khataInfo?.this_month_khata || 0));
+      // Signed: a negative Khata (employee paid more than they took) is owed to the
+      // employee, so it becomes a negative deduction, i.e. it is added to the salary.
+      const thisMKhata = parseFloat(khataInfo?.this_month_khata || 0);
       let priorUnsettledKhata = 0;
       if (!prevRecord) {
-        priorUnsettledKhata = Math.max(0, parseFloat(khataInfo?.prev_month_remaining_khata || 0));
+        priorUnsettledKhata = parseFloat(khataInfo?.prev_month_remaining_khata || 0);
       }
       const khataBalance = Math.round((thisMKhata + priorUnsettledKhata) * 100) / 100;
       let khataDeduction = 0;
@@ -1401,9 +1426,10 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         if (isSavedPaid && savedRecord.khata_deduction !== undefined && savedRecord.khata_deduction !== null) {
           // Paid: the amount actually deducted and settled stays frozen
           khataDeduction = parseFloat(savedRecord.khata_deduction);
-        } else if (khataBalance > 0) {
+        } else if (khataBalance !== 0) {
           // Not paid yet: always the live Khata (a saved copy goes stale when new orders arrive)
-          // Full Khata balance is deducted, allowing Net Salary to be negative when Khata exceeds salary
+          // Full Khata balance is deducted, allowing Net Salary to be negative when Khata exceeds salary.
+          // A negative balance (extra paid by the employee) is added to the salary instead.
           khataDeduction = Math.round(khataBalance * 100) / 100;
         }
       }
@@ -4658,9 +4684,11 @@ function buildSalarySlipEscPos(emp, currentUser) {
   const deductions = parseFloat(emp.deductions || 0);
   const transactionKhataDeduction = Math.abs(parseFloat(emp.khata_transaction_deduction || 0));
   const payrollKhataDeduction = Math.max(0, parseFloat(emp.khata_deduction || 0));
-  const khataDeduction = transactionKhataDeduction > 0
-    ? transactionKhataDeduction
-    : payrollKhataDeduction;
+  // Negative khata_deduction = Khata credit added to the salary
+  const khataCredit = Math.max(0, -(parseFloat(emp.khata_deduction || 0) || 0));
+  const khataDeduction = khataCredit > 0
+    ? -khataCredit
+    : (transactionKhataDeduction > 0 ? transactionKhataDeduction : payrollKhataDeduction);
   const hasKhataRegistrationFlag = emp.is_khata_registered !== undefined && emp.is_khata_registered !== null;
   const isKhataRegistered = emp.is_khata_registered === true ||
     emp.is_khata_registered === 'true' ||
@@ -4778,7 +4806,9 @@ function buildSalarySlipEscPos(emp, currentUser) {
   }
   if (isKhataLinked) {
     t += BOLD_ON + 'KHATA ACCOUNT DETAILS' + BOLD_OFF + LF;
-    t += rightAlign('Total Khata Deduction:', `-SAR ${khataDeduction.toFixed(2)}`) + LF;
+    t += khataDeduction < 0
+      ? rightAlign('Khata Credit (added):', `+SAR ${(-khataDeduction).toFixed(2)}`) + LF
+      : rightAlign('Total Khata Deduction:', `-SAR ${khataDeduction.toFixed(2)}`) + LF;
   }
   const internet = parseFloat(emp.internet || 0);
   if (internet > 0) {

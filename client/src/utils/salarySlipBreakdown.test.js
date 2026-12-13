@@ -124,3 +124,15 @@ test('leaves page height to the browser and printer so long slips can continue',
   assert.doesNotMatch(SALARY_SLIP_LAYOUT_CSS, /@page\s*\{[^}]*size:/);
   assert.doesNotMatch(SALARY_SLIP_LAYOUT_CSS, /max-height\s*:/);
 });
+
+test('a negative Khata deduction is shown as credit added to the salary', () => {
+  const extras = getSalarySlipExtras({
+    slip: { is_khata_registered: true, khata_deduction: -5, khata_transaction_deduction: 5 },
+    netSalary: 1005,
+    totalPaid: 0
+  });
+  assert.equal(extras.khataDeduction, -5);
+  const html = buildKhataDetailsHtml(extras);
+  assert.match(html, /Khata Credit \(added to salary\):<\/span>\s*<span[^>]*>\+SAR 5\.00/);
+  assert.doesNotMatch(html, /Total Khata Deduction/);
+});

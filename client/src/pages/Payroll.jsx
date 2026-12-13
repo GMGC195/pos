@@ -2125,7 +2125,7 @@ export default function Payroll() {
       ['DEDUCTIONS & ADJUSTMENTS', '', 'AMOUNT (SAR)', '', ''],
       ['Attendance / Hours Deductions', '', deductions.toFixed(2), '', ''],
       ['Kafalat Deduction', '', kafalat.toFixed(2), '', ''],
-      ['Khata Dues Deducted', '', khataDeduct.toFixed(2), '', ''],
+      [khataDeduct < 0 ? 'Khata Credit Added' : 'Khata Dues Deducted', '', khataDeduct.toFixed(2), '', ''],
       ['Total Deductions', '', (deductions + kafalat + khataDeduct).toFixed(2), '', ''],
       [],
       ['NET SALARY SUMMARY', '', 'AMOUNT (SAR)', '', ''],
@@ -2460,7 +2460,9 @@ export default function Payroll() {
                 </tr>
                 ${kafalat > 0 ? `<tr><td>Kafalat Deduction</td><td class="text-right">${kafalat.toFixed(2)}</td></tr>` : ''}
                 ${khataExtras.isKhataLinked ? `
-                  <tr><td>Total Khata Deduction</td><td class="text-right">-${khataDeduct.toFixed(2)}</td></tr>
+                  ${khataDeduct < 0
+                    ? `<tr><td>Khata Credit (added to salary)</td><td class="text-right">+${(-khataDeduct).toFixed(2)}</td></tr>`
+                    : `<tr><td>Total Khata Deduction</td><td class="text-right">-${khataDeduct.toFixed(2)}</td></tr>`}
                 ` : ''}
                 <tr class="highlight-row">
                   <td>Total Deductions</td>
@@ -3499,7 +3501,11 @@ export default function Payroll() {
                     </span>
                   )}
                   <span style={{ fontSize: '9px', color: '#9f1239', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {targetEmpData.khata_deduction > 0 ? `Deduct: -${CURRENCY} ${parseFloat(targetEmpData.khata_deduction).toFixed(2)}` : 'New charges'}
+                    {targetEmpData.khata_deduction > 0
+                      ? `Deduct: -${CURRENCY} ${parseFloat(targetEmpData.khata_deduction).toFixed(2)}`
+                      : targetEmpData.khata_deduction < 0
+                        ? `Credit: +${CURRENCY} ${Math.abs(parseFloat(targetEmpData.khata_deduction)).toFixed(2)}`
+                        : 'New charges'}
                   </span>
                 </div>
               </>
@@ -3517,7 +3523,7 @@ export default function Payroll() {
             }}>
               <div>
                 <span style={{ fontSize: '11px', color: dynamicNetSalary < 0 ? '#b91c1c' : '#047857', fontWeight: 800, display: 'block' }}>Net Payable Salary</span>
-                <span style={{ fontSize: '9px', color: dynamicNetSalary < 0 ? '#b91c1c' : '#047857', display: 'block' }}>Payable + Adj{khataDeduct > 0 ? ' - Khata' : ''}</span>
+                <span style={{ fontSize: '9px', color: dynamicNetSalary < 0 ? '#b91c1c' : '#047857', display: 'block' }}>Payable + Adj{khataDeduct > 0 ? ' - Khata' : khataDeduct < 0 ? ' + Khata credit' : ''}</span>
               </div>
               <div style={{ fontSize: isMobile ? '16px' : '13px', fontWeight: 900, color: dynamicNetSalary < 0 ? '#dc2626' : '#059669', marginTop: isMobile ? 0 : '1px' }}>
                 {CURRENCY} {Number(dynamicNetSalary || 0).toFixed(2)}
@@ -3544,6 +3550,13 @@ export default function Payroll() {
                       <RotateCcw size={10} />
                     </button>
                   )}
+                </span>
+              )}
+
+              {targetEmpData.is_khata_registered && targetEmpData.khata_deduction < 0 && (
+                <span style={{ padding: '2px 6px', borderRadius: '4px', background: '#ecfdf5', color: '#047857', fontWeight: 600 }}
+                  title="The employee paid more into Khata than they took; the extra is added to the salary">
+                  Khata Credit: +{CURRENCY} {Math.abs(parseFloat(targetEmpData.khata_deduction)).toFixed(2)}
                 </span>
               )}
 

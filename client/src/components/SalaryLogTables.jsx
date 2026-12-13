@@ -266,7 +266,7 @@ export function SalaryRegisterTable({ rows, month, onEmployeeClick, loading }) {
                   <td style={{ ...cell, color: 'var(--text-secondary)' }}>{r.branch || '-'}</td>
                   <td style={right}>{money(r.payable_salary)}</td>
                   <td style={{ ...right, color: adj < 0 ? '#b91c1c' : adj > 0 ? '#15803d' : 'inherit' }}>{adj > 0 ? '+' : ''}{adj.toFixed(2)}</td>
-                  <td style={{ ...right, color: parseFloat(r.khata_deduction) > 0 ? '#c2410c' : 'inherit' }}>{parseFloat(r.khata_deduction) > 0 ? `−${money(r.khata_deduction)}` : '0.00'}</td>
+                  <td style={{ ...right, color: parseFloat(r.khata_deduction) > 0 ? '#c2410c' : parseFloat(r.khata_deduction) < 0 ? '#15803d' : 'inherit' }}>{parseFloat(r.khata_deduction) > 0 ? `−${money(r.khata_deduction)}` : parseFloat(r.khata_deduction) < 0 ? `+${money(-parseFloat(r.khata_deduction))}` : '0.00'}</td>
                   <td style={{ ...right, fontWeight: 800, color: '#166534' }}>{money(r.net_salary)}</td>
                   <td style={right}>{money(r.cash_paid)}</td>
                   <td style={right}>{money(r.bank_paid)}</td>

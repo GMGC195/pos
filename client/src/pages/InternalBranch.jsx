@@ -260,7 +260,12 @@ function printHtmlContent(html) {
       doc.write(html);
       doc.close();
 
+      // Both the frame's load event and the fallback timer below call runPrint;
+      // without this guard each one opened its own print dialog (dialog shown twice).
+      let printStarted = false;
       const runPrint = () => {
+        if (printStarted) return;
+        printStarted = true;
         try {
           iframe.contentWindow.focus();
           iframe.contentWindow.print();
@@ -301,492 +306,197 @@ function printHtmlContent(html) {
   toast.error('Printing failed. Please check browser printer settings or permissions.');
 }
 
-// Thermal / Standard Transfer Voucher Print Helper
-function printTransferSlip(t) {
-  if (!t) return;
+// ── Internal Branch transfer slips (80 mm thermal) ───────────────────────────
+// One transfer ID, three slips with the same header, route boxes and dish numbering:
+//   Slip 1 · Request copy   (printTransferSlip)        requesting branch
+//   Slip 2 · Kitchen        (printAcceptedItemsSlip)   supplying branch kitchen
+//   Slip 3 · Receiving      (printDispatchedItemsSlip) requesting branch, on dispatch
+// Black only, no grey, so it prints cleanly on thermal paper.
 
-  const reqDate = new Date(t.request_date).toLocaleDateString();
-  const reqTime = new Date(t.request_date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const dispTime = t.dispatched_at ? new Date(t.dispatched_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending';
-  const recTime = t.received_at ? new Date(t.received_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Pending';
+const escSlip = (v) => String(v ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-  const itemsHtml = (t.items || []).map((it, idx) => {
-    const itemRemark = it.remarks || it.dispatch_remarks || it.receive_remarks || it.quantity_change_reason;
-    if (itemRemark) {
-      return `
-        <tr>
-          <td rowspan="2" style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word; vertical-align: top;">${idx + 1}. ${it.dish_name}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center;">${it.uom || 'Piece'}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center; font-weight: 600;">${it.requested_qty}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center;">${it.sent_qty !== null && it.sent_qty !== undefined ? it.sent_qty : '-'}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: right;">${it.received_qty !== null && it.received_qty !== undefined ? it.received_qty : '-'}</td>
-        </tr>
-        <tr>
-          <td colspan="4" style="padding: 1px 2px 4px 2px; text-align: left; font-size: 9.5px; border-bottom: 1px dashed #cbd5e1; word-break: break-word; color: #1e293b;">
-            <span style="font-weight: 700; color: #000;">↳ Remark:</span> ${itemRemark}
-          </td>
-        </tr>
-      `;
-    }
-    return `
-      <tr>
-        <td style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word;">${idx + 1}. ${it.dish_name}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1;">${it.uom || 'Piece'}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1; font-weight: 600;">${it.requested_qty}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1;">${it.sent_qty !== null && it.sent_qty !== undefined ? it.sent_qty : '-'}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: right; border-bottom: 1px dashed #cbd5e1;">${it.received_qty !== null && it.received_qty !== undefined ? it.received_qty : '-'}</td>
-      </tr>
-    `;
-  }).join('');
+// 0.500 -> 0.5, 2.00 -> 2 (display only)
+const fmtSlipQty = (v) => {
+  if (v === null || v === undefined || v === '') return '';
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? String(Math.round(n * 1000) / 1000) : escSlip(v);
+};
 
-  const html = `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <title>Transfer Slip - ${t.transfer_id}</title>
-        <style>
-          @page {
-            size: 80mm auto;
-            margin: 0;
-          }
-          * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            -webkit-print-color-adjust: exact !important;
-            print-color-adjust: exact !important;
-          }
-          html {
-            margin: 0;
-            padding: 0;
-            background: #fff;
-          }
-          body {
-            width: 100%;
-            max-width: 72mm;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            font-size: 11px;
-            color: #000;
-            background: #fff;
-            margin: 0;
-            padding: 2px 20px 2px 4px;
-            line-height: 1.25;
-            text-rendering: geometricPrecision;
-            overflow-x: hidden;
-            word-break: break-word;
-          }
-          .header {
-            text-align: center;
-            border-bottom: 1.5px dashed #000;
-            padding-bottom: 4px;
-            margin-bottom: 4px;
-          }
-          .header .header-brand {
-            margin: 0 0 2px;
-            font-size: 14px;
-            text-transform: uppercase;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            color: #000;
-          }
-          .header .header-title {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 500;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            color: #000;
-          }
-          .header .header-id {
-            margin: 1px 0;
-            font-size: 11.5px;
-            font-weight: 700;
-            color: #000;
-          }
-          .header .header-demand {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            color: #000;
-          }
-          .header .header-route {
-            margin: 1px 0 2px;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            word-break: break-word;
-            color: #000;
-          }
-          .meta-table {
-            width: 100%;
-            table-layout: fixed;
-            font-size: 10.5px;
-            margin-bottom: 4px;
-            border-collapse: collapse;
-          }
-          .meta-table td {
-            padding: 1px 0;
-            word-break: break-word;
-            color: #000;
-          }
-          .items-table {
-            width: 100%;
-            table-layout: fixed;
-            border-collapse: collapse;
-            font-size: 10.5px;
-            margin: 4px 0;
-          }
-          .items-table th {
-            border-bottom: 1.5px solid #000;
-            border-top: 1.5px solid #000;
-            padding: 3px 2px;
-            font-weight: 700;
-            font-size: 10.5px;
-            color: #000;
-          }
-          .footer {
-            margin-top: 5px;
-            border-top: 1px dashed #000;
-            padding-top: 3px;
-            padding-bottom: 0;
-            margin-bottom: 0;
-            font-size: 10px;
-            text-align: center;
-            color: #000;
-          }
-          .sign-area {
-            display: flex;
-            justify-content: space-between;
-            margin-top: 8px;
-            padding-top: 2px;
-          }
-          .sign-box {
-            border-top: 1px solid #000;
-            width: 44%;
-            text-align: center;
-            font-size: 9px;
-            padding-top: 2px;
-            font-weight: normal;
-            color: #000;
-          }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div class="header-brand">AL RAWAQ RESTAURANT</div>
-          <div class="header-title">INTERNAL BRANCH TRANSFER</div>
-          <div class="header-id">ID: ${t.transfer_id}</div>
-          <div class="header-demand">DEMAND FROM: ${(t.from_branch || '').toUpperCase()}</div>
-          <div class="header-route">${(t.from_branch || 'BRANCH 1').toUpperCase()} → TO → ${(t.to_branch || 'BRANCH 2').toUpperCase()}</div>
-        </div>
+const SLIP_CSS = `
+  @page { size: 80mm auto; margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  html { margin: 0; padding: 0; background: #fff; }
+  body {
+    width: 100%; max-width: 72mm; margin: 0; padding: 2px 20px 2px 4px;
+    font: 13px/1.25 Arial, Helvetica, sans-serif; color: #000; background: #fff;
+    text-rendering: geometricPrecision; overflow-x: hidden; word-break: break-word;
+  }
+  .banner { background: #000; color: #fff; text-align: center; font-weight: 800; font-size: 13px; padding: 3px 4px; letter-spacing: .3px; }
+  .bsub { text-align: center; font-size: 10.5px; font-weight: 400; margin: 2px 0 6px; }
+  .c { text-align: center; }
+  .t1 { font-weight: 800; font-size: 16px; }
+  .t2 { font-weight: 400; font-size: 12px; }
+  .id { font-weight: 800; font-size: 15px; margin-top: 2px; }
+  .route { display: flex; justify-content: center; gap: 6px; align-items: center; margin: 5px 0 2px; font-weight: 700; font-size: 14px; }
+  .route span.b { border: 2px solid #000; padding: 1px 7px; }
+  .rl { display: flex; justify-content: center; gap: 34px; font-size: 10px; font-weight: 400; margin-bottom: 3px; }
+  .meta { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; border-top: 1px dashed #000; border-bottom: 2px solid #000; padding: 4px 0; margin-top: 4px; }
+  .meta .ml { flex: 0 0 auto; white-space: nowrap; }
+  .meta .mr { flex: 1 1 auto; min-width: 0; text-align: right; }
+  .meta2 { font-size: 11.5px; border-bottom: 1px solid #000; padding: 3px 0; }
+  .hd { display: flex; justify-content: space-between; font-weight: 700; font-size: 11px; border-bottom: 1px solid #000; padding: 3px 0; }
+  .it { border-bottom: 1px dashed #000; padding: 5px 0; page-break-inside: avoid; break-inside: avoid; }
+  .r1 { display: flex; align-items: baseline; gap: 6px; }
+  .r1 .n { font-weight: 400; width: 14px; flex: 0 0 14px; }
+  .r1 .nm { flex: 1; min-width: 0; font-weight: 700; font-size: 13px; word-break: break-word; }
+  .r1 .u { font-size: 10.5px; font-weight: 400; border: 1px solid #000; padding: 0 4px; border-radius: 2px; white-space: nowrap; }
+  .r1 .q { font-weight: 700; font-size: 16px; min-width: 30px; text-align: right; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 9.5px; font-weight: 700; border: 1px solid #000; padding: 0 3px; margin-left: 4px; vertical-align: 1px; }
+  .r2 { display: flex; align-items: center; gap: 9px; margin: 5px 0 0 20px; font-size: 11.5px; font-weight: 400; white-space: nowrap; }
+  .bx { display: inline-block; width: 12px; height: 12px; border: 1.8px solid #000; vertical-align: -2px; margin-right: 3px; }
+  .wl { display: inline-block; width: 34px; border-bottom: 1.5px solid #000; height: 12px; vertical-align: bottom; margin-left: 2px; }
+  .sp { flex: 1; }
+  .rm { margin: 4px 0 0 20px; font-size: 11.5px; line-height: 1.3; white-space: normal; word-break: break-word; overflow-wrap: anywhere; }
+  .rm b { font-weight: 700; }
+  .cm { display: flex; align-items: flex-end; gap: 4px; margin: 6px 0 0 20px; font-size: 11px; font-weight: 400; }
+  .cm i { flex: 1; border-bottom: 1.5px solid #000; height: 12px; }
+  .gc { margin-top: 8px; font-size: 11px; font-weight: 700; }
+  .gc i { display: block; border-bottom: 1.5px solid #000; height: 17px; }
+  .notes { margin-top: 6px; font-size: 11.5px; word-break: break-word; overflow-wrap: anywhere; }
+  .tot { display: flex; justify-content: space-between; font-weight: 700; font-size: 12px; margin-top: 5px; }
+  .sig { display: flex; gap: 14px; margin-top: 20px; font-size: 10.5px; text-align: center; }
+  .sig div { flex: 1; border-top: 1px solid #000; padding-top: 2px; }
+  .ft { border-top: 1px dashed #000; margin-top: 8px; padding-top: 4px; font-size: 10.5px; text-align: center; }
+  .empty { text-align: center; padding: 10px 0; font-weight: 700; border-bottom: 1px dashed #000; }
+`;
 
-        <table class="meta-table">
-          <tr>
-            <td style="width: 52%;"><strong>Date:</strong> ${reqDate} ${reqTime}</td>
-            <td style="width: 48%; text-align: right;"><strong>Status:</strong> ${t.status}</td>
-          </tr>
-          <tr>
-            <td style="width: 52%;"><strong>Day:</strong> ${t.delivery_day || 'Today'}</td>
-            <td style="width: 48%; text-align: right;"><strong>Needed By:</strong> ${t.needed_by_time || 'ASAP'}</td>
-          </tr>
-          <tr>
-            <td style="width: 52%;"><strong>Req By:</strong> ${t.requested_by_name || 'Staff'}</td>
-            <td style="width: 48%; text-align: right;">${t.dispatched_at ? `<strong>Dispatched:</strong> ${dispTime}` : ''}</td>
-          </tr>
-          ${t.dispatched_by_name ? `<tr><td style="width: 52%;"><strong>Disp By:</strong> ${t.dispatched_by_name}</td><td style="width: 48%; text-align: right;">${t.received_by_name ? `<strong>Rec By:</strong> ${t.received_by_name}` : ''}</td></tr>` : ''}
-        </table>
-
-        <table class="items-table">
-          <thead>
-            <tr>
-              <th style="width: 44%; text-align: left;">Dish</th>
-              <th style="width: 14%; text-align: center;">Unit</th>
-              <th style="width: 14%; text-align: center;">Req</th>
-              <th style="width: 14%; text-align: center;">Sent</th>
-              <th style="width: 14%; text-align: right;">Rec</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itemsHtml}
-          </tbody>
-        </table>
-
-        ${t.notes ? `<div style="font-size: 10px; margin-top: 4px; padding: 3px 5px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; word-break: break-word; color: #000;"><strong>Notes:</strong> ${t.notes}</div>` : ''}
-
-        <div class="sign-area">
-          <div class="sign-box">Dispatcher Signature</div>
-          <div class="sign-box">Receiver Signature</div>
-        </div>
-
-        <div class="footer">
-          <p style="margin: 0; font-weight: normal; color: #000;">Verified via Electronic POS System</p>
-          <p style="margin: 2px 0 0; font-size: 11px; font-weight: normal; color: #000;">Printed: ${new Date().toLocaleString()}</p>
-        </div>
-
-        <script>
-          window.onload = function() {
-            if (window.self === window.top) {
-              window.print();
-              setTimeout(function() { window.close(); }, 800);
-            }
-          };
-        </script>
-      </body>
-    </html>
-  `;
-  printHtmlContent(html);
+function slipDateTime(v) {
+  if (!v) return '';
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 }
 
-// Thermal / Standard Slip: Accepted Items Voucher (Incoming Requests)
+function slipHeader(t, banner, sub) {
+  const from = escSlip((t.from_branch || 'BRANCH 1').toUpperCase());
+  const to = escSlip((t.to_branch || 'BRANCH 2').toUpperCase());
+  return `${banner ? `
+    <div class="banner">${banner}</div>
+    <div class="bsub">${sub}</div>` : ''}
+    <div class="c">
+      <div class="t1">AL RAWAQ RESTAURANT</div>
+      <div class="t2">INTERNAL BRANCH TRANSFER</div>
+      <div class="id">${escSlip(t.transfer_id)}</div>
+    </div>
+    <div class="route"><span class="b">${from}</span>→<span class="b">${to}</span></div>
+    <div class="rl"><span>REQUESTING</span><span>SUPPLYING</span></div>
+    <div class="meta">
+      <div class="ml">Date: <b>${escSlip(slipDateTime(t.request_date))}</b><br>Req by: <b>${escSlip(t.requested_by_name || 'Staff')}</b></div>
+      <div class="mr">Status: <b>${escSlip(String(t.status || '').toUpperCase())}</b><br>Needed by: <b>${escSlip(t.needed_by_time || 'ASAP')}</b></div>
+    </div>`;
+}
+
+// Dish line: number, name (+ optional tag), unit box, quantity
+function slipDishLine(it, idx, qty, tag = '') {
+  return `<div class="r1"><span class="n">${idx + 1}</span><span class="nm">${escSlip(it.dish_name)}${tag}</span><span class="u">${escSlip(String(it.uom || 'Piece').toUpperCase())}</span><span class="q">${qty}</span></div>`;
+}
+
+// Remarks line: only when the dish has remarks (no label, no blank row otherwise)
+function slipRemarks(text) {
+  const s = String(text ?? '').trim();
+  return s ? `<div class="rm"><b>Remarks:</b> ${escSlip(s)}</div>` : '';
+}
+
+function slipFooter() {
+  return `<div class="ft">Verified via Electronic POS System<br>Printed: ${escSlip(new Date().toLocaleString())}</div>`;
+}
+
+function slipDocument(title, body) {
+  return `<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>${escSlip(title)}</title>
+    <style>${SLIP_CSS}</style>
+  </head>
+  <body>
+    ${body}
+    <script>
+      window.onload = function() {
+        if (window.self === window.top) {
+          window.print();
+          setTimeout(function() { window.close(); }, 800);
+        }
+      };
+    </script>
+  </body>
+</html>`;
+}
+
+// Slip 1 · Request copy. Required quantity per dish; when the transfer has already been
+// sent / received (this slip is also printed after receiving), those quantities are printed too.
+function printTransferSlip(t) {
+  if (!t) return;
+  const items = t.items || [];
+  const has = (v) => v !== null && v !== undefined && v !== '';
+
+  const itemsHtml = items.map((it, idx) => {
+    const itemRemark = it.remarks || it.dispatch_remarks || it.receive_remarks || it.quantity_change_reason;
+    const sent = has(it.sent_qty) ? fmtSlipQty(it.sent_qty) : null;
+    const rec = has(it.received_qty) ? fmtSlipQty(it.received_qty) : null;
+    const actual = (sent !== null || rec !== null)
+      ? `<div class="r2">${sent !== null ? `<span>Sent <b style="font-size:13px">${sent}</b></span>` : ''}${rec !== null ? `<span>Rec <b style="font-size:13px">${rec}</b></span>` : ''}</div>`
+      : '';
+    return `<div class="it">${slipDishLine(it, idx, fmtSlipQty(it.requested_qty))}${actual}${slipRemarks(itemRemark)}</div>`;
+  }).join('');
+
+  const body = `
+    ${slipHeader(t, '', '')}
+    <div class="hd"><span>DISH</span><span>UNIT &nbsp; REQ</span></div>
+    ${itemsHtml || '<div class="empty">No dishes</div>'}
+    <div class="tot"><span>TOTAL DISHES</span><span>${items.length}</span></div>
+    ${t.notes ? `<div class="notes"><b>Notes:</b> ${escSlip(t.notes)}</div>` : ''}
+    <div class="sig"><div>Requested by (sign)</div></div>
+    ${slipFooter()}`;
+  printHtmlContent(slipDocument(`Transfer Slip - ${t.transfer_id}`, body));
+}
+
+// Slip 2 · Kitchen. What to cook: tick Preparing / Ready and write the sent quantity.
+// Rejected dishes are marked; a dish accepted with a changed quantity prints the
+// current quantity marked AMENDED.
 function printAcceptedItemsSlip(t) {
   if (!t) return;
-
   const items = t.items || [];
+
   const itemsHtml = items.map((it, idx) => {
     const isAcc = it.item_status === 'Accepted';
     const isRej = it.item_status === 'Rejected';
     const reqQ = parseFloat(it.requested_qty || 0);
     const accQ = it.accepted_qty !== null && it.accepted_qty !== undefined ? parseFloat(it.accepted_qty) : reqQ;
-
-    let statusCol = isAcc ? 'Acc' : (isRej ? 'Rej' : 'Pen');
+    const amended = isAcc && accQ !== reqQ;
     const itemRemark = it.remarks || it.rejection_reason || it.modification_reason || it.quantity_change_reason;
-
-    if (itemRemark) {
-      return `
-        <tr>
-          <td rowspan="2" style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word; vertical-align: top;">
-            ${idx + 1}. ${it.dish_name}
-          </td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center;">${it.uom || 'Piece'}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center; font-weight: 600;">${reqQ}</td>
-          <td style="width: 14%; padding: 4px 2px; text-align: center; font-weight: bold; color: ${isAcc ? '#16a34a' : (isRej ? '#dc2626' : '#000')}">
-            ${isAcc ? accQ : (isRej ? '0' : '-')}
-          </td>
-          <td style="width: 14%; padding: 4px 2px; text-align: right; font-size: 10.5px; font-weight: bold; color: ${isAcc ? '#16a34a' : (isRej ? '#dc2626' : '#d97706')}">
-            ${statusCol}
-          </td>
-        </tr>
-        <tr>
-          <td colspan="4" style="padding: 1px 2px 4px 2px; text-align: left; font-size: 9.5px; border-bottom: 1px dashed #cbd5e1; word-break: break-word; color: #1e293b;">
-            <span style="font-weight: 700; color: #000;">↳ Remark:</span> ${itemRemark}
-          </td>
-        </tr>
-      `;
-    }
-
-    return `
-      <tr>
-        <td style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word;">
-          ${idx + 1}. ${it.dish_name}
-        </td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1;">${it.uom || 'Piece'}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1; font-weight: 600;">${reqQ}</td>
-        <td style="width: 14%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1; font-weight: bold; color: ${isAcc ? '#16a34a' : (isRej ? '#dc2626' : '#000')}">
-          ${isAcc ? accQ : (isRej ? '0' : '-')}
-        </td>
-        <td style="width: 14%; padding: 4px 2px; text-align: right; border-bottom: 1px dashed #cbd5e1; font-size: 10.5px; font-weight: bold; color: ${isAcc ? '#16a34a' : (isRej ? '#dc2626' : '#d97706')}">
-          ${statusCol}
-        </td>
-      </tr>
-    `;
+    const tag = isRej ? '<span class="tag">REJECTED</span>' : (amended ? '<span class="tag">AMENDED</span>' : '');
+    const qty = fmtSlipQty(isAcc ? accQ : reqQ);
+    const line2 = isRej
+      ? '<div class="r2"><span>Not to be prepared</span></div>'
+      : '<div class="r2"><span><i class="bx"></i>Preparing</span><span><i class="bx"></i>Ready</span><span class="sp"></span><span>Sent<i class="wl"></i></span></div>';
+    return `<div class="it">${slipDishLine(it, idx, qty, tag)}${line2}${slipRemarks(itemRemark)}</div>`;
   }).join('');
 
-  const html = `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <title>Accepted Items Slip - ${t.transfer_id}</title>
-        <style>
-          @page {
-            size: 80mm auto;
-            margin: 0;
-          }
-          * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            -webkit-print-color-adjust: exact !important;
-            print-color-adjust: exact !important;
-          }
-          html {
-            margin: 0;
-            padding: 0;
-            background: #fff;
-          }
-          body {
-            width: 100%;
-            max-width: 72mm;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            font-size: 11px;
-            color: #000;
-            background: #fff;
-            margin: 0;
-            padding: 2px 20px 2px 4px;
-            line-height: 1.25;
-            text-rendering: geometricPrecision;
-            overflow-x: hidden;
-            word-break: break-word;
-          }
-          .header {
-            text-align: center;
-            border-bottom: 1.5px dashed #000;
-            padding-bottom: 4px;
-            margin-bottom: 4px;
-          }
-          .header .header-brand {
-            margin: 0 0 2px;
-            font-size: 14px;
-            text-transform: uppercase;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            color: #000;
-          }
-          .header .header-title {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 500;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            color: #000;
-          }
-          .header .header-id {
-            margin: 1px 0;
-            font-size: 11.5px;
-            font-weight: 700;
-            color: #000;
-          }
-          .header .header-demand {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            color: #000;
-          }
-          .header .header-route {
-            margin: 1px 0 2px;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            word-break: break-word;
-            color: #000;
-          }
-          .meta-table {
-            width: 100%;
-            table-layout: fixed;
-            font-size: 10.5px;
-            margin-bottom: 4px;
-            border-collapse: collapse;
-          }
-          .meta-table td {
-            padding: 1px 0;
-            word-break: break-word;
-            color: #000;
-          }
-          .items-table {
-            width: 100%;
-            table-layout: fixed;
-            border-collapse: collapse;
-            font-size: 10.5px;
-            margin: 4px 0;
-          }
-          .items-table th {
-            border-bottom: 1.5px solid #000;
-            border-top: 1.5px solid #000;
-            padding: 3px 2px;
-            font-weight: 700;
-            font-size: 10.5px;
-            color: #000;
-          }
-          .footer {
-            margin-top: 5px;
-            border-top: 1px dashed #000;
-            padding-top: 3px;
-            padding-bottom: 0;
-            margin-bottom: 0;
-            font-size: 10px;
-            text-align: center;
-            color: #000;
-          }
-          .sign-area {
-            display: flex;
-            justify-content: space-between;
-            margin-top: 8px;
-            padding-top: 2px;
-          }
-          .sign-box {
-            border-top: 1px solid #000;
-            width: 44%;
-            text-align: center;
-            font-size: 9px;
-            padding-top: 2px;
-            font-weight: normal;
-            color: #000;
-          }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div class="header-brand">AL RAWAQ RESTAURANT</div>
-          <div class="header-title">INTERNAL BRANCH TRANSFER</div>
-          <div class="header-id">ID: ${t.transfer_id}</div>
-          <div class="header-demand">DEMAND FROM: ${(t.from_branch || '').toUpperCase()}</div>
-          <div class="header-route">${(t.from_branch || 'BRANCH 1').toUpperCase()} → TO → ${(t.to_branch || 'BRANCH 2').toUpperCase()}</div>
-        </div>
-
-        <table class="meta-table">
-          <tr>
-            <td style="width: 50%;"><strong>Day:</strong> ${t.delivery_day || 'Today'}</td>
-            <td style="width: 50%; text-align: right;"><strong>Status:</strong> ${t.status}</td>
-          </tr>
-          <tr>
-            <td style="width: 50%;"><strong>Needed By:</strong> ${t.needed_by_time || 'ASAP'}</td>
-            <td style="width: 50%; text-align: right;"><strong>Requested By:</strong> ${t.requested_by_name || 'Staff'}</td>
-          </tr>
-        </table>
-
-        <table class="items-table">
-          <thead>
-            <tr>
-              <th style="width: 44%; text-align: left;">Dish</th>
-              <th style="width: 14%; text-align: center;">Unit</th>
-              <th style="width: 14%; text-align: center;">Req</th>
-              <th style="width: 14%; text-align: center;">Acc</th>
-              <th style="width: 14%; text-align: right;">Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itemsHtml}
-          </tbody>
-        </table>
-
-        <div class="sign-area">
-          <div class="sign-box">Prepared By</div>
-          <div class="sign-box">Dispatcher Sign</div>
-        </div>
-
-        <div class="footer">
-          <p style="margin: 0; font-weight: normal; color: #000;">Verified Accepted Goods</p>
-          <p style="margin: 2px 0 0; font-size: 11px; font-weight: normal; color: #000;">Printed: ${new Date().toLocaleString()}</p>
-        </div>
-
-        <script>
-          window.onload = function() {
-            if (window.self === window.top) {
-              window.print();
-              setTimeout(function() { window.close(); }, 800);
-            }
-          };
-        </script>
-      </body>
-    </html>
-  `;
-  printHtmlContent(html);
+  const body = `
+    ${slipHeader(t, '', '')}
+    <div class="hd"><span>DISH</span><span>UNIT &nbsp; REQ</span></div>
+    ${itemsHtml || '<div class="empty">No dishes</div>'}
+    <div class="tot"><span>TOTAL DISHES</span><span>${items.length}</span></div>
+    <div class="sig"><div>Dispatcher</div><div>Handed to</div></div>
+    ${slipFooter()}`;
+  printHtmlContent(slipDocument(`Kitchen Slip - ${t.transfer_id}`, body));
 }
 
-// Thermal / Standard Slip: Dispatched Goods Slip (Pending Review / Received)
+// Slip 3 · Receiving. Sent quantity is printed from the dispatch entry; the receiver
+// ticks Received, writes the received quantity and any comment.
 function printDispatchedItemsSlip(t) {
   if (!t) return;
 
@@ -797,226 +507,30 @@ function printDispatchedItemsSlip(t) {
 
   const itemsHtml = dispatchedItems.map((it, idx) => {
     const sentQ = parseFloat(it.sent_qty !== null && it.sent_qty !== undefined ? it.sent_qty : (it.dispatched_qty ?? 0));
-    const recQ = it.received_qty !== null && it.received_qty !== undefined ? parseFloat(it.received_qty) : '-';
+    const hasRec = it.received_qty !== null && it.received_qty !== undefined;
     const itemRemark = it.remarks || it.dispatch_remarks || it.receive_remarks || it.quantity_change_reason;
-
-    if (itemRemark) {
-      return `
-        <tr>
-          <td rowspan="2" style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word; vertical-align: top;">${idx + 1}. ${it.dish_name}</td>
-          <td style="width: 16%; padding: 4px 2px; text-align: center;">${it.uom || 'Piece'}</td>
-          <td style="width: 20%; padding: 4px 2px; text-align: center; font-weight: bold; color: #16a34a;">${sentQ}</td>
-          <td style="width: 20%; padding: 4px 2px; text-align: right;">${recQ}</td>
-        </tr>
-        <tr>
-          <td colspan="3" style="padding: 1px 2px 4px 2px; text-align: left; font-size: 9.5px; border-bottom: 1px dashed #cbd5e1; word-break: break-word; color: #1e293b;">
-            <span style="font-weight: 700; color: #000;">↳ Remark:</span> ${itemRemark}
-          </td>
-        </tr>
-      `;
-    }
-
-    return `
-      <tr>
-        <td style="width: 44%; padding: 4px 2px; font-weight: normal; border-bottom: 1px dashed #cbd5e1; word-break: break-word;">${idx + 1}. ${it.dish_name}</td>
-        <td style="width: 16%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1;">${it.uom || 'Piece'}</td>
-        <td style="width: 20%; padding: 4px 2px; text-align: center; border-bottom: 1px dashed #cbd5e1; font-weight: bold; color: #16a34a;">${sentQ}</td>
-        <td style="width: 20%; padding: 4px 2px; text-align: right; border-bottom: 1px dashed #cbd5e1;">${recQ}</td>
-      </tr>
-    `;
+    const recPart = hasRec
+      ? `<span>Rec <b style="font-size:13px">${fmtSlipQty(it.received_qty)}</b></span>`
+      : '<span>Rec<i class="wl"></i></span>';
+    return `<div class="it">${slipDishLine(it, idx, fmtSlipQty(it.requested_qty))}<div class="r2"><span>Sent <b style="font-size:13px">${fmtSlipQty(sentQ)}</b></span><span class="sp"></span><span><i class="bx"></i>Received</span>${recPart}</div>${slipRemarks(itemRemark)}<div class="cm">Comment<i></i></div></div>`;
   }).join('');
 
-  const html = `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <title>Dispatched Goods - ${t.transfer_id}</title>
-        <style>
-          @page {
-            size: 80mm auto;
-            margin: 0;
-          }
-          * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            -webkit-print-color-adjust: exact !important;
-            print-color-adjust: exact !important;
-          }
-          html {
-            margin: 0;
-            padding: 0;
-            background: #fff;
-          }
-          body {
-            width: 100%;
-            max-width: 72mm;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            font-size: 11px;
-            color: #000;
-            background: #fff;
-            margin: 0;
-            padding: 2px 20px 2px 4px;
-            line-height: 1.25;
-            text-rendering: geometricPrecision;
-            overflow-x: hidden;
-            word-break: break-word;
-          }
-          .header {
-            text-align: center;
-            border-bottom: 1.5px dashed #000;
-            padding-bottom: 4px;
-            margin-bottom: 4px;
-          }
-          .header .header-brand {
-            margin: 0 0 2px;
-            font-size: 14px;
-            text-transform: uppercase;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            color: #000;
-          }
-          .header .header-title {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 500;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            color: #000;
-          }
-          .header .header-id {
-            margin: 1px 0;
-            font-size: 11.5px;
-            font-weight: 700;
-            color: #000;
-          }
-          .header .header-demand {
-            margin: 1px 0;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            color: #000;
-          }
-          .header .header-route {
-            margin: 1px 0 2px;
-            font-size: 12px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.3px;
-            word-break: break-word;
-            color: #000;
-          }
-          .meta-table {
-            width: 100%;
-            table-layout: fixed;
-            font-size: 10.5px;
-            margin-bottom: 4px;
-            border-collapse: collapse;
-          }
-          .meta-table td {
-            padding: 1px 0;
-            word-break: break-word;
-            color: #000;
-          }
-          .items-table {
-            width: 100%;
-            table-layout: fixed;
-            border-collapse: collapse;
-            font-size: 10.5px;
-            margin: 4px 0;
-          }
-          .items-table th {
-            border-bottom: 1.5px solid #000;
-            border-top: 1.5px solid #000;
-            padding: 3px 2px;
-            font-weight: 700;
-            font-size: 10.5px;
-            color: #000;
-          }
-          .footer {
-            margin-top: 5px;
-            border-top: 1px dashed #000;
-            padding-top: 3px;
-            padding-bottom: 0;
-            margin-bottom: 0;
-            font-size: 10px;
-            text-align: center;
-            color: #000;
-          }
-          .sign-area {
-            display: flex;
-            justify-content: space-between;
-            margin-top: 8px;
-            padding-top: 2px;
-          }
-          .sign-box {
-            border-top: 1px solid #000;
-            width: 44%;
-            text-align: center;
-            font-size: 9px;
-            padding-top: 2px;
-            font-weight: normal;
-            color: #000;
-          }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div class="header-brand">AL RAWAQ RESTAURANT</div>
-          <div class="header-title">INTERNAL BRANCH TRANSFER</div>
-          <div class="header-id">ID: ${t.transfer_id}</div>
-          <div class="header-demand">DEMAND FROM: ${(t.from_branch || '').toUpperCase()}</div>
-          <div class="header-route">${(t.from_branch || 'BRANCH 1').toUpperCase()} → TO → ${(t.to_branch || 'BRANCH 2').toUpperCase()}</div>
-        </div>
+  const dispatchInfo = [
+    t.dispatched_at ? `Dispatched: <b>${escSlip(slipDateTime(t.dispatched_at))}</b>` : '',
+    t.dispatched_by_name ? `Disp by: <b>${escSlip(t.dispatched_by_name)}</b>` : '',
+    t.handover_to_name ? `Driver / Rep: <b>${escSlip(t.handover_to_name)}</b>` : ''
+  ].filter(Boolean).join(' &nbsp;·&nbsp; ');
 
-        <table class="meta-table">
-          <tr>
-            <td style="width: 50%;"><strong>Day:</strong> ${t.delivery_day || 'Today'}</td>
-            <td style="width: 50%; text-align: right;"><strong>Status:</strong> ${t.status}</td>
-          </tr>
-          <tr>
-            <td style="width: 50%;"><strong>Dispatched:</strong> ${t.dispatched_at ? new Date(t.dispatched_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recently'}</td>
-            <td style="width: 50%; text-align: right;"><strong>Disp By:</strong> ${t.dispatched_by_name || 'Kitchen Staff'}</td>
-          </tr>
-          ${t.handover_to_name ? `<tr><td colspan="2"><strong>Driver / Rep:</strong> ${t.handover_to_name}</td></tr>` : ''}
-        </table>
-
-        <table class="items-table">
-          <thead>
-            <tr>
-              <th style="width: 44%; text-align: left;">Dish</th>
-              <th style="width: 16%; text-align: center;">Unit</th>
-              <th style="width: 20%; text-align: center;">Dispatched</th>
-              <th style="width: 20%; text-align: right;">Received</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itemsHtml || '<tr><td colspan="4" style="text-align: center; padding: 10px;">No dispatched items</td></tr>'}
-          </tbody>
-        </table>
-
-        <div class="sign-area">
-          <div class="sign-box">Handover Sign</div>
-          <div class="sign-box">Receiver Sign</div>
-        </div>
-
-        <div class="footer">
-          <p style="margin: 0; font-weight: normal; color: #000;">Dispatched Shipment Verification</p>
-          <p style="margin: 2px 0 0; font-size: 11px; font-weight: normal; color: #000;">Printed: ${new Date().toLocaleString()}</p>
-        </div>
-
-        <script>
-          window.onload = function() {
-            if (window.self === window.top) {
-              window.print();
-              setTimeout(function() { window.close(); }, 800);
-            }
-          };
-        </script>
-      </body>
-    </html>
-  `;
-  printHtmlContent(html);
+  const body = `
+    ${slipHeader(t, '', '')}
+    ${dispatchInfo ? `<div class="meta2">${dispatchInfo}</div>` : ''}
+    <div class="hd"><span>DISH</span><span>UNIT &nbsp; REQ</span></div>
+    ${itemsHtml || '<div class="empty">No dispatched items</div>'}
+    <div class="tot"><span>TOTAL DISHES</span><span>${dispatchedItems.length}</span></div>
+    <div class="gc">General comments<i></i><i></i></div>
+    <div class="sig"><div>Received at (time)</div><div>Receiver</div></div>
+    ${slipFooter()}`;
+  printHtmlContent(slipDocument(`Receiving Slip - ${t.transfer_id}`, body));
 }
 
 function BranchBadge({ branch, isExternal = false }) {

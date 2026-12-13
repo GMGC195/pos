@@ -7,6 +7,7 @@
  * and the preview always matches the printed slip.
  *
  *  - khataDeduction      : actual salary-period Khata transaction, falling back to payroll record
+ *                          (negative = Khata credit added to the salary)
  *  - previousCarryForward: previous month's remaining balance brought into this period
  *  - remainingPayable    : net_salary - total paid (still owed to the employee)
  *  - currentCarryForward : carried_forward_to_next / carry_forward_amount (signed)
@@ -157,9 +158,12 @@ export function buildAttendanceSummaryHtml({
 export function getSalarySlipExtras({ slip = {}, netSalary = 0, totalPaid = 0 }) {
   const transactionKhataDeduction = round2(Math.abs(num(slip.khata_transaction_deduction)));
   const payrollKhataDeduction = round2(Math.max(0, num(slip.khata_deduction)));
-  const khataDeduction = transactionKhataDeduction > 0
-    ? transactionKhataDeduction
-    : payrollKhataDeduction;
+  // A negative khata_deduction is Khata credit (the employee paid more than they took)
+  // that was added to the salary. It is returned as a negative khataDeduction.
+  const khataCredit = round2(Math.max(0, -num(slip.khata_deduction)));
+  const khataDeduction = khataCredit > 0
+    ? -khataCredit
+    : (transactionKhataDeduction > 0 ? transactionKhataDeduction : payrollKhataDeduction);
   const khataCustomerId = pick(slip.khata_customer_id);
   const hasKhataCustomer = !isBlank(khataCustomerId) && String(khataCustomerId) !== '0';
   const hasKhataTransactions = Array.isArray(slip.khata_transactions) && slip.khata_transactions.length > 0;
@@ -174,7 +178,7 @@ export function getSalarySlipExtras({ slip = {}, netSalary = 0, totalPaid = 0 })
     hasKhataCustomer ||
     hasKhataTransactions ||
     transactionKhataDeduction > 0 ||
-    (!hasRegistrationFlag && payrollKhataDeduction > 0);
+    (!hasRegistrationFlag && (payrollKhataDeduction > 0 || khataCredit > 0));
 
   // Previous month's remaining balance carried into this period.
   const previousCarryForward = round2(num(slip.last_month_balance));
@@ -211,7 +215,9 @@ export function buildKhataDetailsHtml(extras, currency = 'SAR') {
   if (!extras || !extras.isKhataLinked) return '';
   return `
     <div class="row-title">KHATA ACCOUNT DETAILS</div>
-    ${htmlRow('Total Khata Deduction:', `-${formatSar(extras.khataDeduction, currency)}`)}
+    ${extras.khataDeduction < 0
+      ? htmlRow('Khata Credit (added to salary):', `+${formatSar(-extras.khataDeduction, currency)}`)
+      : htmlRow('Total Khata Deduction:', `-${formatSar(extras.khataDeduction, currency)}`)}
   `;
 }
 

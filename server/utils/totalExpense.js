@@ -68,7 +68,7 @@ const monthOf = (value) => {
  * @param {number} [p.fallbackBankPaid]
  * @param {number} p.kafalat                   effective Kafalat deduction for the month (frozen once Paid)
  * @param {number} p.internet                  effective Internet deduction for the month (frozen once Paid)
- * @param {number} p.khataDeduction            Khata deducted from this month's salary
+ * @param {number} p.khataDeduction            Khata deducted from this month's salary (negative = credit added)
  * @param {object} p.dynamicAdjustments        { [columnLabel]: value } effective spreadsheet columns
  * @param {Array}  p.adjustmentTypes           payroll_adjustment_types rows ({ label, action })
  * @param {Array}  p.recurringAdjustments      recurring adjustments active in this month
@@ -100,7 +100,10 @@ function computeTotalExpense(p) {
   // B/C/G. Withheld from salary but spent on the employee.
   const kafalat = Math.max(0, num(p.kafalat));
   const internet = Math.max(0, num(p.internet));
-  const khata = Math.max(0, num(p.khataDeduction));
+  // Khata is signed: a deduction (food taken on Khata) is a cost on top of the salary paid;
+  // a negative value is Khata credit (extra cash the employee had paid in) returned through
+  // the salary, so it is already inside salaryPaid and must be taken back out.
+  const khata = num(p.khataDeduction);
 
   let otherDeductions = 0;
   let additionsInSalary = 0;
