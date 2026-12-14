@@ -19,7 +19,8 @@ import { useAuth } from '../contexts/AuthContext'
 import { usePOS } from '../contexts/POSContext'
 import {
   MENU_BRANCH_OPTIONS, DEFAULT_MENU_BRANCHES, INTERNAL_BRANCH,
-  parseItemBranches, menuBranchShort, sortMenuBranches,
+  menuBranchShort, sortMenuBranches, itemBranchSelection, selectionToStored,
+  isVisibleInMenuBranch,
 } from '../utils/menuBranches'
 
 const SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'REGULAR', 'HALF', 'FULL', 'HALF KG', '1 KG']
@@ -84,8 +85,7 @@ export default function Inventory() {
       (item.category_name && item.category_name.toLowerCase().includes(search.toLowerCase())) ||
       (item.short_code && item.short_code.toLowerCase().includes(search.toLowerCase()));
 
-    const branches = parseItemBranches(item.available_branches);
-    const matchesBranch = branchFilter === 'All' || branches.includes(branchFilter);
+    const matchesBranch = branchFilter === 'All' || isVisibleInMenuBranch(item, branchFilter);
     return matchesCategory && matchesSearch && matchesBranch;
   });
 
@@ -107,7 +107,7 @@ export default function Inventory() {
           }).join(', ');
         }
         
-        const branches = sortMenuBranches(parseItemBranches(item.available_branches)).map(menuBranchShort);
+        const branches = itemBranchSelection(item).map(menuBranchShort);
 
         return {
           'Short Code': item.short_code || '',
@@ -150,9 +150,9 @@ export default function Inventory() {
       size_options: item.size_options || [],
       status: item.status,
       short_code: item.short_code || '',
-      available_branches: sortMenuBranches(parseItemBranches(item.available_branches)),
+      available_branches: itemBranchSelection(item),
       _id: item.id,
-      _originalBranches: sortMenuBranches(parseItemBranches(item.available_branches)),
+      _originalBranches: itemBranchSelection(item),
     })
     setImgPreview(item.image_url || '')
     setModal('edit')
@@ -210,7 +210,7 @@ export default function Inventory() {
         status: form.status,
         short_code: form.short_code,
       }
-      if (isAdmin && branchesChanged) payload.available_branches = chosenBranches
+      if (isAdmin && branchesChanged) payload.available_branches = selectionToStored(chosenBranches)
       if (modal === 'add') {
         const addRes = await axios.post('/api/items', payload)
         // Optimistic append to items list quickly to prevent flashing empty
@@ -311,15 +311,21 @@ export default function Inventory() {
 
   const toggleBranch = async (item, branchName) => {
     try {
-      const branches = parseItemBranches(item.available_branches);
-      const newBranches = branches.includes(branchName)
-        ? branches.filter(b => b !== branchName)
-        : sortMenuBranches([...branches, branchName]);
-      
+      const selection = itemBranchSelection(item);
+      const nextSelection = selection.includes(branchName)
+        ? selection.filter(b => b !== branchName)
+        : sortMenuBranches([...selection, branchName]);
+      if (nextSelection.length === 0) {
+        toast.error('Keep at least one branch selected: R1, R2, R3 or INB');
+        return;
+      }
+      const newBranches = selectionToStored(nextSelection);
+
       // Optimistic update
       setItems(prev => prev.map(i => i.id === item.id ? { ...i, available_branches: newBranches } : i));
-      
-      await axios.patch(`/api/items/${item.id}/branches`, { available_branches: newBranches });
+
+      const res = await axios.patch(`/api/items/${item.id}/branches`, { available_branches: newBranches });
+      if (res?.data?.id) setItems(prev => prev.map(i => i.id === item.id ? { ...i, available_branches: res.data.available_branches } : i));
     } catch (err) {
       toast.error('Failed to update branch availability');
       loadData(true);
@@ -452,7 +458,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={parseItemBranches(item.available_branches).includes('Branch 1')}
+                              checked={itemBranchSelection(item).includes('Branch 1')}
                               onChange={() => toggleBranch(item, 'Branch 1')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 1"
@@ -465,7 +471,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={parseItemBranches(item.available_branches).includes('Branch 2')}
+                              checked={itemBranchSelection(item).includes('Branch 2')}
                               onChange={() => toggleBranch(item, 'Branch 2')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 2"
@@ -478,7 +484,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={parseItemBranches(item.available_branches).includes('Branch 3')}
+                              checked={itemBranchSelection(item).includes('Branch 3')}
                               onChange={() => toggleBranch(item, 'Branch 3')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 3"
@@ -491,7 +497,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input
                               type="checkbox"
-                              checked={parseItemBranches(item.available_branches).includes(INTERNAL_BRANCH)}
+                              checked={itemBranchSelection(item).includes(INTERNAL_BRANCH)}
                               onChange={() => toggleBranch(item, INTERNAL_BRANCH)}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Internal Branch (INB)"
@@ -670,9 +676,7 @@ export default function Inventory() {
                   })}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {modal === 'edit' && (form._originalBranches || []).length === 0 && (form.available_branches || []).length === 0
-                    ? 'No branch set: shown in R1, R2 and R3 (not in INB). Select branches to restrict it.'
-                    : 'R1-R3 = restaurants, INB = Internal Branch. The item appears only where selected.'}
+                  R1-R3 = restaurants, INB = Internal Branch. The item appears only where selected; INB is on by default.
                 </div>
               </div>
             )}

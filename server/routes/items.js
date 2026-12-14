@@ -4,12 +4,17 @@ const pool = require('../db');
 const { authenticateToken, blockSalaryPayOperator } = require('../middleware/auth');
 router.use(blockSalaryPayOperator);
 
-// Menu item visibility targets. 'Internal Branch' (short label INB) is an
-// independent option like R1/R2/R3: an item is visible there only when it is
-// explicitly assigned.
+// Menu item visibility (items.available_branches, a JSONB array).
+// R1/R2/R3 are stored as 'Branch 1'..'Branch 3' (an empty list = all three).
+// INB (Internal Branch) is ON by default for every item: it is OFF only when
+// the list contains the INB_OFF marker. 'Internal Branch' is stored when INB is
+// switched on explicitly, so an INB-only item still has a non-empty list.
+// This needs no schema or data migration: existing items have no marker, so
+// they are all visible in INB, and their R1/R2/R3 values are untouched.
 const INTERNAL_BRANCH = 'Internal Branch';
-const MENU_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3', INTERNAL_BRANCH];
-const DEFAULT_MENU_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
+const INB_OFF = '!Internal Branch';
+const R_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
+const DEFAULT_MENU_BRANCHES = [...R_BRANCHES, INTERNAL_BRANCH];
 
 function normalizeBranch(b) {
   if (!b) return null;
@@ -21,21 +26,50 @@ function normalizeBranch(b) {
   return String(b).trim();
 }
 
-// Returns a clean, de-duplicated list of valid visibility values, or null when
-// the input is not an array or contains an unknown branch.
+function storedList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try { const v = JSON.parse(value); return Array.isArray(v) ? v : []; } catch { return []; }
+  }
+  return [];
+}
+
+function isInbOn(stored) {
+  return !storedList(stored).includes(INB_OFF);
+}
+
+// Parses a visibility selection sent by a client.
+// Returns { r: [R branches], inb: true | false | undefined } (undefined = INB
+// not mentioned, keep the current state), or null when the input is invalid.
 function parseMenuBranches(value) {
   let list = value;
   if (typeof list === 'string') {
     try { list = JSON.parse(list); } catch { return null; }
   }
   if (!Array.isArray(list)) return null;
-  const out = [];
+  const r = [];
+  let inb;
   for (const raw of list) {
+    if (raw === INB_OFF) {
+      if (inb === true) return null;
+      inb = false;
+      continue;
+    }
     const b = normalizeBranch(raw);
-    if (!MENU_BRANCHES.includes(b)) return null;
-    if (!out.includes(b)) out.push(b);
+    if (b === INTERNAL_BRANCH) {
+      if (inb === false) return null;
+      inb = true;
+    } else if (R_BRANCHES.includes(b)) {
+      if (!r.includes(b)) r.push(b);
+    } else {
+      return null;
+    }
   }
-  return MENU_BRANCHES.filter(b => out.includes(b));
+  return { r: R_BRANCHES.filter(b => r.includes(b)), inb };
+}
+
+function buildStoredBranches(r, inbOn) {
+  return [...r, inbOn ? INTERNAL_BRANCH : INB_OFF];
 }
 
 function isAdminOrDeveloper(user) {
@@ -88,8 +122,10 @@ router.get('/', authenticateToken, async (req, res) => {
     if (targetBranch) {
       params.push(`%"${targetBranch}"%`);
       if (targetBranch === INTERNAL_BRANCH) {
-        // INB is opt-in: items with no explicit branch list are not shown there.
-        query += ` AND i.available_branches::text LIKE $${params.length}`;
+        // INB is on unless the item carries the INB_OFF marker.
+        params.pop();
+        params.push(INB_OFF);
+        query += ` AND (i.available_branches IS NULL OR jsonb_typeof(i.available_branches) <> 'array' OR NOT (i.available_branches ? $${params.length}))`;
       } else {
         query += ` AND (i.available_branches IS NULL OR i.available_branches::text = '[]' OR i.available_branches::text = 'null' OR i.available_branches::text LIKE $${params.length})`;
       }
@@ -138,14 +174,16 @@ router.post('/', authenticateToken, async (req, res) => {
 
   const userRole = req.user.role?.trim().toLowerCase();
   const isRestrictedRole = ['order taker', 'operator', 'cashier'].includes(userRole) && req.user.branch;
+  // New items: R1, R2, R3 and INB selected by default.
   let available_branches = [...DEFAULT_MENU_BRANCHES];
   if (isRestrictedRole) {
-    available_branches = [req.user.branch];
+    available_branches = [req.user.branch, INTERNAL_BRANCH];
   } else if (req.body.available_branches !== undefined && isAdminOrDeveloper(req.user)) {
     const chosen = parseMenuBranches(req.body.available_branches);
     if (!chosen) return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
-    if (chosen.length === 0) return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
-    available_branches = chosen;
+    const inbOn = chosen.inb !== false;
+    if (chosen.r.length === 0 && !inbOn) return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
+    available_branches = buildStoredBranches(chosen.r, inbOn);
   }
 
   const client = await pool.connect();
@@ -192,19 +230,22 @@ router.put('/:id', authenticateToken, async (req, res) => {
 
     const isRestrictedRole = ['order taker', 'operator', 'cashier'].includes(req.user.role?.trim().toLowerCase());
     const userBranch = req.user.branch;
-    let availableBranches = currentItem.available_branches || [];
+    let availableBranches = storedList(currentItem.available_branches);
+    // Only restaurant branches count here; the INB setting stays on the original.
+    const restaurantBranches = availableBranches.filter(b => b !== INTERNAL_BRANCH && b !== INB_OFF);
 
     // If it's a restricted user and the item is shared with other branches
-    if (isRestrictedRole && availableBranches.length > 1 && availableBranches.includes(userBranch)) {
+    if (isRestrictedRole && restaurantBranches.length > 1 && restaurantBranches.includes(userBranch)) {
       // Remove this branch from the original item
       const newOriginalBranches = availableBranches.filter(b => b !== userBranch);
       await client.query('UPDATE items SET available_branches = $1 WHERE id = $2', [JSON.stringify(newOriginalBranches), req.params.id]);
 
-      // Create a new item for this branch with the updated details
+      // Create a new item for this branch with the updated details. The copy is
+      // branch-specific, so it is kept out of INB (the original stays there).
       const createResult = await client.query(
         `INSERT INTO items (category_id, name, price, image_url, size_options, status, available_branches, short_code)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-        [category_id, name, price, image_url || '', size_options || [], status || 'Active', JSON.stringify([userBranch]), short_code || '']
+        [category_id, name, price, image_url || '', size_options || [], status || 'Active', JSON.stringify([userBranch, INB_OFF]), short_code || '']
       );
       
       const newItem = createResult.rows[0];
@@ -235,11 +276,12 @@ router.put('/:id', authenticateToken, async (req, res) => {
           await client.query('ROLLBACK');
           return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
         }
-        if (chosen.length === 0) {
+        const inbOn = chosen.inb === undefined ? isInbOn(currentItem.available_branches) : chosen.inb;
+        if (chosen.r.length === 0 && !inbOn) {
           await client.query('ROLLBACK');
           return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
         }
-        branchesJson = JSON.stringify(chosen);
+        branchesJson = JSON.stringify(buildStoredBranches(chosen.r, inbOn));
       }
       const result = await client.query(
         `UPDATE items SET category_id=$1, name=$2, price=$3, image_url=$4, size_options=$5, status=$6, short_code=$7,
@@ -267,14 +309,20 @@ router.put('/:id', authenticateToken, async (req, res) => {
 
 // PATCH update available branches
 router.patch('/:id/branches', authenticateToken, async (req, res) => {
-  const available_branches = parseMenuBranches(req.body.available_branches);
-  if (!available_branches) {
+  const chosen = parseMenuBranches(req.body.available_branches);
+  if (!chosen) {
     return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
   }
   try {
+    const cur = await pool.query('SELECT available_branches FROM items WHERE id = $1', [req.params.id]);
+    if (cur.rows.length === 0) return res.status(404).json({ error: 'Item not found' });
+    const inbOn = chosen.inb === undefined ? isInbOn(cur.rows[0].available_branches) : chosen.inb;
+    if (chosen.r.length === 0 && !inbOn) {
+      return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
+    }
     const result = await pool.query(
       'UPDATE items SET available_branches = $1 WHERE id = $2 RETURNING *',
-      [JSON.stringify(available_branches), req.params.id]
+      [JSON.stringify(buildStoredBranches(chosen.r, inbOn)), req.params.id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Item not found' });
     res.json(result.rows[0]);

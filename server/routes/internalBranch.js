@@ -385,9 +385,10 @@ router.delete('/handover-users/:id', authenticateToken, async (req, res) => {
   }
 });
 
-// Only menu items explicitly assigned to the Internal Branch (INB) are offered
-// here; items visible only in R1/R2/R3 (or with no branch list) are excluded.
-const INB_VISIBLE_SQL = `i.available_branches IS NOT NULL AND jsonb_typeof(i.available_branches::jsonb) = 'array' AND i.available_branches::jsonb ? 'Internal Branch'`;
+// Menu items visible in the Internal Branch (INB). INB is on by default; an
+// item is excluded only when INB was switched off for it (the
+// '!Internal Branch' marker in available_branches, see routes/items.js).
+const INB_VISIBLE_SQL = `NOT (i.available_branches IS NOT NULL AND jsonb_typeof(i.available_branches::jsonb) = 'array' AND i.available_branches::jsonb ? '!Internal Branch')`;
 
 // GET /api/internal-branch/dishes - Centralized menu dishes with smart popularity ranking (fail-safe)
 router.get('/dishes', authenticateToken, async (req, res) => {
@@ -397,6 +398,16 @@ router.get('/dishes', authenticateToken, async (req, res) => {
     // 1. Try popularity-enriched query
     try {
       let query = `
+        WITH pop_groups AS MATERIALIZED (
+          SELECT
+            COALESCE(ti.item_id, 0) as item_id,
+            LOWER(TRIM(ti.dish_name)) as dish_name_clean,
+            COUNT(*)::int as request_count,
+            SUM(COALESCE(ti.requested_qty, 1))::float as total_requested_qty
+          FROM internal_branch_transfer_items ti
+          WHERE ti.dish_name IS NOT NULL AND TRIM(ti.dish_name) != ''
+          GROUP BY ti.item_id, LOWER(TRIM(ti.dish_name))
+        )
         SELECT 
           i.id, 
           i.name, 
@@ -412,16 +423,15 @@ router.get('/dishes', authenticateToken, async (req, res) => {
           COALESCE(pop.request_count, 0) as request_count,
           COALESCE(pop.total_requested_qty, 0) as total_requested_qty
         FROM items i 
-        LEFT JOIN (
-          SELECT 
-            COALESCE(ti.item_id, 0) as item_id,
-            LOWER(TRIM(ti.dish_name)) as dish_name_clean,
-            COUNT(*)::int as request_count,
-            SUM(COALESCE(ti.requested_qty, 1))::float as total_requested_qty
-          FROM internal_branch_transfer_items ti
-          WHERE ti.dish_name IS NOT NULL AND TRIM(ti.dish_name) != ''
-          GROUP BY ti.item_id, LOWER(TRIM(ti.dish_name))
-        ) pop ON (i.id = pop.item_id OR LOWER(TRIM(i.name)) = pop.dish_name_clean)
+        -- One popularity row per item: requests matched by id or by name are
+        -- summed, so an item never appears twice in the list.
+        LEFT JOIN LATERAL (
+          SELECT
+            SUM(g.request_count)::int as request_count,
+            SUM(g.total_requested_qty)::float as total_requested_qty
+          FROM pop_groups g
+          WHERE i.id = g.item_id OR LOWER(TRIM(i.name)) = g.dish_name_clean
+        ) pop ON TRUE
         WHERE i.name IS NOT NULL AND TRIM(i.name) != ''
           AND ${INB_VISIBLE_SQL}
       `;
