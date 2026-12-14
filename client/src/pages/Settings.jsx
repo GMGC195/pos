@@ -110,6 +110,10 @@ export default function Settings() {
   ]
   const [newEmailInput, setNewEmailInput] = useState('')
   const [emailInputError, setEmailInputError] = useState('')
+  // Inline edit of an existing report recipient
+  const [editingEmailIdx, setEditingEmailIdx] = useState(null)
+  const [editingEmailValue, setEditingEmailValue] = useState('')
+  const [editingEmailError, setEditingEmailError] = useState('')
   const [savingSettings, setSavingSettings] = useState(false)
   const shiftDropdownRef = useRef(null)
   const branchDropdownRef = useRef(null)
@@ -415,31 +419,54 @@ export default function Settings() {
     }
   }
 
-  const handleAddEmail = (e) => {
+  const REPORT_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+  // Returns an error message, or '' when the address can be used.
+  const validateRecipientEmail = (email, ignoreIdx = null) => {
+    if (!email) return 'Please enter an email address'
+    if (!REPORT_EMAIL_RE.test(email)) return 'Please enter a valid email address (e.g. name@domain.com)'
+    if (reportEmails.some((existing, idx) => idx !== ignoreIdx && existing.toLowerCase() === email)) {
+      return 'This email is already in the recipient list'
+    }
+    return ''
+  }
+
+  const handleAddEmail = async (e) => {
     if (e) e.preventDefault()
     const email = newEmailInput.trim().toLowerCase()
-    setEmailInputError('')
+    const error = validateRecipientEmail(email)
+    setEmailInputError(error)
+    if (error) return
 
-    if (!email) {
-      setEmailInputError('Please enter an email address')
+    const saved = await saveReportEmails([...reportEmails, email], `${email} added to report recipients`)
+    if (saved) setNewEmailInput('')
+  }
+
+  const startEditEmail = (idx) => {
+    setEditingEmailIdx(idx)
+    setEditingEmailValue(reportEmails[idx] || '')
+    setEditingEmailError('')
+  }
+
+  const cancelEditEmail = () => {
+    setEditingEmailIdx(null)
+    setEditingEmailValue('')
+    setEditingEmailError('')
+  }
+
+  const handleSaveEditedEmail = async (idx) => {
+    const email = editingEmailValue.trim().toLowerCase()
+    if (email === reportEmails[idx]) {
+      cancelEditEmail()
       return
     }
+    const error = validateRecipientEmail(email, idx)
+    setEditingEmailError(error)
+    if (error) return
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-    if (!emailRegex.test(email)) {
-      setEmailInputError('Please enter a valid email address (e.g. name@domain.com)')
-      return
-    }
-
-    if (reportEmails.some(e => e.toLowerCase() === email)) {
-      setEmailInputError('This email is already in the recipient list')
-      return
-    }
-
-    const updated = [...reportEmails, email]
-    setReportEmails(updated)
-    setNewEmailInput('')
-    saveReportEmails(updated)
+    const updated = reportEmails.map((existing, i) => (i === idx ? email : existing))
+    const saved = await saveReportEmails(updated, `Recipient updated to ${email}`)
+    if (saved) cancelEditEmail()
   }
 
   const handleRemoveEmail = (indexToRemove) => {
@@ -447,23 +474,26 @@ export default function Settings() {
       toast.error('At least one recipient email is required')
       return
     }
+    const removed = reportEmails[indexToRemove]
     const updated = reportEmails.filter((_, idx) => idx !== indexToRemove)
-    setReportEmails(updated)
-    saveReportEmails(updated)
+    if (editingEmailIdx !== null) cancelEditEmail()
+    saveReportEmails(updated, `${removed} removed from report recipients`)
   }
 
-  const saveReportEmails = async (emailsList) => {
+  // Saves only the recipient list (printer and inventory settings are left alone) and shows the
+  // list the server actually stored. Returns true on success; on failure the list is unchanged.
+  const saveReportEmails = async (emailsList, successMessage = 'Recipient emails updated successfully') => {
     setSavingSettings(true)
     try {
-      await api.put('/api/settings', { 
-        auto_print_enabled: autoPrintEnabled, 
-        printer_ip: printerIp, 
-        low_stock_behavior: lowStockBehavior,
-        report_emails: emailsList 
-      })
-      toast.success('Recipient emails updated successfully')
+      const res = await api.put('/api/settings', { report_emails: emailsList })
+      const stored = res.data?.report_emails
+      setReportEmails(Array.isArray(stored) && stored.length > 0 ? stored : emailsList)
+      toast.success(successMessage)
+      return true
     } catch (err) {
-      toast.error('Failed to update recipient emails')
+      const reason = err?.response?.data?.error || err?.message || 'Unknown error'
+      toast.error(`Could not save recipients: ${reason}`)
+      return false
     } finally {
       setSavingSettings(false)
     }
@@ -1372,6 +1402,37 @@ export default function Settings() {
                           }}>
                             <Mail size={18} />
                           </div>
+                          {editingEmailIdx === idx ? (
+                            <form
+                              onSubmit={(e) => { e.preventDefault(); handleSaveEditedEmail(idx) }}
+                              style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                <input
+                                  type="email"
+                                  autoFocus
+                                  value={editingEmailValue}
+                                  onChange={(e) => {
+                                    setEditingEmailValue(e.target.value)
+                                    if (editingEmailError) setEditingEmailError('')
+                                  }}
+                                  onKeyDown={(e) => { if (e.key === 'Escape') cancelEditEmail() }}
+                                  style={{ padding: '6px 10px', fontSize: '14px', borderRadius: '8px', border: '1px solid var(--surface-2)', minWidth: '220px' }}
+                                />
+                                <button type="submit" title="Save" disabled={savingSettings}
+                                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '32px', height: '32px', borderRadius: '8px', background: 'var(--primary, #e31837)', border: 'none', color: '#fff', cursor: 'pointer' }}>
+                                  <Check size={16} />
+                                </button>
+                                <button type="button" title="Cancel" onClick={cancelEditEmail} disabled={savingSettings}
+                                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '32px', height: '32px', borderRadius: '8px', background: 'transparent', border: '1px solid var(--surface-2)', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                                  <X size={16} />
+                                </button>
+                              </div>
+                              {editingEmailError && (
+                                <span style={{ color: 'var(--red, #e31837)', fontSize: '12px', fontWeight: 500 }}>{editingEmailError}</span>
+                              )}
+                            </form>
+                          ) : (
                           <div>
                             <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)' }}>
                               {email}
@@ -1380,6 +1441,7 @@ export default function Settings() {
                               Receives Shift & Daily Reports
                             </div>
                           </div>
+                          )}
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -1393,6 +1455,29 @@ export default function Settings() {
                           }}>
                             Active
                           </span>
+                          {editingEmailIdx !== idx && (
+                            <button
+                              type="button"
+                              title="Edit recipient"
+                              onClick={() => startEditEmail(idx)}
+                              disabled={savingSettings}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                width: '32px',
+                                height: '32px',
+                                borderRadius: '8px',
+                                background: 'transparent',
+                                border: '1px solid var(--surface-2)',
+                                color: 'var(--text-secondary)',
+                                cursor: 'pointer',
+                                transition: 'all 0.2s'
+                              }}
+                            >
+                              <Pencil size={15} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             title="Remove recipient"

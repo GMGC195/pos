@@ -136,6 +136,7 @@ const runWithStartupRetry = async (fn, maxRetries = 3) => {
     `);
     await pool.query('ALTER TABLE settings ADD COLUMN IF NOT EXISTS low_stock_behavior VARCHAR(50) DEFAULT \'block\'');
     await pool.query('ALTER TABLE settings ADD COLUMN IF NOT EXISTS report_emails JSONB DEFAULT \'["mr.caffee25@gmail.com"]\'::jsonb');
+    await pool.query("ALTER TABLE settings ADD COLUMN IF NOT EXISTS smtp_config JSONB DEFAULT '{}'::jsonb");
     
     // Create cashier_shifts table for explicit shift tracking
     await pool.query(`

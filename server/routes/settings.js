@@ -46,9 +46,42 @@ router.get('/', authenticateToken, async (req, res) => {
   }
 });
 
-// PUT /api/settings - Update POS settings
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Normalises the submitted recipient list. Returns { emails } or { error }.
+function parseReportEmails(input) {
+  let list;
+  if (Array.isArray(input)) list = input;
+  else if (typeof input === 'string') list = input.split(',');
+  else return { error: 'report_emails must be a list of email addresses.' };
+
+  const emails = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') return { error: 'Each recipient must be an email address.' };
+    const email = raw.trim().toLowerCase();
+    if (!email) continue;
+    if (!EMAIL_RE.test(email)) return { error: `"${raw.trim()}" is not a valid email address.` };
+    if (!emails.includes(email)) emails.push(email);
+  }
+  if (emails.length === 0) return { error: 'At least one recipient email is required.' };
+  return { emails };
+}
+
+// smtp_config used to be created only by the one-off migration.js script; databases set up
+// without it had no such column, and every settings save failed. Make sure it exists.
+let smtpColumnReady = null;
+function ensureSmtpConfigColumn() {
+  if (!smtpColumnReady) {
+    smtpColumnReady = pool
+      .query("ALTER TABLE settings ADD COLUMN IF NOT EXISTS smtp_config JSONB DEFAULT '{}'::jsonb")
+      .catch(err => { smtpColumnReady = null; throw err; });
+  }
+  return smtpColumnReady;
+}
+
+// PUT /api/settings - Update POS settings. Only the fields sent are changed.
 router.put('/', authenticateToken, async (req, res) => {
-  const { auto_print_enabled, printer_ip, low_stock_behavior, report_emails, smtp_config } = req.body;
+  const { auto_print_enabled, printer_ip, low_stock_behavior, report_emails, smtp_config } = req.body || {};
   const userRole = (req.user?.role || '').trim().toLowerCase();
   const isAdminRole = userRole === 'admin' || userRole === 'developer';
 
@@ -57,52 +90,55 @@ router.put('/', authenticateToken, async (req, res) => {
     return res.status(403).json({ error: 'Admin access required to modify global inventory or report email settings' });
   }
 
-  try {
-    const check = await pool.query('SELECT * FROM settings ORDER BY id ASC LIMIT 1');
-    let result;
-    
-    // Format report_emails if provided
-    let emailsToSave = undefined;
-    if (report_emails !== undefined) {
-      if (Array.isArray(report_emails)) {
-        emailsToSave = JSON.stringify(
-          report_emails.map(e => (typeof e === 'string' ? e.trim().toLowerCase() : '')).filter(Boolean)
-        );
-      } else if (typeof report_emails === 'string') {
-        emailsToSave = JSON.stringify(
-          report_emails.split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
-        );
-      }
-    }
+  const fields = {};
+  if (auto_print_enabled !== undefined) fields.auto_print_enabled = !!auto_print_enabled;
+  if (printer_ip !== undefined) fields.printer_ip = printer_ip;
+  if (low_stock_behavior !== undefined) fields.low_stock_behavior = low_stock_behavior;
+  if (report_emails !== undefined) {
+    const parsed = parseReportEmails(report_emails);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    fields.report_emails = JSON.stringify(parsed.emails);
+  }
+  if (smtp_config !== undefined) {
+    fields.smtp_config = typeof smtp_config === 'object' ? JSON.stringify(smtp_config) : smtp_config;
+  }
 
-    const smtpConfigToSave = smtp_config !== undefined 
-      ? (typeof smtp_config === 'object' ? JSON.stringify(smtp_config) : smtp_config)
-      : undefined;
+  try {
+    if (fields.smtp_config !== undefined) await ensureSmtpConfigColumn();
+
+    const check = await pool.query('SELECT id FROM settings ORDER BY id ASC LIMIT 1');
+    const columns = Object.keys(fields);
+    let result;
 
     if (check.rows.length > 0) {
-      const current = check.rows[0];
-      const newAutoPrint = auto_print_enabled !== undefined ? auto_print_enabled : current.auto_print_enabled;
-      const newPrinterIp = printer_ip !== undefined ? printer_ip : current.printer_ip;
-      const newLowStock = low_stock_behavior !== undefined ? low_stock_behavior : (current.low_stock_behavior || 'block');
-      const newReportEmails = emailsToSave !== undefined ? emailsToSave : JSON.stringify(current.report_emails || ['mr.caffee25@gmail.com']);
-      const newSmtpConfig = smtpConfigToSave !== undefined ? smtpConfigToSave : current.smtp_config;
-
-      result = await pool.query(
-        'UPDATE settings SET auto_print_enabled = $1, printer_ip = $2, low_stock_behavior = $3, report_emails = $4, smtp_config = $5 WHERE id = $6 RETURNING *',
-        [newAutoPrint, newPrinterIp, newLowStock, newReportEmails, newSmtpConfig, current.id]
-      );
+      if (columns.length === 0) {
+        result = await pool.query('SELECT * FROM settings WHERE id = $1', [check.rows[0].id]);
+      } else {
+        const sets = columns.map((c, i) => `${c} = $${i + 1}`).join(', ');
+        result = await pool.query(
+          `UPDATE settings SET ${sets} WHERE id = $${columns.length + 1} RETURNING *`,
+          [...columns.map(c => fields[c]), check.rows[0].id]
+        );
+      }
     } else {
-      const finalEmails = emailsToSave || JSON.stringify(['mr.caffee25@gmail.com']);
+      const row = {
+        auto_print_enabled: false,
+        printer_ip: '127.0.0.1',
+        low_stock_behavior: 'block',
+        report_emails: JSON.stringify(['mr.caffee25@gmail.com']),
+        ...fields
+      };
+      const cols = Object.keys(row);
       result = await pool.query(
-        'INSERT INTO settings (auto_print_enabled, printer_ip, low_stock_behavior, report_emails, smtp_config) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-        [auto_print_enabled ?? false, printer_ip || '127.0.0.1', low_stock_behavior || 'block', finalEmails, smtpConfigToSave || null]
+        `INSERT INTO settings (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
+        cols.map(c => row[c])
       );
     }
-    
+
     res.json(result.rows[0]);
   } catch (err) {
     console.error('Error updating settings:', err);
-    res.status(500).json({ error: 'Failed to update settings' });
+    res.status(500).json({ error: `Failed to update settings: ${err.message}` });
   }
 });
 

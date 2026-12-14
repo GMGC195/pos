@@ -12,7 +12,47 @@
 //   - installments of loans given in an earlier month: that loan was counted when it was given
 //   - previous month remaining / carry forward: counted only when it is actually paid
 //
-// Internet deducted from salary is NOT an expense: it is reported under not_added only.
+// Internet deducted from salary is NOT an expense by default: it is reported under not_added only.
+//
+// Expense rules decide which components are counted. The defaults reproduce the rules above
+// (everything counted except Internet). Rules only choose what is added to the total: the
+// salary, Khata, adjustment and Internet records themselves are never changed.
+
+const EXPENSE_COMPONENTS = [
+  { key: 'salary', label: 'Salary Paid' },
+  { key: 'khata', label: 'Khata' },
+  { key: 'kafalat', label: 'Kafalat' },
+  { key: 'adjustments', label: 'Adjustments (deductions)' },
+  { key: 'loans', label: 'Loans Given' },
+  { key: 'advances', label: 'Advances Given' },
+  { key: 'internet', label: 'Internet' }
+];
+
+const DEFAULT_EXPENSE_RULES = Object.freeze({
+  salary: true,
+  khata: true,
+  kafalat: true,
+  adjustments: true,
+  loans: true,
+  advances: true,
+  internet: false
+});
+
+// Fills any missing key from the defaults, so a rule set saved before a component existed
+// keeps working. Accepts an object or its JSON text.
+function normalizeExpenseRules(rules) {
+  let src = rules;
+  if (typeof src === 'string') {
+    try { src = JSON.parse(src); } catch (e) { src = null; }
+  }
+  const out = { ...DEFAULT_EXPENSE_RULES };
+  if (src && typeof src === 'object') {
+    EXPENSE_COMPONENTS.forEach(({ key }) => {
+      if (typeof src[key] === 'boolean') out[key] = src[key];
+    });
+  }
+  return out;
+}
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const num = (v) => {
@@ -73,9 +113,16 @@ const monthOf = (value) => {
  * @param {Array}  p.adjustmentTypes           payroll_adjustment_types rows ({ label, action })
  * @param {Array}  p.recurringAdjustments      recurring adjustments active in this month
  * @param {Array}  p.financialAdjustments      one-time adjustments dated in this month
+ * @param {object} [p.rules]                   expense rules ({ salary, khata, ... }); defaults if omitted
  */
 function computeTotalExpense(p) {
   const month = p.month;
+  const rules = normalizeExpenseRules(p.rules);
+  // Line items behind each component, for the breakdown view.
+  const items = { adjustments: [], loans: [], advances: [], additions: [], recoveries: [] };
+  const addItem = (bucket, label, amount, extra) => {
+    items[bucket].push({ label: String(label || 'Adjustment'), amount: round2(amount), ...(extra || {}) });
+  };
   const baseSalary = num(p.baseSalary);
 
   // A. Salary actually paid, by method.
@@ -122,11 +169,13 @@ function computeTotalExpense(p) {
     const value = num(dynamic[col.label]);
     if (value === 0) return;
     if (col.action === 'Deduct') {
-      if (value > 0) otherDeductions += value;
+      if (value > 0) { otherDeductions += value; addItem('adjustments', col.label, value); }
     } else if (value > 0) {
       additionsInSalary += value;
+      addItem('additions', col.label, value);
     } else {
       otherDeductions += -value; // a 'Both' column entered as a negative is a deduction
+      addItem('adjustments', col.label, -value);
     }
   });
   const dynamicLabels = new Set(adjustmentTypes.map(c => String(c.label || '').toLowerCase()));
@@ -140,12 +189,14 @@ function computeTotalExpense(p) {
       if (isGive(adj)) {
         // An advance added to salary is paid out through the salary payment itself.
         additionsInSalary += value;
+        addItem('additions', adj.custom_label || adj.type || 'Advance', value);
         return;
       }
       if (!isDeduct(adj)) return;
       if (!isRecurring) {
         // One-time "This M. Adv": advance handed over this month, recovered from this month's salary.
         newAdvances += value;
+        addItem('advances', adj.custom_label || adj.type || 'Advance', value);
         return;
       }
       const startMonth = monthOf(adj.start_date) || monthOf(adj.created_at);
@@ -155,11 +206,14 @@ function computeTotalExpense(p) {
         // Loan disbursed this month; its installments are recoveries, never new expense.
         if (adj.principal_amount !== null && adj.principal_amount !== undefined) {
           newLoans += Math.max(0, num(adj.principal_amount));
+          addItem('loans', adj.custom_label || adj.type || 'Loan', Math.max(0, num(adj.principal_amount)));
         } else {
           untrackedLoans += 1; // no total limit recorded: the loan amount is unknown
+          addItem('loans', adj.custom_label || adj.type || 'Loan', 0, { untracked: true });
         }
       } else {
         loanRecoveries += value;
+        addItem('recoveries', adj.custom_label || adj.type || 'Loan installment', value);
       }
       return;
     }
@@ -168,40 +222,86 @@ function computeTotalExpense(p) {
     if (isInternet(label) || isKafalat(label)) return; // already taken from the effective totals
     if (dynamicLabels.has(label)) return;            // already taken from the dynamic columns
 
+    const name = adj.custom_label || adj.type || 'Adjustment';
     if (isBonus(label)) {
-      if (isGive(adj)) additionsInSalary += value; // a deducted bonus only trims an addition
+      // a deducted bonus only trims an addition
+      if (isGive(adj)) { additionsInSalary += value; addItem('additions', name, value); }
       return;
     }
-    if (isDeduct(adj)) otherDeductions += value;
-    else if (isGive(adj)) additionsInSalary += value;
+    if (isDeduct(adj)) {
+      otherDeductions += value;
+      addItem('adjustments', name, value, { recurring: !!isRecurring });
+    } else if (isGive(adj)) {
+      additionsInSalary += value;
+      addItem('additions', name, value);
+    }
   };
 
   (p.recurringAdjustments || []).forEach(adj => classify(adj, true));
   (p.financialAdjustments || []).forEach(adj => classify(adj, false));
 
-  // Internet stays deducted from salary but is not a business expense.
-  const total = salaryPaid + kafalat + khata + otherDeductions + newLoans + newAdvances;
+  const amounts = {
+    salary: salaryPaid,
+    khata,
+    kafalat,
+    adjustments: otherDeductions,
+    loans: newLoans,
+    advances: newAdvances,
+    internet
+  };
+  // Only components switched on by the rules are added. By default Internet stays deducted
+  // from salary but is not a business expense.
+  const total = EXPENSE_COMPONENTS.reduce((sum, { key }) => sum + (rules[key] ? amounts[key] : 0), 0);
+
+  const components = {};
+  const notAdded = {};
+  const put = (included, key, value) => { (included ? components : notAdded)[key] = round2(value); };
+  put(rules.salary, 'salary_paid', salaryPaid);
+  put(rules.salary, 'cash_paid', cashPaid);
+  put(rules.salary, 'bank_paid', bankPaid);
+  put(rules.salary, 'other_paid', otherPaid);
+  put(rules.kafalat, 'kafalat', kafalat);
+  put(rules.khata, 'khata', khata);
+  put(rules.adjustments, 'other_deductions', otherDeductions);
+  put(rules.loans, 'new_loans', newLoans);
+  put(rules.advances, 'new_advances', newAdvances);
+  put(rules.internet, 'internet', internet);
+  // Never added: they are already inside the salary paid or were counted when the loan was given.
+  notAdded.additions_in_salary = round2(additionsInSalary);
+  notAdded.loan_recoveries = round2(loanRecoveries);
+
+  const parts = EXPENSE_COMPONENTS.map(({ key, label }) => ({
+    key,
+    label,
+    amount: round2(amounts[key]),
+    included: !!rules[key],
+    items: key === 'salary'
+      ? [
+          { label: 'Cash', amount: round2(cashPaid) },
+          { label: 'Bank / Card', amount: round2(bankPaid) },
+          ...(otherPaid ? [{ label: 'Other', amount: round2(otherPaid) }] : [])
+        ]
+      : (items[key] || [])
+  }));
 
   return {
     total: round2(total),
-    components: {
-      salary_paid: round2(salaryPaid),
-      cash_paid: round2(cashPaid),
-      bank_paid: round2(bankPaid),
-      other_paid: round2(otherPaid),
-      kafalat: round2(kafalat),
-      khata: round2(khata),
-      other_deductions: round2(otherDeductions),
-      new_loans: round2(newLoans),
-      new_advances: round2(newAdvances)
-    },
-    not_added: {
-      internet: round2(internet),
-      additions_in_salary: round2(additionsInSalary),
-      loan_recoveries: round2(loanRecoveries)
+    rules,
+    parts,
+    components,
+    not_added: notAdded,
+    info: {
+      additions_in_salary: items.additions,
+      loan_recoveries: items.recoveries
     },
     untracked_loans: untrackedLoans
   };
 }
 
-module.exports = { computeTotalExpense, isAdvanceOrLoan };
+module.exports = {
+  computeTotalExpense,
+  isAdvanceOrLoan,
+  EXPENSE_COMPONENTS,
+  DEFAULT_EXPENSE_RULES,
+  normalizeExpenseRules
+};

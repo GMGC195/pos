@@ -21,6 +21,8 @@ import { THERMAL_SLIP_BASE_CSS } from '../utils/thermalPrint'
 import { isSalaryMonthLocked, salaryLockMessage } from '../utils/salaryLock'
 import { BRAND_NAME } from '../branding'
 import SalaryActivityLog from '../components/SalaryActivityLog'
+import ExpenseBreakdownModal from '../components/ExpenseBreakdownModal'
+import { displayedTotalExpense, RULE_SOURCE_LABELS } from '../utils/expenseRules'
 import {
   SALARY_SLIP_LAYOUT_CSS,
   getSalarySlipExtras,
@@ -374,6 +376,8 @@ export default function Payroll() {
 
   // Editable Payroll Data State
   const [editableData, setEditableData] = useState({})
+  // Employee whose Total Expense breakdown / rules modal is open
+  const [expenseModalEmpId, setExpenseModalEmpId] = useState(null)
   const [savingAll, setSavingAll] = useState(false)
   const [savingRowId, setSavingRowId] = useState(null)
   const [payingRowId, setPayingRowId] = useState(null)
@@ -3662,35 +3666,41 @@ export default function Payroll() {
             </div>
           </div>
 
-          {/* Total Expense: actual business spend on this employee this month (server: utils/totalExpense.js) */}
+          {/* Total Expense: actual business spend on this employee this month (server: utils/totalExpense.js).
+              Click to see the breakdown and the expense rules in effect. */}
           {(() => {
-            const exp = targetEmpData.expense_breakdown;
-            // Payments are patched into the row right after they are recorded, so salary paid is
-            // taken from the row's live payment list; every other part comes from the server.
-            const rowPayments = Array.isArray(targetEmpData.payments) ? targetEmpData.payments : [];
-            const salaryPaidNow = rowPayments.length > 0
-              ? rowPayments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0)
-              : parseFloat(targetEmpData.cash_paid || 0) + parseFloat(targetEmpData.bank_paid || 0);
-            const total = exp
-              ? Math.round((parseFloat(exp.total || 0) - parseFloat(exp.components?.salary_paid || 0) + salaryPaidNow) * 100) / 100
-              : null;
+            const total = displayedTotalExpense(targetEmpData);
+            const source = targetEmpData.expense_rules?.source;
             return (
-              <div style={{
-                flex: isMobile ? 'none' : '0 0 240px',
-                background: '#eff6ff',
-                padding: '8px 12px',
-                borderRadius: '6px',
-                border: '1.5px solid #bfdbfe',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px'
-              }}>
-                <span style={{ fontSize: '11px', fontWeight: 800, color: '#1d4ed8', textTransform: 'uppercase' }}>Total Expense =</span>
-                <span style={{ fontSize: '15px', fontWeight: 900, color: '#1e3a8a' }}>
+              <button
+                type="button"
+                onClick={() => setExpenseModalEmpId(targetEmpData.id)}
+                title="Click to see what is included in Total Expense"
+                style={{
+                  flex: isMobile ? 'none' : '0 0 240px',
+                  background: '#eff6ff',
+                  padding: '8px 12px',
+                  borderRadius: '6px',
+                  border: '1.5px solid #bfdbfe',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  font: 'inherit'
+                }}
+              >
+                <span style={{ display: 'flex', flexDirection: 'column' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 800, color: '#1d4ed8', textTransform: 'uppercase' }}>Total Expense =</span>
+                  {source && source !== 'default' && (
+                    <span style={{ fontSize: '9.5px', fontWeight: 700, color: '#6d28d9' }}>Rule: {RULE_SOURCE_LABELS[source] || source}</span>
+                  )}
+                </span>
+                <span style={{ fontSize: '15px', fontWeight: 900, color: '#1e3a8a', textDecoration: 'underline dotted' }}>
                   {total === null ? '—' : `${CURRENCY} ${total.toFixed(2)}`}
                 </span>
-              </div>
+              </button>
             );
           })()}
           </div>
@@ -7730,6 +7740,17 @@ export default function Payroll() {
           setAttendanceModalDate(null);
         }}
       />
+
+      {/* Total Expense breakdown & expense rule management */}
+      {expenseModalEmpId !== null && editableData[expenseModalEmpId] && (
+        <ExpenseBreakdownModal
+          row={editableData[expenseModalEmpId]}
+          month={selectedMonth}
+          canEdit={showActions}
+          onClose={() => setExpenseModalEmpId(null)}
+          onRulesChanged={() => loadPayroll(true)}
+        />
+      )}
 
       {/* Employee Khata Ledger Modal */}
       <EmployeeKhataModal

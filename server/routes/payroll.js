@@ -5,7 +5,7 @@ const Pusher = require('pusher');
 const pool = require('../db');
 const { authenticateToken, isAdmin } = require('../middleware/auth');
 const { clampBreakLogsToDutyWindow } = require('../utils/attendanceHelper');
-const { computeTotalExpense } = require('../utils/totalExpense');
+const { computeTotalExpense, EXPENSE_COMPONENTS, DEFAULT_EXPENSE_RULES, normalizeExpenseRules } = require('../utils/totalExpense');
 const {
   adjustmentAddAction,
   adjustmentInfo,
@@ -568,6 +568,81 @@ async function revertEmployeeKhataForPayroll(client, employeeId, month, performe
   );
 }
 
+
+// ---------------------------------------------------------------------------
+// Total Expense rules: which components (salary, Khata, adjustments, Internet...) are counted.
+//   Default rules        utils/totalExpense.js DEFAULT_EXPENSE_RULES (no row anywhere)
+//   All Users rule       payroll_settings key 'expense_rules_global' (JSON)
+//   Custom / Individual  employee_payroll_settings.expense_rules (+ scope, updated_at, updated_by)
+// A user-specific rule (custom or individual) always beats the All Users rule, and saving the
+// All Users rule never touches it. Custom and Individual share one slot per employee, so the
+// one configured last for that employee is the one in effect.
+// ---------------------------------------------------------------------------
+const GLOBAL_EXPENSE_RULES_KEY = 'expense_rules_global';
+let expenseRuleColumnsReady = null;
+function ensureExpenseRuleColumns() {
+  if (!expenseRuleColumnsReady) {
+    expenseRuleColumnsReady = (async () => {
+      await pool.query(`
+        ALTER TABLE employee_payroll_settings
+          ADD COLUMN IF NOT EXISTS expense_rules JSONB,
+          ADD COLUMN IF NOT EXISTS expense_rules_scope VARCHAR(20),
+          ADD COLUMN IF NOT EXISTS expense_rules_updated_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS expense_rules_updated_by VARCHAR(150)
+      `);
+    })().catch(err => {
+      expenseRuleColumnsReady = null;
+      throw err;
+    });
+  }
+  return expenseRuleColumnsReady;
+}
+
+function parseGlobalExpenseRules(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.rules) return null;
+    return {
+      rules: normalizeExpenseRules(parsed.rules),
+      updated_at: parsed.updated_at || null,
+      updated_by: parsed.updated_by || null
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+// The rules in effect for one employee, and where they come from.
+function resolveExpenseRules(override, globalRules) {
+  if (override && override.expense_rules) {
+    const scope = override.expense_rules_scope === 'custom' ? 'custom' : 'individual';
+    return {
+      rules: normalizeExpenseRules(override.expense_rules),
+      source: scope,
+      updated_at: override.expense_rules_updated_at || null,
+      updated_by: override.expense_rules_updated_by || null
+    };
+  }
+  if (globalRules) {
+    return { rules: globalRules.rules, source: 'all_users', updated_at: globalRules.updated_at, updated_by: globalRules.updated_by };
+  }
+  return { rules: { ...DEFAULT_EXPENSE_RULES }, source: 'default', updated_at: null, updated_by: null };
+}
+
+// Only known component keys with real booleans are accepted; anything left out is excluded,
+// because the rule editors send every component explicitly.
+function readSubmittedExpenseRules(body) {
+  const src = body && body.rules;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+  const out = {};
+  for (const { key } of EXPENSE_COMPONENTS) {
+    if (src[key] !== undefined && typeof src[key] !== 'boolean') return null;
+    out[key] = src[key] === true;
+  }
+  return out;
+}
+
 // GET all payroll settings
 router.get('/settings', authenticateToken, async (req, res) => {
   try {
@@ -600,6 +675,161 @@ router.post('/settings', authenticateToken, isAdmin, async (req, res) => {
     }
     res.json({ message: 'Global settings updated successfully' });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Total Expense rules API
+// ---------------------------------------------------------------------------
+
+// GET everything needed to inspect the rules: components, defaults, All Users rule,
+// every employee with a custom/individual rule, and the employees that can be picked.
+router.get('/expense-rules', authenticateToken, async (req, res) => {
+  try {
+    await ensureExpenseRuleColumns();
+    const [globalRes, overridesRes, employeesRes] = await Promise.all([
+      pool.query('SELECT value FROM payroll_settings WHERE key = $1', [GLOBAL_EXPENSE_RULES_KEY]),
+      pool.query(`
+        SELECT s.employee_id, s.expense_rules, s.expense_rules_scope, s.expense_rules_updated_at, s.expense_rules_updated_by,
+               e.name, e.employee_id AS employee_code, e.branch
+        FROM employee_payroll_settings s
+        JOIN employees e ON e.id = s.employee_id
+        WHERE s.expense_rules IS NOT NULL
+        ORDER BY e.name ASC
+      `),
+      pool.query(`
+        SELECT id, name, employee_id AS employee_code, branch
+        FROM employees
+        WHERE COALESCE(is_active_payroll, (status = 'Active')) = TRUE
+        ORDER BY name ASC
+      `)
+    ]);
+    const globalRules = parseGlobalExpenseRules(globalRes.rows[0]?.value);
+    res.json({
+      components: EXPENSE_COMPONENTS,
+      defaults: DEFAULT_EXPENSE_RULES,
+      all_users: globalRules,
+      overrides: overridesRes.rows.map(r => ({
+        employee_id: r.employee_id,
+        name: r.name,
+        employee_code: r.employee_code,
+        branch: r.branch,
+        ...resolveExpenseRules(r, globalRules)
+      })),
+      employees: employeesRes.rows
+    });
+  } catch (err) {
+    console.error('Error loading expense rules:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT the All Users rule. Custom and individual rules are left as they are.
+router.put('/expense-rules/all-users', authenticateToken, isAdmin, async (req, res) => {
+  const rules = readSubmittedExpenseRules(req.body);
+  if (!rules) return res.status(400).json({ error: 'Invalid rules: send { rules: { salary: true|false, ... } }.' });
+  try {
+    const value = { rules, updated_at: new Date().toISOString(), updated_by: actorOf(req) };
+    await pool.query(
+      'INSERT INTO payroll_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2',
+      [GLOBAL_EXPENSE_RULES_KEY, JSON.stringify(value)]
+    );
+    res.json({ message: 'Expense rule applied to all users.', all_users: value });
+  } catch (err) {
+    console.error('Error saving All Users expense rule:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function saveEmployeeExpenseRules(employeeIds, rules, scope, actor) {
+  await ensureExpenseRuleColumns();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query('SELECT id FROM employees WHERE id = ANY($1::int[])', [employeeIds]);
+    if (found.rows.length !== employeeIds.length) {
+      const known = new Set(found.rows.map(r => r.id));
+      const missing = employeeIds.filter(id => !known.has(id));
+      const err = new Error(`Employee not found: ${missing.join(', ')}`);
+      err.status = 404;
+      throw err;
+    }
+    for (const id of employeeIds) {
+      // Only the expense rule columns are written: salary, overtime and leave overrides stay.
+      await client.query(
+        `INSERT INTO employee_payroll_settings (employee_id, expense_rules, expense_rules_scope, expense_rules_updated_at, expense_rules_updated_by)
+         VALUES ($1, $2::jsonb, $3, NOW(), $4)
+         ON CONFLICT (employee_id) DO UPDATE SET
+           expense_rules = EXCLUDED.expense_rules,
+           expense_rules_scope = EXCLUDED.expense_rules_scope,
+           expense_rules_updated_at = EXCLUDED.expense_rules_updated_at,
+           expense_rules_updated_by = EXCLUDED.expense_rules_updated_by`,
+        [id, JSON.stringify(rules), scope, actor]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+const parseEmployeeIds = (list) => {
+  if (!Array.isArray(list)) return null;
+  const ids = [...new Set(list.map(Number))];
+  if (ids.length === 0 || ids.some(id => !Number.isInteger(id) || id <= 0)) return null;
+  return ids;
+};
+
+// PUT a Custom Users rule: the same rule for every selected employee, nobody else.
+router.put('/expense-rules/custom', authenticateToken, isAdmin, async (req, res) => {
+  const rules = readSubmittedExpenseRules(req.body);
+  const ids = parseEmployeeIds(req.body?.employee_ids);
+  if (!ids) return res.status(400).json({ error: 'Select at least one user.' });
+  if (!rules) return res.status(400).json({ error: 'Invalid rules: send { rules: { salary: true|false, ... } }.' });
+  try {
+    await saveEmployeeExpenseRules(ids, rules, 'custom', actorOf(req));
+    res.json({ message: `Expense rule applied to ${ids.length} selected user${ids.length === 1 ? '' : 's'}.`, employee_ids: ids, rules });
+  } catch (err) {
+    console.error('Error saving custom expense rule:', err.message);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// PUT one employee's individual rule.
+router.put('/expense-rules/employee/:employee_id', authenticateToken, isAdmin, async (req, res) => {
+  const rules = readSubmittedExpenseRules(req.body);
+  const ids = parseEmployeeIds([req.params.employee_id]);
+  if (!ids) return res.status(400).json({ error: 'Invalid employee.' });
+  if (!rules) return res.status(400).json({ error: 'Invalid rules: send { rules: { salary: true|false, ... } }.' });
+  try {
+    await saveEmployeeExpenseRules(ids, rules, 'individual', actorOf(req));
+    res.json({ message: 'Expense rule saved for this user.', employee_id: ids[0], rules });
+  } catch (err) {
+    console.error('Error saving individual expense rule:', err.message);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// DELETE an employee's custom/individual rule: they follow the All Users rule (or defaults) again.
+router.delete('/expense-rules/employee/:employee_id', authenticateToken, isAdmin, async (req, res) => {
+  const ids = parseEmployeeIds([req.params.employee_id]);
+  if (!ids) return res.status(400).json({ error: 'Invalid employee.' });
+  try {
+    await ensureExpenseRuleColumns();
+    await pool.query(
+      `UPDATE employee_payroll_settings
+       SET expense_rules = NULL, expense_rules_scope = NULL, expense_rules_updated_at = NOW(), expense_rules_updated_by = $2
+       WHERE employee_id = $1`,
+      [ids[0], actorOf(req)]
+    );
+    res.json({ message: 'User now follows the All Users / default rule.' });
+  } catch (err) {
+    console.error('Error clearing expense rule:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -762,6 +992,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
     settingsRes.rows.forEach(r => { settings[r.key] = r.value; });
     const globalOvertimeRate = parseFloat(settings.global_overtime_rate || 150.00);
     const globalAllowedLeaves = parseInt(settings.allowed_leaves || 2);
+    const globalExpenseRules = parseGlobalExpenseRules(settings[GLOBAL_EXPENSE_RULES_KEY]);
 
     // Get adjustment types
     const adjTypesRes = await pool.query('SELECT * FROM "payroll_adjustment_types"');
@@ -779,7 +1010,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       employeesRes.rows = employeesRes.rows.filter(e => matchBranch(e.branch, branchFilter));
     }
     
-    // Get overrides
+    // Get overrides (these also hold per-employee Total Expense rules)
+    await ensureExpenseRuleColumns();
     const overridesRes = await pool.query('SELECT * FROM "employee_payroll_settings"');
     const overridesMap = {};
     overridesRes.rows.forEach(r => { overridesMap[r.employee_id] = r; });
@@ -1482,6 +1714,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       }
       const paidAmount = Math.round((cashPaid + bankPaid) * 100) / 100;
 
+      const expenseRules = resolveExpenseRules(overridesMap[emp.id], globalExpenseRules);
       const totalExpense = computeTotalExpense({
         month,
         baseSalary,
@@ -1494,7 +1727,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         dynamicAdjustments: dynamicAdjustmentsObj,
         adjustmentTypes: adjTypes,
         recurringAdjustments: recurringList,
-        financialAdjustments: financialList
+        financialAdjustments: financialList,
+        rules: expenseRules.rules
       });
 
       const activeCarryOut = (carryOutMap[emp.id] || []).filter(c => c.status === 'Completed');
@@ -1588,6 +1822,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         paid_amount: parseFloat(paidAmount.toFixed(2)),
         total_expense: totalExpense.total,
         expense_breakdown: totalExpense,
+        expense_rules: expenseRules,
         // Amount moved to next month by an active Carry Forward. It leaves this
         // month, so Remaining = net_salary - paid_amount - carried_out (0 after a carry).
         carried_forward_to_next: carriedOut,

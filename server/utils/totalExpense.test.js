@@ -147,3 +147,49 @@ test('Khata credit returned through the salary is not counted as extra expense',
   });
   assert.equal(r.total, 1000);
 });
+
+test('default rules: every component counted except Internet', () => {
+  const r = computeTotalExpense({ ...base, payments: [{ payment_method: 'cash', amount: 1000 }], internet: 300, kafalat: 100, khataDeduction: 50 });
+  assert.equal(r.total, 1150);
+  assert.equal(r.rules.internet, false);
+  assert.equal(r.rules.salary, true);
+  const internetPart = r.parts.find(x => x.key === 'internet');
+  assert.equal(internetPart.included, false);
+  assert.equal(internetPart.amount, 300);
+});
+
+test('rules switch components in and out without touching the amounts', () => {
+  const input = {
+    ...base,
+    payments: [{ payment_method: 'cash', amount: 1000 }],
+    internet: 300, kafalat: 100, khataDeduction: 50,
+    financialAdjustments: [
+      { action_type: 'Deduct', custom_label: 'Late Fine', amount: '200', date: '2026-12-10' },
+      { action_type: 'Deduct', custom_label: 'Uniform', amount: '40', date: '2026-12-11' }
+    ]
+  };
+  const withNet = computeTotalExpense({ ...input, rules: { internet: true } });
+  assert.equal(withNet.total, 1000 + 300 + 100 + 50 + 240);
+  assert.equal(withNet.components.internet, 300);
+
+  const noSalaryNoKhata = computeTotalExpense({ ...input, rules: { salary: false, khata: false } });
+  assert.equal(noSalaryNoKhata.total, 100 + 240);
+  assert.equal(noSalaryNoKhata.not_added.salary_paid, 1000);
+  assert.equal(noSalaryNoKhata.parts.find(x => x.key === 'salary').amount, 1000);
+
+  const noAdj = computeTotalExpense({ ...input, rules: { adjustments: false } });
+  assert.equal(noAdj.total, 1150);
+  // each adjustment is listed separately
+  assert.deepEqual(noAdj.parts.find(x => x.key === 'adjustments').items.map(i => [i.label, i.amount]), [['Late Fine', 200], ['Uniform', 40]]);
+
+  const none = computeTotalExpense({ ...input, rules: { salary: false, khata: false, kafalat: false, adjustments: false, loans: false, advances: false, internet: false } });
+  assert.equal(none.total, 0);
+});
+
+test('rule sets missing a key fall back to the default for that key; JSON text accepted', () => {
+  const { normalizeExpenseRules, DEFAULT_EXPENSE_RULES } = require('./totalExpense');
+  assert.deepEqual(normalizeExpenseRules(null), DEFAULT_EXPENSE_RULES);
+  assert.equal(normalizeExpenseRules('{"internet":true}').internet, true);
+  assert.equal(normalizeExpenseRules('{"internet":true}').salary, true);
+  assert.equal(normalizeExpenseRules('not json').internet, false);
+});
