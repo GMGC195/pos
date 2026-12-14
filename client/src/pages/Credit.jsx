@@ -26,6 +26,14 @@ import {
 
 const AVAILABLE_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
 
+// Automatic transfer of Khata entered after the employee's salary was paid: the entry
+// stays in its month, 'Khata Transfer Out' clears it there and 'Khata Transfer In'
+// brings it into the next month as Previous Month Khata. Not money received.
+const khataTransferLabel = (t) => (
+  t?.classification === 'Khata Transfer Out' ? 'Moved to Next Month'
+    : t?.classification === 'Khata Transfer In' ? 'Previous Month Khata' : null
+);
+
 const getCurrentMonthStr = () => {
   return getSaudiCurrentMonthStr();
 };
@@ -401,9 +409,10 @@ export default function Credit() {
   const [discountMode, setDiscountMode] = useState('none'); // 'none' | 'package' | 'custom'
   const [customerModalRules, setCustomerModalRules] = useState([]);
 
-  // Registered Employees for Option A (Select Registered) vs Option B (Manual Entry)
+  // Registered employees (Manage Employees) that an Employee Khata can be linked to
   const [registeredEmployees, setRegisteredEmployees] = useState([]);
-  const [employeeSelectMode, setEmployeeSelectMode] = useState('registered'); // 'registered' | 'manual'
+  // { [employee id]: { customer_id, customer_name } } for every employee already linked to a Khata
+  const [linkedEmployeeMap, setLinkedEmployeeMap] = useState({});
   const [selectedEmployeeId, setSelectedEmployeeId] = useState('');
   const [employeeSearchTerm, setEmployeeSearchTerm] = useState('');
 
@@ -477,8 +486,20 @@ export default function Credit() {
     }
   };
 
+  const fetchLinkedEmployees = async () => {
+    try {
+      const res = await axios.get('/api/credit/linked-employees');
+      const map = {};
+      (res.data || []).forEach(r => { map[String(r.employee_id)] = r; });
+      setLinkedEmployeeMap(map);
+    } catch (err) {
+      console.error('Failed to load employees already linked to a Khata:', err);
+    }
+  };
+
   useEffect(() => {
     fetchEmployeesList();
+    fetchLinkedEmployees();
   }, []);
 
   useEffect(() => {
@@ -627,10 +648,10 @@ export default function Credit() {
       return;
     }
 
-    // Payroll finds an employee's Khata only through this link, so an Employee account
-    // in "Select Registered Employee" mode must have an employee chosen.
-    if (category === 'Employee' && employeeSelectMode === 'registered' && !selectedEmployeeId) {
-      toast.error('Choose the employee to link, or select Manual Entry.');
+    // Payroll finds an employee's Khata only through this link, so a new Employee account
+    // must be linked to a registered employee (no manually typed employee names).
+    if (category === 'Employee' && !editingCustomer && !selectedEmployeeId) {
+      toast.error('Select the employee for this Khata from the employee list.');
       return;
     }
 
@@ -644,7 +665,7 @@ export default function Credit() {
       category,
       company_name: category === 'Company' ? companyName.trim() : null,
       is_extra_pay: category === 'Employee' ? isExtraPay : false,
-      employee_id: category === 'Employee' && employeeSelectMode === 'registered' && selectedEmployeeId ? parseInt(selectedEmployeeId, 10) : null,
+      employee_id: category === 'Employee' && selectedEmployeeId ? parseInt(selectedEmployeeId, 10) : null,
       status,
       discount_package_id: finalPkgId,
       discount_rules: finalRules
@@ -661,6 +682,7 @@ export default function Credit() {
       }
       setShowModal(false);
       fetchCustomers();
+      fetchLinkedEmployees();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Error saving customer');
     } finally {
@@ -694,6 +716,7 @@ export default function Credit() {
                 await axios.delete(`/api/credit/${c.id}`);
                 toast.success('Customer deleted');
                 fetchCustomers();
+                fetchLinkedEmployees();
               } catch (err) {
                 toast.error(err.response?.data?.error || 'Failed to delete customer');
               }
@@ -709,7 +732,13 @@ export default function Credit() {
 
   const handleSelectRegisteredEmployee = (empId) => {
     setSelectedEmployeeId(empId);
-    if (!empId) return;
+    // Linking an existing account keeps its own name and details; a new Employee Khata
+    // takes them from the selected employee.
+    if (editingCustomer) return;
+    if (!empId) {
+      setName('');
+      return;
+    }
     const emp = registeredEmployees.find(e => e.id.toString() === empId.toString());
     if (emp) {
       setName(emp.name || '');
@@ -736,9 +765,9 @@ export default function Credit() {
     setDiscountMode('none');
     setDiscountPackageId('');
     setCustomerModalRules([]);
-    setEmployeeSelectMode('registered');
     setSelectedEmployeeId('');
     setEmployeeSearchTerm('');
+    fetchLinkedEmployees();
     setShowModal(true);
   };
 
@@ -756,18 +785,9 @@ export default function Credit() {
     setStatus(customer.status || 'Active');
     setEmployeeSearchTerm('');
 
-    if (customer.category === 'Employee') {
-      if (customer.employee_id) {
-        setEmployeeSelectMode('registered');
-        setSelectedEmployeeId(customer.employee_id.toString());
-      } else {
-        setEmployeeSelectMode('manual');
-        setSelectedEmployeeId('');
-      }
-    } else {
-      setEmployeeSelectMode('registered');
-      setSelectedEmployeeId('');
-    }
+    // A linked employee is fixed; an unlinked account can be linked to a free employee.
+    setSelectedEmployeeId(customer.employee_id ? customer.employee_id.toString() : '');
+    fetchLinkedEmployees();
 
     let custRules = customer.discount_rules;
     if (typeof custRules === 'string') {
@@ -1123,6 +1143,9 @@ export default function Credit() {
           itemNames = t.order_items.map(i => `${i.qty > 1 ? `${i.qty}x ` : ''}${i.item_name}`).join(', ');
         }
         descLine2 = itemNames || t.comments || '';
+      } else if (khataTransferLabel(t)) {
+        descLine1 = khataTransferLabel(t);
+        descLine2 = t.comments || '';
       } else if (t.type === 'PAYMENT') {
         descLine1 = `Payment Received${t.payment_method ? ` (${t.payment_method})` : ''}`;
         descLine2 = t.comments || '';
@@ -1321,7 +1344,7 @@ export default function Credit() {
             txDate,
             monthLabel,
             billNum !== '-' ? billNum : '',
-            formatArabicForTable(`Payment Received${t.payment_method ? ` (${t.payment_method})` : ''}${t.comments ? ` – ${t.comments}` : ''}`),
+            formatArabicForTable(`${khataTransferLabel(t) || `Payment Received${t.payment_method ? ` (${t.payment_method})` : ''}`}${t.comments ? ` – ${t.comments}` : ''}`),
             '-',
             '-',
             '-',
@@ -1333,7 +1356,7 @@ export default function Credit() {
             txDate,
             monthLabel,
             billNum,
-            formatArabicForTable(isCharge ? `Manual Debit${t.comments ? ` – ${t.comments}` : ''}` : `${t.type}${t.comments ? ` – ${t.comments}` : ''}`),
+            formatArabicForTable(isCharge ? `${khataTransferLabel(t) || 'Manual Debit'}${t.comments ? ` – ${t.comments}` : ''}` : `${t.type}${t.comments ? ` – ${t.comments}` : ''}`),
             '1',
             `SAR ${amt.toFixed(2)}`,
             `SAR ${amt.toFixed(2)}`,
@@ -1717,7 +1740,7 @@ export default function Credit() {
         const date = excelDate(t.created_at);
         const month = t.billing_month ? formatMonthDisplay(t.billing_month) : (t.created_at ? formatMonthDisplay(String(t.created_at).slice(0, 7)) : '');
         const slip = t.slip_number ? `#${t.slip_number}` : '';
-        const typeLabel = isOrder ? 'Order' : isPayment ? (t.order_id ? 'Order Payment' : 'Payment Received') : isCharge ? 'Manual Charge' : (t.type || 'Adjustment');
+        const typeLabel = khataTransferLabel(t) || (isOrder ? 'Order' : isPayment ? (t.order_id ? 'Order Payment' : 'Payment Received') : isCharge ? 'Manual Charge' : (t.type || 'Adjustment'));
         const status = t.isCancelled ? 'Cancelled' : isOrder ? 'Credit' : isPayment ? 'Paid' : isCharge ? 'Charged' : '';
         // Cancelled orders are listed but carry no debit, matching the statement totals
         const debit = (!t.isCancelled && (isOrder || isCharge)) ? amount : '';
@@ -2823,6 +2846,7 @@ export default function Credit() {
                         name="custCategory" 
                         value="Regular Customer" 
                         checked={category === 'Regular Customer'} 
+                        disabled={Boolean(editingCustomer?.employee_id)}
                         onChange={() => setCategory('Regular Customer')} 
                       />
                       Regular Customer
@@ -2833,7 +2857,11 @@ export default function Credit() {
                         name="custCategory" 
                         value="Employee" 
                         checked={category === 'Employee'} 
-                        onChange={() => setCategory('Employee')} 
+                        onChange={() => {
+                          setCategory('Employee');
+                          // a new Employee Khata takes its name from the selected employee
+                          if (!editingCustomer && !selectedEmployeeId) setName('');
+                        }} 
                       />
                       Employee
                     </label>
@@ -2843,6 +2871,7 @@ export default function Credit() {
                         name="custCategory" 
                         value="Company" 
                         checked={category === 'Company'} 
+                        disabled={Boolean(editingCustomer?.employee_id)}
                         onChange={() => setCategory('Company')} 
                       />
                       Company
@@ -2868,76 +2897,65 @@ export default function Credit() {
 
                   {category === 'Employee' && (
                     <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--surface-3)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      {/* Option A: Select Registered Employee vs Option B: Manual Entry */}
-                      <div style={{ display: 'flex', gap: 16 }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12.5, fontWeight: employeeSelectMode === 'registered' ? 700 : 500, color: employeeSelectMode === 'registered' ? 'var(--primary)' : 'var(--text)' }}>
-                          <input 
-                            type="radio" 
-                            name="empSelectMode" 
-                            value="registered" 
-                            checked={employeeSelectMode === 'registered'} 
-                            onChange={() => setEmployeeSelectMode('registered')} 
-                          />
-                          Select Registered Employee
-                        </label>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12.5, fontWeight: employeeSelectMode === 'manual' ? 700 : 500, color: employeeSelectMode === 'manual' ? 'var(--primary)' : 'var(--text)' }}>
-                          <input 
-                            type="radio" 
-                            name="empSelectMode" 
-                            value="manual" 
-                            checked={employeeSelectMode === 'manual'} 
-                            onChange={() => {
-                              setEmployeeSelectMode('manual');
-                              setSelectedEmployeeId('');
-                            }} 
-                          />
-                          Manual Entry
-                        </label>
-                      </div>
+                      {(() => {
+                        // An employee already linked to this account cannot be changed through Edit.
+                        const lockedEmployeeId = editingCustomer?.employee_id ? String(editingCustomer.employee_id) : null;
+                        if (lockedEmployeeId) {
+                          const linkedEmp = registeredEmployees.find(emp => String(emp.id) === lockedEmployeeId);
+                          const empCode = linkedEmp?.employee_id ? (String(linkedEmp.employee_id).startsWith('EMP') ? linkedEmp.employee_id : `EMP-${linkedEmp.employee_id}`) : '';
+                          return (
+                            <div style={{ background: 'var(--surface)', padding: 10, borderRadius: 6, border: '1px solid var(--surface-3)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text)' }}>Linked Employee</label>
+                                <span style={{ fontSize: 10.5, color: '#16a34a', fontWeight: 700 }}>✓ Linked</span>
+                              </div>
+                              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
+                                {linkedEmp ? `${linkedEmp.name}${empCode ? ` (${empCode})` : ''}` : `Employee #${lockedEmployeeId}`}
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                The employee linked to this Khata account cannot be changed.
+                              </div>
+                            </div>
+                          );
+                        }
 
-                      {employeeSelectMode === 'manual' && (
-                        <div style={{ fontSize: 11.5, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, padding: '6px 10px', lineHeight: 1.4 }}>
-                          Manual entries are not linked to an employee, so this Khata will not appear in Payroll &amp; Salary
-                          and will not be deducted from salary. To link it, choose Select Registered Employee.
-                        </div>
-                      )}
+                        // Only employees without a Khata account can be linked.
+                        const availableEmployees = registeredEmployees.filter(emp => !linkedEmployeeMap[String(emp.id)]);
+                        const s = employeeSearchTerm.trim().toLowerCase();
+                        const shownEmployees = availableEmployees.filter(emp => !s ||
+                          (emp.name || '').toLowerCase().includes(s) ||
+                          String(emp.employee_id || '').toLowerCase().includes(s));
+                        const isRequired = !editingCustomer;
+                        return (
+                          <div style={{ background: 'var(--surface)', padding: 10, borderRadius: 6, border: '1px solid var(--surface-3)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text)' }}>
+                                {isRequired ? 'Select Employee from Manage Employees *' : 'Link an Employee to this Khata'}
+                              </label>
+                              {selectedEmployeeId && (
+                                <span style={{ fontSize: 10.5, color: '#16a34a', fontWeight: 700 }}>✓ Selected</span>
+                              )}
+                            </div>
 
-                      {/* Option A Dropdown: Registered Employees from Manage Employees */}
-                      {employeeSelectMode === 'registered' && (
-                        <div style={{ background: 'var(--surface)', padding: 10, borderRadius: 6, border: '1px solid var(--surface-3)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text)' }}>
-                              Select Employee from Manage Employees *
-                            </label>
-                            {selectedEmployeeId && (
-                              <span style={{ fontSize: 10.5, color: '#16a34a', fontWeight: 700 }}>✓ Linked</span>
-                            )}
-                          </div>
-                          
-                          <input 
-                            type="text" 
-                            placeholder="Type to filter employees by name or code..."
-                            value={employeeSearchTerm}
-                            onChange={e => setEmployeeSearchTerm(e.target.value)}
-                            style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--surface-3)', background: 'var(--bg)', color: 'var(--text)', fontSize: 12 }}
-                          />
+                            <input 
+                              type="text" 
+                              placeholder="Type to search employees by name or code..."
+                              value={employeeSearchTerm}
+                              onChange={e => setEmployeeSearchTerm(e.target.value)}
+                              style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--surface-3)', background: 'var(--bg)', color: 'var(--text)', fontSize: 12 }}
+                            />
 
-                          <select 
-                            value={selectedEmployeeId} 
-                            onChange={e => handleSelectRegisteredEmployee(e.target.value)}
-                            style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1.5px solid var(--primary)', background: 'var(--bg)', color: 'var(--text)', fontSize: 12.5, fontWeight: 600 }}
-                          >
-                            <option value="">-- Choose an Employee ({registeredEmployees.length} registered) --</option>
-                            {registeredEmployees
-                              .filter(emp => {
-                                if (!employeeSearchTerm.trim()) return true;
-                                const s = employeeSearchTerm.toLowerCase();
-                                return (
-                                  (emp.name || '').toLowerCase().includes(s) ||
-                                  (emp.employee_id || '').toLowerCase().includes(s)
-                                );
-                              })
-                              .map(emp => {
+                            <select 
+                              value={selectedEmployeeId} 
+                              onChange={e => handleSelectRegisteredEmployee(e.target.value)}
+                              style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1.5px solid var(--primary)', background: 'var(--bg)', color: 'var(--text)', fontSize: 12.5, fontWeight: 600 }}
+                            >
+                              <option value="">
+                                {isRequired
+                                  ? `-- Choose an Employee (${availableEmployees.length} without a Khata) --`
+                                  : `-- Not linked (${availableEmployees.length} employees available) --`}
+                              </option>
+                              {shownEmployees.map(emp => {
                                 const empCode = emp.employee_id ? (String(emp.employee_id).startsWith('EMP') ? emp.employee_id : `EMP-${emp.employee_id}`) : '';
                                 return (
                                   <option key={emp.id} value={emp.id}>
@@ -2945,12 +2963,18 @@ export default function Credit() {
                                   </option>
                                 );
                               })}
-                          </select>
-                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            Selecting an existing employee links this Khata account to their record and auto-fills their details.
+                            </select>
+                            {s && shownEmployees.length === 0 && (
+                              <div style={{ fontSize: 11, color: '#b91c1c' }}>No employee without a Khata matches "{employeeSearchTerm.trim()}".</div>
+                            )}
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {isRequired
+                                ? 'Only employees who do not have a Khata account yet are listed. Selecting one links this Khata to their record and fills in their details.'
+                                : 'This Khata has no linked employee. Select an employee without a Khata account to link it (it then shows in Payroll & Salary). Once linked, the employee cannot be changed.'}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       <div style={{ paddingTop: 4 }}>
                         <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5, fontWeight: 600, color: '#1d4ed8' }}>
@@ -3079,7 +3103,11 @@ export default function Credit() {
 
                 <div>
                   <label style={{ display: 'block', marginBottom: 4, fontSize: 12, fontWeight: 700 }}>Customer Name *</label>
-                  <input required value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Ali Ahmed" style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1.5px solid var(--surface-2)', background: 'var(--bg)', outline: 'none', color: 'var(--text)', boxSizing: 'border-box', fontSize: 13 }} />
+                  {category === 'Employee' && !editingCustomer ? (
+                    <input required readOnly value={name} placeholder="Filled in from the selected employee" title="Taken from the selected employee" style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1.5px solid var(--surface-2)', background: 'var(--surface-2)', outline: 'none', color: 'var(--text)', boxSizing: 'border-box', fontSize: 13, cursor: 'not-allowed' }} />
+                  ) : (
+                    <input required value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Ali Ahmed" style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1.5px solid var(--surface-2)', background: 'var(--bg)', outline: 'none', color: 'var(--text)', boxSizing: 'border-box', fontSize: 13 }} />
+                  )}
                 </div>
 
                 <div>
@@ -4182,6 +4210,15 @@ export default function Credit() {
                                   {new Date(t.created_at).toLocaleString()}
                                 </div>
                               </div>
+                            ) : khataTransferLabel(t) ? (
+                              <div>
+                                <div style={{ color: '#c2410c', fontWeight: 700, fontSize: 13 }}>
+                                  {khataTransferLabel(t)}
+                                </div>
+                                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                                  {new Date(t.created_at).toLocaleString()}
+                                </div>
+                              </div>
                             ) : t.type === 'CHARGE' ? (
                               <div>
                                 <div style={{ color: 'var(--red)', fontWeight: 700, fontSize: 13 }}>
@@ -4224,6 +4261,8 @@ export default function Credit() {
                                 <span style={{ fontWeight: 700, color: '#2563eb' }}>Settlement History Notice</span>
                               ) : t.type === 'CREDIT_ORDER' ? (
                                 <span style={{ fontWeight: 600 }}>Order Charge {hasOrder ? '🔍 (Click row to view slip)' : ''}</span>
+                              ) : khataTransferLabel(t) ? (
+                                <span style={{ fontWeight: 600, color: '#c2410c' }}>Automatic Khata transfer (entered after salary was paid)</span>
                               ) : t.type === 'CHARGE' ? (
                                 <span>Manual Charge {t.cashier_name ? `(by ${t.cashier_name})` : ''}</span>
                               ) : (
@@ -4242,6 +4281,10 @@ export default function Credit() {
                             {t.classification === 'Extra Pay' ? (
                               <span style={{ fontSize: 10.5, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
                                 Extra Pay
+                              </span>
+                            ) : khataTransferLabel(t) ? (
+                              <span style={{ fontSize: 10.5, background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
+                                Khata Transfer
                               </span>
                             ) : (t.classification === 'Settlement History' || t.type === 'SETTLEMENT_NOTICE') ? (
                               <span style={{ fontSize: 10.5, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
@@ -4269,7 +4312,12 @@ export default function Credit() {
                           </td>
 
                           {/* Column 7: Actions (Admin & Developer Only) */}
-                          {isAdmin && (
+                          {isAdmin && khataTransferLabel(t) && (
+                            <td style={{ padding: '8px 12px', textAlign: 'center', whiteSpace: 'nowrap', fontSize: 10.5, color: 'var(--text-muted)' }} title="Follows the original entry: edit or delete that entry instead">
+                              Automatic
+                            </td>
+                          )}
+                          {isAdmin && !khataTransferLabel(t) && (
                             <td onClick={(e) => e.stopPropagation()} style={{ padding: '8px 12px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                                 <button

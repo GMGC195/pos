@@ -8,6 +8,7 @@ const { Resend } = require('resend');
 const Pusher = require('pusher');
 const { recordActivityLog } = require('./activityLogs');
 const { sendClosingEmail } = require('../utils/emailService');
+const { queueKhataTransferCheck } = require('../utils/khataTransfer');
 
 function cleanEnglishOnly(str) {
   if (!str) return '';
@@ -315,28 +316,11 @@ router.post('/', authenticateToken, async (req, res) => {
         return `${year}-${month}`;
       })();
 
-      // If customer is an employee whose salary for current month is already PAID,
-      // rollover this new purchase to the NEXT month's payroll so paid payroll is never altered
-      let effectiveBillingMonth = currentMonthStr;
-      try {
-        let empId = creditCustInfo?.employee_id;
-        if (!empId) {
-          const empCheck = await client.query('SELECT employee_id FROM credit_customers WHERE id = $1', [credit_customer_id]);
-          empId = empCheck.rows[0]?.employee_id;
-        }
-        if (empId) {
-          const payCheck = await client.query('SELECT status FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [empId, currentMonthStr]);
-          if (payCheck.rows.length > 0 && payCheck.rows[0].status === 'Paid') {
-            const [yS, mS] = currentMonthStr.split('-');
-            let y = parseInt(yS, 10);
-            let m = parseInt(mS, 10) + 1;
-            if (m > 12) { m = 1; y += 1; }
-            effectiveBillingMonth = `${y}-${String(m).padStart(2, '0')}`;
-          }
-        }
-      } catch (e) {
-        console.error('Error checking employee payroll status:', e);
-      }
+      // The order is Khata of the month it was made in, also when the employee's salary for
+      // that month is already Paid: the Khata keeps accumulating until the month ends and is
+      // then moved to the next month's Previous Month Khata (utils/khataTransfer.js).
+      // The paid salary is never altered (its Khata deduction is frozen once Paid).
+      const effectiveBillingMonth = currentMonthStr;
 
       const custClassification = creditCustInfo?.is_extra_pay ? 'Extra Pay' : 'Regular';
       const txComments = comments ? String(comments).trim() : `Order #${order.id} - ${order.slip_number || ''}`;
@@ -1276,6 +1260,8 @@ router.patch('/:id/pay', authenticateToken, async (req, res) => {
     await deductStock(req.params.id, client, behavior);
 
     await client.query('COMMIT');
+    // Khata entered after the employee's salary was settled moves to the next month.
+    if (payment_method === 'Credit' && credit_customer_id) queueKhataTransferCheck(credit_customer_id);
     const updatedOrder = orderResult.rows[0];
     if (req.io) req.io.emit('orderUpdated', updatedOrder);
     
@@ -2431,6 +2417,7 @@ router.put('/:id', authenticateToken, async (req, res) => {
     }
 
     await client.query('COMMIT');
+    if (payment_method === 'Credit' && targetCreditId) queueKhataTransferCheck(targetCreditId);
     const updatedOrder = orderResult.rows[0];
     if (req.io) req.io.emit('orderUpdated', updatedOrder);
     res.json({ success: true, order: updatedOrder });
@@ -2504,6 +2491,8 @@ async function reverseCreditTransactions(orderId, client) {
           `INSERT INTO credit_transactions (credit_customer_id, order_id, type, amount) VALUES ($1, $2, $3, $4)`,
           [tx.credit_customer_id, orderId, 'ORDER_CANCELLED', tx.amount]
         );
+        // Runs once the caller's transaction ends (it waits for the account row lock).
+        queueKhataTransferCheck(tx.credit_customer_id);
         await client.query(
           `UPDATE credit_customers SET balance = balance - $1 WHERE id = $2`,
           [tx.amount, tx.credit_customer_id]
@@ -2514,6 +2503,7 @@ async function reverseCreditTransactions(orderId, client) {
           `INSERT INTO credit_transactions (credit_customer_id, order_id, type, amount) VALUES ($1, $2, $3, $4)`,
           [tx.credit_customer_id, orderId, 'PAYMENT_CANCELLED', tx.amount]
         );
+        queueKhataTransferCheck(tx.credit_customer_id);
         await client.query(
           `UPDATE credit_customers SET balance = balance + $1 WHERE id = $2`,
           [tx.amount, tx.credit_customer_id]

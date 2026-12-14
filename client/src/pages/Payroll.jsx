@@ -169,6 +169,73 @@ function CarryForwardHistoryRow({ c, index, mobile, canDelete, onDelete }) {
   );
 }
 
+// The Khata line of a salary month for the Transaction History, or null when the employee
+// has no Khata account. Once the salary is paid this is the amount actually settled on the
+// Khata ledger; before that it is the deduction that will be settled. It is never part of
+// Cash, Bank or Total Paid.
+function khataHistoryLine(emp) {
+  if (!emp || !emp.is_khata_registered) return null;
+  const settlement = emp.khata_settlement;
+  const amount = settlement ? parseFloat(settlement.amount || 0) : parseFloat(emp.khata_deduction || 0);
+  return {
+    amount: Math.round(amount * 100) / 100,
+    settled: !!settlement || emp.status === 'Paid',
+    at: settlement?.settled_at || null
+  };
+}
+
+function KhataDeductionHistoryRow({ line, index, mobile }) {
+  const isCredit = line.amount < 0;
+  const label = isCredit ? 'Khata Credit' : 'Khata Deduction';
+  const amtText = `${isCredit ? '+' : ''}${CURRENCY} ${Math.abs(line.amount).toFixed(2)}`;
+  const when = line.at
+    ? new Date(line.at).toLocaleString('en-US', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : '-';
+  const note = line.settled
+    ? (isCredit ? 'Added to salary' : 'Deducted from salary')
+    : 'Settled when salary is fully paid';
+  const badge = (
+    <span style={{ padding: '2px 7px', borderRadius: '4px', fontWeight: 700, fontSize: '10px', background: '#fdf4ff', color: '#a21caf', border: '1px solid #f0abfc', whiteSpace: 'nowrap' }}>
+      {label}
+    </span>
+  );
+  const statusChip = (
+    <span style={{ fontSize: '9px', fontWeight: 800, padding: '1px 5px', borderRadius: '3px', background: line.settled ? '#dcfce7' : '#fef9c3', color: line.settled ? '#166534' : '#854d0e', whiteSpace: 'nowrap' }}>
+      {line.settled ? 'Settled' : 'Due'}
+    </span>
+  );
+  const amtStyle = { fontWeight: 800, whiteSpace: 'nowrap', color: isCredit ? '#059669' : '#a21caf' };
+  if (mobile) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', background: '#fdf4ff', borderRadius: '6px', border: '1px dashed #f0abfc' }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px', flexWrap: 'wrap' }}>
+            {badge}{statusChip}
+          </div>
+          <div style={{ fontSize: '10px', color: '#64748b' }}>{note}{line.at ? ` · ${when}` : ''}</div>
+        </div>
+        <span style={{ ...amtStyle, fontSize: '12px' }}>{amtText}</span>
+      </div>
+    );
+  }
+  return (
+    <tr style={{ borderBottom: '1px solid #f1f5f9', background: '#fdf4ff' }}>
+      <td style={{ padding: '5px 8px', color: '#64748b', fontWeight: 600 }}>{index}</td>
+      <td style={{ padding: '5px 8px', color: '#1e293b', fontWeight: 600, whiteSpace: 'nowrap' }}>{when}</td>
+      <td style={{ padding: '5px 8px', color: '#64748b', fontWeight: 600 }}>Khata</td>
+      <td style={{ padding: '5px 8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+          {badge}
+          <span style={{ fontSize: '10px', color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>{note}</span>
+          {statusChip}
+        </div>
+      </td>
+      <td style={{ padding: '5px 8px', textAlign: 'right', ...amtStyle }}>{amtText}</td>
+      <td style={{ padding: '5px 8px' }}></td>
+    </tr>
+  );
+}
+
 export default function Payroll() {
   const { user } = useAuth()
   const location = useLocation()
@@ -2097,7 +2164,8 @@ export default function Payroll() {
     const totalPaid = Math.round((cashPaid + bankPaid) * 100) / 100;
     const netSalary = parseFloat(emp.net_salary || 0);
     const remaining = Math.round((netSalary - totalPaid - (parseFloat(emp.carried_out) || 0)) * 100) / 100;
-    const khataDeduct = parseFloat(emp.khata_balance || emp.khata_balance_net || 0);
+    // The Khata deducted in this month's net salary (frozen once Paid), not the live balance
+    const khataDeduct = parseFloat(emp.khata_deduction || 0);
     const otHours = parseFloat(emp.overtime_hours || 0);
     const otPay = parseFloat(emp.overtime_pay || 0);
     const bonus = parseFloat(emp.bonus || 0);
@@ -2136,6 +2204,7 @@ export default function Payroll() {
       ['Net Payable Salary', '', netSalary.toFixed(2), '', ''],
       ['Amount Paid (Cash)', '', cashPaid.toFixed(2), '', ''],
       ['Amount Paid (Bank)', '', bankPaid.toFixed(2), '', ''],
+      [khataDeduct < 0 ? 'Khata Credit Added (not cash/bank)' : 'Khata Deduction (not cash/bank)', '', khataDeduct.toFixed(2), '', ''],
       ['Total Amount Paid', '', totalPaid.toFixed(2), '', ''],
       ['Remaining Balance Unpaid', '', remaining.toFixed(2), '', ''],
       ['Payment Status', '', emp.payment_status || (remaining <= 0 ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Pending')), '', ''],
@@ -2597,6 +2666,7 @@ export default function Payroll() {
     let sumNet = 0;
     let sumPaid = 0;
     let sumRem = 0;
+    let sumKhata = 0;
 
     filtered.forEach((emp, idx) => {
       const base = parseFloat(emp.base_salary || 0);
@@ -2604,7 +2674,7 @@ export default function Payroll() {
       const ot = parseFloat(emp.overtime_pay || 0);
       const adds = parseFloat(emp.bonus || 0) + parseFloat(emp.tips || 0) + parseFloat(emp.internet || 0) + parseFloat(emp.other_adjustments || 0);
       const ded = parseFloat(emp.deductions || 0) + parseFloat(emp.kafalat || 0);
-      const khata = parseFloat(emp.khata_balance || emp.khata_balance_net || 0);
+      const khata = parseFloat(emp.khata_deduction || 0);
       const net = parseFloat(emp.net_salary || 0);
       const paid = parseFloat(emp.cash_paid || 0) + parseFloat(emp.bank_paid || 0);
       const rem = Math.round((net - paid) * 100) / 100;
@@ -2615,6 +2685,7 @@ export default function Payroll() {
       sumNet += net;
       sumPaid += paid;
       sumRem += rem;
+      sumKhata += khata;
 
       rows.push([
         idx + 1,
@@ -2641,7 +2712,7 @@ export default function Payroll() {
     rows.push([
       'TOTALS', '', '', '', '',
       sumBase.toFixed(2), '', '', sumEarned.toFixed(2),
-      sumOT.toFixed(2), '', '', '',
+      sumOT.toFixed(2), '', '', sumKhata.toFixed(2),
       sumNet.toFixed(2), sumPaid.toFixed(2), sumRem.toFixed(2), ''
     ]);
 
@@ -3459,10 +3530,12 @@ export default function Payroll() {
                     <BookOpen size={11} color="#ea580c" />
                   </div>
                   <div style={{ fontSize: '13px', fontWeight: 800, color: '#ea580c', marginTop: '2px' }}>
-                    {CURRENCY} {parseFloat(targetEmpData.prev_month_remaining_khata || 0).toFixed(2)}
+                    {CURRENCY} {(parseFloat(targetEmpData.prev_month_remaining_khata || 0) + parseFloat(targetEmpData.this_month_khata_transfer_in || 0)).toFixed(2)}
                   </div>
                   <span style={{ fontSize: '9px', color: '#9a3412', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    Past carryover
+                    {parseFloat(targetEmpData.this_month_khata_transfer_in || 0) !== 0
+                      ? `Incl. ${parseFloat(targetEmpData.this_month_khata_transfer_in).toFixed(2)} after last salary paid`
+                      : 'Past carryover'}
                   </span>
                 </div>
 
@@ -3487,7 +3560,7 @@ export default function Payroll() {
                     <BookOpen size={11} color="#e11d48" />
                   </div>
                   <div style={{ fontSize: '13px', fontWeight: 800, color: '#e11d48', marginTop: '2px' }}>
-                    {CURRENCY} {parseFloat(targetEmpData.this_month_khata || 0).toFixed(2)}
+                    {CURRENCY} {(parseFloat(targetEmpData.this_month_khata || 0) - parseFloat(targetEmpData.this_month_khata_transfer_in || 0)).toFixed(2)}
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '4px', marginTop: '3px', color: '#9f1239', lineHeight: 1.3 }}>
                     <div style={{ minWidth: 0, background: '#ffe4e6', borderRadius: '4px', padding: '2px 4px' }}>
@@ -3499,6 +3572,11 @@ export default function Payroll() {
                       <strong style={{ display: 'block', fontSize: '10px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{parseFloat(targetEmpData.this_month_khata_manual || 0) < 0 ? '−' : '+'}{Math.abs(parseFloat(targetEmpData.this_month_khata_manual || 0)).toFixed(2)}</strong>
                     </div>
                   </div>
+                  {parseFloat(targetEmpData.this_month_khata_transfer_out || 0) !== 0 && (
+                    <span title="Khata entered after this month's salary was paid moves automatically to next month's Previous Month Khata" style={{ fontSize: '8px', color: '#9f1239', display: 'block', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      Moved to next month: −{(-parseFloat(targetEmpData.this_month_khata_transfer_out)).toFixed(2)}
+                    </span>
+                  )}
                   {parseFloat(targetEmpData.this_month_khata_paid_back || 0) > 0 && (
                     <span style={{ fontSize: '8px', color: '#9f1239', display: 'block', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       Paid back: −{parseFloat(targetEmpData.this_month_khata_paid_back).toFixed(2)}
@@ -3758,7 +3836,7 @@ export default function Payroll() {
                   </div>
                 )}
                   {/* Payment History Log Table (Installments) */}
-                  {((targetEmpData.payments || []).length > 0 || (targetEmpData.carry_forwards || []).length > 0) && (
+                  {((targetEmpData.payments || []).length > 0 || (targetEmpData.carry_forwards || []).length > 0 || (khataHistoryLine(targetEmpData) && (khataHistoryLine(targetEmpData).amount !== 0 || khataHistoryLine(targetEmpData).settled))) && (
                     <div style={{
                       background: '#ffffff',
                       border: '1.5px solid #e2e8f0',
@@ -3769,7 +3847,7 @@ export default function Payroll() {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
                         <span style={{ fontSize: '11px', fontWeight: 800, color: '#334155', display: 'flex', alignItems: 'center', gap: '5px' }}>
                           <Clock size={13} color="#0284c7" />
-                          Transaction History ({(targetEmpData.payments || []).length + (targetEmpData.carry_forwards || []).length})
+                          Transaction History ({(targetEmpData.payments || []).length + (targetEmpData.carry_forwards || []).length + (khataHistoryLine(targetEmpData) ? 1 : 0)})
                         </span>
                       </div>
 
@@ -3829,8 +3907,12 @@ export default function Payroll() {
                             </div>
                           ))}
 
+                          {khataHistoryLine(targetEmpData) && (
+                            <KhataDeductionHistoryRow line={khataHistoryLine(targetEmpData)} index={(targetEmpData.payments || []).length + 1} mobile />
+                          )}
+
                           {(targetEmpData.carry_forwards || []).map((c, i) => (
-                            <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + i + 1} mobile
+                            <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + (khataHistoryLine(targetEmpData) ? 1 : 0) + i + 1} mobile
                               canDelete={!isSalaryPayOperator} onDelete={(cf) => openCarryDelete(cf, targetEmpData)} />
                           ))}
 
@@ -3856,6 +3938,16 @@ export default function Payroll() {
                             <span style={{ color: '#059669', fontWeight: 800, background: '#ecfdf5', padding: '2px 6px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
                               Total: <b>{CURRENCY} {(targetEmpData.payments || []).reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                             </span>
+                            {khataHistoryLine(targetEmpData) && (
+                              <span style={{ color: '#a21caf', fontWeight: 700 }} title="Not part of Cash, Bank or Total">
+                                Khata: <b>{CURRENCY} {khataHistoryLine(targetEmpData).amount.toFixed(2)}</b>
+                              </span>
+                            )}
+                            {parseFloat(targetEmpData.carried_out || 0) !== 0 && (
+                              <span style={{ color: '#c2410c', fontWeight: 700 }} title="Moved to next month. Not part of Cash, Bank or Total.">
+                                Carried Forward: <b>{CURRENCY} {parseFloat(targetEmpData.carried_out).toFixed(2)}</b>
+                              </span>
+                            )}
                           </div>
                         </div>
                       ) : (
@@ -3914,8 +4006,11 @@ export default function Payroll() {
                                   </td>
                                 </tr>
                               ))}
+                              {khataHistoryLine(targetEmpData) && (
+                                <KhataDeductionHistoryRow line={khataHistoryLine(targetEmpData)} index={(targetEmpData.payments || []).length + 1} />
+                              )}
                               {(targetEmpData.carry_forwards || []).map((c, i) => (
-                                <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + i + 1}
+                                <CarryForwardHistoryRow key={'cf-' + c.id} c={c} index={(targetEmpData.payments || []).length + (khataHistoryLine(targetEmpData) ? 1 : 0) + i + 1}
                                   canDelete={!isSalaryPayOperator} onDelete={(cf) => openCarryDelete(cf, targetEmpData)} />
                               ))}
                             </tbody>
@@ -3935,6 +4030,12 @@ export default function Payroll() {
                                     <span style={{ color: '#059669', background: '#ecfdf5', padding: '2px 8px', borderRadius: '4px', border: '1px solid #a7f3d0' }}>
                                       Total Paid Sum: <b>{CURRENCY} {(targetEmpData.payments || []).reduce((sum, p) => sum + parseFloat(p.amount || 0), 0).toFixed(2)}</b>
                                     </span>
+                                    {khataHistoryLine(targetEmpData) && (
+                                      <span style={{ color: '#a21caf', background: '#fdf4ff', padding: '2px 8px', borderRadius: '4px', border: '1px solid #f0abfc' }}
+                                        title={khataHistoryLine(targetEmpData).settled ? 'Settled on the Khata ledger. Not part of Cash, Bank or Total Paid.' : 'Settled when the salary is fully paid. Not part of Cash, Bank or Total Paid.'}>
+                                        Khata Deduction: <b>{CURRENCY} {khataHistoryLine(targetEmpData).amount.toFixed(2)}</b>
+                                      </span>
+                                    )}
                                     {parseFloat(targetEmpData.carried_out || 0) !== 0 && (
                                       <span style={{ color: '#c2410c', background: '#fff7ed', padding: '2px 8px', borderRadius: '4px', border: '1px solid #fdba74' }}
                                         title="Moved to next month. Not part of Cash, Bank or Total Paid.">

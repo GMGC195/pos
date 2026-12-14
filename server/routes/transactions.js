@@ -355,6 +355,8 @@ router.get('/credit-summary', authenticateToken, async (req, res) => {
       FROM credit_transactions ct
       JOIN credit_customers cc ON ct.credit_customer_id = cc.id
       WHERE ct.type = 'PAYMENT'
+        -- Automatic Khata transfers between months are not money received
+        AND COALESCE(ct.classification, '') NOT IN ('Khata Transfer Out', 'Khata Transfer In')
     `;
     let paymentsParams = [];
 
@@ -363,6 +365,8 @@ router.get('/credit-summary', authenticateToken, async (req, res) => {
       FROM credit_transactions ct
       JOIN credit_customers cc ON ct.credit_customer_id = cc.id
       WHERE ct.type = 'PAYMENT'
+        -- Automatic Khata transfers between months are not money received
+        AND COALESCE(ct.classification, '') NOT IN ('Khata Transfer Out', 'Khata Transfer In')
     `;
     let listParams = [];
     

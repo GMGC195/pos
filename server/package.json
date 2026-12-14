@@ -10,7 +10,8 @@
     "migrate:sequences": "node migrations/update_order_sequences_ranges.js",
     "migrate:khata-deduction": "node migrations/add_khata_deduction_to_payroll_records.js",
     "migrate:hostinger": "node run_hostinger_migration.js",
-    "migrate:internal-branch": "node migrate_internal_branch_schema.js"
+    "migrate:internal-branch": "node migrate_internal_branch_schema.js",
+    "migrate:2026-12": "node migrations/20261214_expense_rules_smtp_khata_link.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

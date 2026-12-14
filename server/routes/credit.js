@@ -3,6 +3,22 @@ const router = express.Router();
 const pool = require('../db');
 const { authenticateToken, blockSalaryPayOperator } = require('../middleware/auth');
 const { recordActivityLog } = require('./activityLogs');
+const {
+  TRANSFER_CLASSIFICATIONS: KHATA_TRANSFER_CLASSIFICATIONS,
+  reconcileCustomerKhataTransfers,
+  queueKhataTransferCheck
+} = require('../utils/khataTransfer');
+
+// Khata entered after the linked employee's salary was settled moves to the next month
+// (utils/khataTransfer.js). Views bring the account up to date before reading; a failure
+// only delays the transfer (the payroll report and the cron retry it).
+async function syncKhataTransfers(customerId) {
+  try {
+    await reconcileCustomerKhataTransfers(customerId);
+  } catch (err) {
+    console.error(`Khata transfer check failed for account ${customerId}:`, err.message);
+  }
+}
 
 router.use(blockSalaryPayOperator);
 // KSA (UTC+3) Current Month Helper
@@ -566,6 +582,38 @@ async function checkEmployeeKhataLink(employeeId, excludeCustomerId = null) {
   return null;
 }
 
+// Database guarantee that one employee is linked to at most one Khata account, in addition
+// to the checks in checkEmployeeKhataLink (which cannot stop two saves racing each other).
+// Skipped with a warning if old data already holds duplicate links.
+let employeeLinkIndexReady = null;
+function ensureEmployeeLinkUniqueIndex() {
+  if (!employeeLinkIndexReady) {
+    employeeLinkIndexReady = pool.query(
+      'CREATE UNIQUE INDEX IF NOT EXISTS uq_credit_customers_employee_id ON credit_customers (employee_id) WHERE employee_id IS NOT NULL'
+    ).catch(err => {
+      console.warn('[Khata] Could not add the one-Khata-per-employee index:', err.message);
+    });
+  }
+  return employeeLinkIndexReady;
+}
+
+const DUPLICATE_LINK_ERROR = 'This employee is already linked to another Khata account. An employee can have only one Khata account.';
+const isDuplicateLinkViolation = (err) => err && err.code === '23505' && String(err.constraint || '').includes('employee_id');
+
+// Employees already linked to a Khata account (every branch), so the forms can offer only
+// the employees that are still free.
+router.get('/linked-employees', async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT employee_id, id AS customer_id, name AS customer_name FROM credit_customers WHERE employee_id IS NOT NULL ORDER BY employee_id'
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Error fetching linked Khata employees:', error);
+    res.status(500).json({ error: 'Failed to load linked employees' });
+  }
+});
+
 router.post('/', async (req, res) => {
   const userRole = req.user?.role?.trim().toLowerCase();
   if (userRole === 'management') {
@@ -609,7 +657,13 @@ router.post('/', async (req, res) => {
   const finalPkgId = discount_package_id ? parseInt(discount_package_id, 10) : null;
   const finalEmployeeId = finalCategory === 'Employee' && employee_id ? parseInt(employee_id, 10) : null;
 
+  // A new Employee Khata must belong to a registered employee (no free-typed employee names).
+  if (finalCategory === 'Employee' && finalEmployeeId === null) {
+    return res.status(400).json({ error: 'Select the employee for this Khata account from the employee list.' });
+  }
+
   try {
+    await ensureEmployeeLinkUniqueIndex();
     if (finalEmployeeId !== null) {
       const linkError = await checkEmployeeKhataLink(finalEmployeeId);
       if (linkError) return res.status(400).json({ error: linkError });
@@ -662,6 +716,7 @@ router.post('/', async (req, res) => {
 
     res.status(201).json(result.rows[0]);
   } catch (error) {
+    if (isDuplicateLinkViolation(error)) return res.status(400).json({ error: DUPLICATE_LINK_ERROR });
     console.error('Error adding credit customer:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -692,10 +747,27 @@ router.put('/:id', async (req, res) => {
   } = req.body;
 
   try {
-    // Linking (or re-linking) an employee: same checks as when the account is created.
+    await ensureEmployeeLinkUniqueIndex();
+    const currentRes = await pool.query('SELECT employee_id FROM credit_customers WHERE id = $1', [id]);
+    if (currentRes.rows.length === 0) return res.status(404).json({ error: 'Credit customer not found' });
+    const currentEmployeeId = currentRes.rows[0].employee_id;
+
+    // Once a Khata is linked to an employee, Edit cannot replace or remove that employee
+    // (neither directly nor by moving the account out of the Employee category).
+    if (currentEmployeeId !== null && currentEmployeeId !== undefined) {
+      const requestedEmpId = employee_id === undefined ? currentEmployeeId : (employee_id ? parseInt(employee_id, 10) : null);
+      if (requestedEmpId !== currentEmployeeId) {
+        return res.status(400).json({ error: 'This Khata account is already linked to an employee. The linked employee cannot be changed or removed.' });
+      }
+      if (category !== undefined && category !== 'Employee') {
+        return res.status(400).json({ error: 'This Khata account is linked to an employee, so its category must stay Employee.' });
+      }
+    }
+
+    // Linking an employee to an unlinked account: same checks as when the account is created.
     const linkTarget = employee_id && (category === undefined || category === 'Employee')
       ? parseInt(employee_id, 10) : null;
-    if (linkTarget !== null) {
+    if (linkTarget !== null && linkTarget !== currentEmployeeId) {
       const linkError = await checkEmployeeKhataLink(linkTarget, parseInt(id, 10));
       if (linkError) return res.status(400).json({ error: linkError });
     }
@@ -793,6 +865,7 @@ router.put('/:id', async (req, res) => {
     if (result.rows.length === 0) return res.status(404).json({ error: 'Credit customer not found' });
     res.json(result.rows[0]);
   } catch (error) {
+    if (isDuplicateLinkViolation(error)) return res.status(400).json({ error: DUPLICATE_LINK_ERROR });
     console.error('Error updating credit customer:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -835,6 +908,7 @@ router.delete('/:id', async (req, res) => {
 router.get('/:id/monthly-summary', async (req, res) => {
   const { id } = req.params;
   try {
+    await syncKhataTransfers(id);
     const summaryRes = await pool.query(`
       SELECT 
         COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) AS month,
@@ -890,6 +964,7 @@ router.get('/:id/ledger', async (req, res) => {
   const { month, classification, from_date, to_date, with_meta } = req.query;
 
   try {
+    await syncKhataTransfers(id);
     let query = `
       SELECT 
         ct.*,
@@ -1193,6 +1268,7 @@ router.post('/:id/payment', async (req, res) => {
     }
 
     await client.query('COMMIT');
+    queueKhataTransferCheck(id);
     res.json(updateResult.rows[0]);
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1244,6 +1320,10 @@ router.put('/transactions/:txId', async (req, res) => {
       return res.status(404).json({ error: 'Transaction not found.' });
     }
     const oldTx = oldTxRes.rows[0];
+    if (KHATA_TRANSFER_CLASSIFICATIONS.includes(oldTx.classification)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This is an automatic Khata transfer to the next month. Edit or delete the original Khata entry instead; the transfer follows it.' });
+    }
 
     // 2. Fetch customer
     const custRes = await client.query(
@@ -1335,6 +1415,7 @@ router.put('/transactions/:txId', async (req, res) => {
     });
 
     await client.query('COMMIT');
+    queueKhataTransferCheck(oldTx.credit_customer_id);
     res.json({
       success: true,
       message: 'Transaction modified successfully.',
@@ -1370,6 +1451,10 @@ router.delete('/transactions/:txId', async (req, res) => {
       return res.status(404).json({ error: 'Transaction not found.' });
     }
     const oldTx = oldTxRes.rows[0];
+    if (KHATA_TRANSFER_CLASSIFICATIONS.includes(oldTx.classification)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This is an automatic Khata transfer to the next month. Delete the original Khata entry instead; its transfer is removed with it.' });
+    }
 
     const custRes = await client.query(
       'SELECT id, name, balance FROM credit_customers WHERE id = $1 FOR UPDATE',
@@ -1421,6 +1506,7 @@ router.delete('/transactions/:txId', async (req, res) => {
     });
 
     await client.query('COMMIT');
+    queueKhataTransferCheck(oldTx.credit_customer_id);
     res.json({
       success: true,
       message: 'Transaction deleted and balance reversed successfully.',
@@ -1549,6 +1635,7 @@ router.post('/:id/reset-balance', async (req, res) => {
     });
 
     await client.query('COMMIT');
+    queueKhataTransferCheck(id);
     res.json({
       success: true,
       message: `Balance for ${customer.name} has been reset to 0.00 successfully.`,

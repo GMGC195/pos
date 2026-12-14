@@ -5,6 +5,12 @@ const Pusher = require('pusher');
 const pool = require('../db');
 const { authenticateToken, isAdmin } = require('../middleware/auth');
 const { clampBreakLogsToDutyWindow } = require('../utils/attendanceHelper');
+const { khataCarryIn } = require('../utils/khataCarryIn');
+const {
+  TRANSFER_CLASSIFICATIONS: KHATA_TRANSFER_CLASSIFICATIONS,
+  setKhataTransferAuditLogger,
+  reconcileAllKhataTransfers
+} = require('../utils/khataTransfer');
 const { computeTotalExpense, EXPENSE_COMPONENTS, DEFAULT_EXPENSE_RULES, normalizeExpenseRules } = require('../utils/totalExpense');
 const {
   adjustmentAddAction,
@@ -273,6 +279,10 @@ async function recordSalaryAuditLog(clientOrPool, {
   }
 }
 
+// Khata moved to the next month after a salary was settled is recorded in the salary
+// session records (utils/khataTransfer.js).
+setKhataTransferAuditLogger(recordSalaryAuditLog);
+
 // One employee's month totals, computed exactly like the payroll page (read-only).
 async function getSalarySnapshot(employeeId, month) {
   if (!employeeId || !isValidMonthStr(month)) return null;
@@ -324,16 +334,54 @@ const getMonthName = (monthStr) => {
   return `${months[monthNum - 1]} ${year}`;
 };
 
+// Everything utils/khataCarryIn.js needs for these Khata accounts, before `month`:
+// ledger entries, payroll records and the time of the last salary payment per month.
+// Returns { [employeeId]: { entries, records, lastPaymentAt } }.
+async function loadKhataCarryInputs(db, accounts, month) {
+  const out = {};
+  const custToEmp = {};
+  accounts.forEach(a => {
+    out[a.employee_id] = { entries: [], records: [], lastPaymentAt: {}, paidByMonth: {} };
+    custToEmp[a.customer_id] = a.employee_id;
+  });
+  const custIds = accounts.map(a => a.customer_id);
+  const empIds = accounts.map(a => a.employee_id);
+  if (custIds.length === 0) return out;
+
+  const [entriesRes, recordsRes, paymentsRes] = await Promise.all([
+    db.query(
+      `SELECT credit_customer_id, type, amount, billing_month, classification, payment_method, created_at
+       FROM credit_transactions
+       WHERE credit_customer_id = ANY($1::int[])
+         AND COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $2`,
+      [custIds, month]
+    ),
+    db.query(
+      `SELECT employee_id, month, status, net_salary, paid_amount, paid_date
+       FROM employee_payroll_records WHERE employee_id = ANY($1::int[]) AND month < $2`,
+      [empIds, month]
+    ),
+    db.query(
+      `SELECT employee_id, month, MAX(created_at) AS last_at, SUM(amount) AS paid
+       FROM employee_payroll_payments WHERE employee_id = ANY($1::int[]) AND month < $2
+       GROUP BY employee_id, month`,
+      [empIds, month]
+    )
+  ]);
+  entriesRes.rows.forEach(t => { const e = custToEmp[t.credit_customer_id]; if (out[e]) out[e].entries.push(t); });
+  recordsRes.rows.forEach(r => { if (out[r.employee_id]) out[r.employee_id].records.push(r); });
+  paymentsRes.rows.forEach(p => {
+    if (!out[p.employee_id]) return;
+    out[p.employee_id].lastPaymentAt[p.month] = p.last_at;
+    out[p.employee_id].paidByMonth[p.month] = p.paid;
+  });
+  return out;
+}
+
 // Khata the salary of `month` must deduct, calculated now from the ledger with the
 // same rule the payroll report uses: this month's Khata (salary-deduction payments
-// excluded) plus earlier unsettled Khata when the employee has no payroll record for
-// the previous month.
+// excluded) plus earlier Khata still owed (utils/khataCarryIn.js).
 async function computeKhataDueForSalary(client, custId, employeeId, month) {
-  const prevMonth = (() => {
-    const [y, m] = month.split('-').map(Number);
-    const d = new Date(Date.UTC(y, m - 2, 1));
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
-  })();
   const r = (await client.query(
     `SELECT
        COALESCE(SUM(CASE WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $2 THEN
@@ -342,22 +390,15 @@ async function computeKhataDueForSalary(client, custId, employeeId, month) {
                 AND COALESCE(classification, '') != 'Salary Deduction'
                 AND COALESCE(payment_method, '') != 'Salary Deduction' THEN -amount
               ELSE 0 END
-       ELSE 0 END), 0) AS this_month,
-       COALESCE(SUM(CASE WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $2 THEN
-         CASE WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-              WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -amount
-              ELSE 0 END
-       ELSE 0 END), 0) AS earlier
+       ELSE 0 END), 0) AS this_month
      FROM credit_transactions WHERE credit_customer_id = $1`,
     [custId, month]
   )).rows[0];
-  const hasPrev = (await client.query(
-    'SELECT 1 FROM employee_payroll_records WHERE employee_id = $1 AND month = $2', [employeeId, prevMonth]
-  )).rows.length > 0;
+  const inputs = (await loadKhataCarryInputs(client, [{ customer_id: custId, employee_id: employeeId }], month))[employeeId];
   // Signed: positive = the employee owes the shop (deducted from salary),
   // negative = the employee paid more than they took (added to salary).
   const thisMonth = round2(r.this_month);
-  const prior = hasPrev ? 0 : round2(r.earlier);
+  const prior = khataCarryIn({ month, ...inputs, isLocked: isSalaryMonthLocked });
   return round2(thisMonth + prior);
 }
 
@@ -1145,6 +1186,16 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
 
     // Get Khata credit customers mapped to employees with separate monthly balances
     const khataMap = {};
+    if (!opts.skipSync) {
+      // Khata entered after a salary was settled moves to the next month first, so the
+      // cards below show it as previous-month Khata. The deduction itself does not depend
+      // on it: khataCarryIn() counts the same Khata either way.
+      try {
+        await reconcileAllKhataTransfers();
+      } catch (trErr) {
+        console.error('Notice: automatic Khata transfer check failed:', trErr.message);
+      }
+    }
     try {
       const khataRes = await pool.query(
         'SELECT id, name, employee_id, balance, is_extra_pay, status FROM credit_customers WHERE employee_id IS NOT NULL'
@@ -1184,16 +1235,32 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
              END), 0) AS this_month_khata_orders,
              COALESCE(SUM(CASE
                WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
-                 AND type = 'CHARGE' THEN amount
+                 AND type = 'CHARGE'
+                 AND NOT (COALESCE(classification, '') = ANY($3::text[])) THEN amount
                ELSE 0
              END), 0) AS this_month_khata_manual,
              COALESCE(SUM(CASE
                WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
                  AND type = 'PAYMENT' AND order_id IS NULL
+                 AND NOT (COALESCE(classification, '') = ANY($3::text[]))
                  AND COALESCE(classification, '') != 'Salary Deduction'
                  AND COALESCE(payment_method, '') != 'Salary Deduction' THEN amount
                ELSE 0
              END), 0) AS this_month_khata_paid_back,
+             -- Automatic post-payment transfers (signed, positive = owed by the employee):
+             -- Khata received from the previous month, and Khata of this month moved on.
+             COALESCE(SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+                 AND classification = 'Khata Transfer In' THEN
+                 CASE WHEN type = 'CHARGE' THEN amount WHEN type = 'PAYMENT' THEN -amount ELSE 0 END
+               ELSE 0
+             END), 0) AS this_month_khata_transfer_in,
+             COALESCE(SUM(CASE
+               WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1
+                 AND classification = 'Khata Transfer Out' THEN
+                 CASE WHEN type = 'CHARGE' THEN amount WHEN type = 'PAYMENT' THEN -amount ELSE 0 END
+               ELSE 0
+             END), 0) AS this_month_khata_transfer_out,
              COALESCE(SUM(CASE
                WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $1 THEN
                  CASE 
@@ -1225,7 +1292,7 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
            FROM credit_transactions
            WHERE credit_customer_id = ANY($2::int[])
            GROUP BY credit_customer_id`,
-          [month, custIds]
+          [month, custIds, KHATA_TRANSFER_CLASSIFICATIONS]
         );
         breakdownRes.rows.forEach(b => {
           breakdownMap[b.credit_customer_id] = {
@@ -1233,6 +1300,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
             this_month_khata_orders: parseFloat(b.this_month_khata_orders || 0),
             this_month_khata_manual: parseFloat(b.this_month_khata_manual || 0),
             this_month_khata_paid_back: parseFloat(b.this_month_khata_paid_back || 0),
+            this_month_khata_transfer_in: parseFloat(b.this_month_khata_transfer_in || 0),
+            this_month_khata_transfer_out: parseFloat(b.this_month_khata_transfer_out || 0),
             prev_month_remaining_khata: parseFloat(b.prev_month_remaining_khata || 0),
             khata_transaction_deduction: b.khata_transaction_deduction === null
               ? null
@@ -1256,9 +1325,17 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         khataTransactionsByEmployee[c.employee_id].push(...transactions);
       });
 
+      // Earlier Khata still owed (incl. Khata entered late into an already settled month)
+      const carryInputs = await loadKhataCarryInputs(
+        pool,
+        khataRes.rows.map(c => ({ customer_id: c.id, employee_id: c.employee_id })),
+        month
+      );
+
       khataRes.rows.forEach(c => {
         const b = breakdownMap[c.id] || { this_month_khata: 0, prev_month_remaining_khata: 0 };
         khataMap[c.employee_id] = {
+          carry_in_khata: khataCarryIn({ month, ...(carryInputs[c.employee_id] || {}), isLocked: isSalaryMonthLocked }),
           customer_id: c.id,
           name: c.name,
           balance: parseFloat(c.balance || 0),
@@ -1266,6 +1343,8 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
           this_month_khata_orders: b.this_month_khata_orders || 0,
           this_month_khata_manual: b.this_month_khata_manual || 0,
           this_month_khata_paid_back: b.this_month_khata_paid_back || 0,
+          this_month_khata_transfer_in: b.this_month_khata_transfer_in || 0,
+          this_month_khata_transfer_out: b.this_month_khata_transfer_out || 0,
           prev_month_remaining_khata: b.prev_month_remaining_khata,
           khata_transaction_deduction: khataTransactionDeductionByEmployee[c.employee_id] ?? null,
           khata_transactions: khataTransactionsByEmployee[c.employee_id] || [],
@@ -1647,10 +1726,10 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
       // Signed: a negative Khata (employee paid more than they took) is owed to the
       // employee, so it becomes a negative deduction, i.e. it is added to the salary.
       const thisMKhata = parseFloat(khataInfo?.this_month_khata || 0);
-      let priorUnsettledKhata = 0;
-      if (!prevRecord) {
-        priorUnsettledKhata = parseFloat(khataInfo?.prev_month_remaining_khata || 0);
-      }
+      // Earlier Khata still owed: all open earlier Khata when there is no previous-month
+      // record (as before), plus Khata entered after an earlier salary was already settled
+      // (previously skipped). Same rule as the settlement at payment (utils/khataCarryIn.js).
+      const priorUnsettledKhata = parseFloat(khataInfo?.carry_in_khata || 0);
       const khataBalance = Math.round((thisMKhata + priorUnsettledKhata) * 100) / 100;
       let khataDeduction = 0;
 
@@ -1803,10 +1882,25 @@ async function computeMonthlyPayrollReport(month, branchFilter = null, opts = {}
         this_month_khata_orders: khataInfo ? khataInfo.this_month_khata_orders : 0,
         this_month_khata_manual: khataInfo ? khataInfo.this_month_khata_manual : 0,
         this_month_khata_paid_back: khataInfo ? khataInfo.this_month_khata_paid_back : 0,
+        this_month_khata_transfer_in: khataInfo ? khataInfo.this_month_khata_transfer_in : 0,
+        this_month_khata_transfer_out: khataInfo ? khataInfo.this_month_khata_transfer_out : 0,
         prev_month_remaining_khata: khataInfo ? khataInfo.prev_month_remaining_khata : 0,
         khata_transaction_deduction: khataInfo ? khataInfo.khata_transaction_deduction : null,
         khata_transactions: khataInfo ? khataInfo.khata_transactions : [],
         khata_deduction: khataDeduction,
+        // Khata actually settled on the Khata ledger for this month's salary (the
+        // 'Salary Deduction' entry written when the salary is paid); null until then.
+        khata_settlement: (() => {
+          const settlements = (khataInfo?.khata_transactions || [])
+            .filter(t => t.type === 'PAYMENT' && (t.classification === 'Salary Deduction' || t.payment_method === 'Salary Deduction'));
+          if (settlements.length === 0) return null;
+          const times = settlements.map(t => t.created_at).filter(Boolean).sort();
+          return {
+            // signed: positive = Khata deducted from salary, negative = Khata credit added to salary
+            amount: round2(settlements.reduce((sum, t) => sum + num(t.amount), 0)),
+            settled_at: times.length ? times[times.length - 1] : null
+          };
+        })(),
         attendance_days: empLogs,
         advance_balance: advanceBalance,
         advance_deduction: advanceDeduction,
@@ -3618,6 +3712,18 @@ router.post('/payments', authenticateToken, async (req, res) => {
   }
 
   const paidBy = actorOf(req);
+
+  // The salary as the Payroll screen shows it now (Khata, adjustments and attendance
+  // included). The saved record can be stale or missing (it used to be created with the
+  // base salary), which left fully paid salaries Partial and their Khata never settled.
+  let liveRow = null;
+  try {
+    const liveRows = await computeMonthlyPayrollReport(month, null, { employeeId: Number(employee_id), skipSync: true });
+    liveRow = liveRows.find(r => Number(r.id) === Number(employee_id)) || null;
+  } catch (liveErr) {
+    console.error('Payment: live salary calculation failed, using the saved record:', liveErr.message);
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -3661,8 +3767,20 @@ router.post('/payments', authenticateToken, async (req, res) => {
     );
 
     let netSalary = 0;
-    if (curRecordRes.rows.length > 0) {
-      netSalary = parseFloat(curRecordRes.rows[0].net_salary || 0);
+    const savedRec = curRecordRes.rows[0];
+    if (savedRec && savedRec.status === 'Paid') {
+      netSalary = parseFloat(savedRec.net_salary || 0); // Paid salaries stay frozen
+    } else if (liveRow) {
+      netSalary = round2(liveRow.net_salary);
+      if (savedRec) {
+        await client.query(
+          `UPDATE employee_payroll_records SET net_salary = $1, khata_deduction = $2, payable_salary = $3
+           WHERE employee_id = $4 AND month = $5`,
+          [netSalary, round2(liveRow.khata_deduction), round2(liveRow.payable_salary), employee_id, month]
+        );
+      }
+    } else if (savedRec) {
+      netSalary = parseFloat(savedRec.net_salary || 0);
     } else {
       const empRes = await client.query('SELECT salary FROM employees WHERE id = $1', [employee_id]);
       netSalary = parseFloat(empRes.rows[0]?.salary || 0);
@@ -3691,15 +3809,22 @@ router.post('/payments', authenticateToken, async (req, res) => {
       await client.query(
         `INSERT INTO employee_payroll_records (
            employee_id, month, base_salary, payable_salary, net_salary,
-           cash_paid, bank_paid, paid_amount, status, paid_date
-         ) VALUES ($1, $2, $3, $3, $3, $4, $5, $6, $7, $8)
+           cash_paid, bank_paid, paid_amount, status, paid_date, khata_deduction
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (employee_id, month) DO UPDATE SET
            cash_paid = EXCLUDED.cash_paid,
            bank_paid = EXCLUDED.bank_paid,
            paid_amount = EXCLUDED.paid_amount,
            status = EXCLUDED.status,
            paid_date = EXCLUDED.paid_date`,
-        [employee_id, month, netSalary, totalCash, totalBank, totalPaid, newStatus, insertPaidDate]
+        [
+          employee_id, month,
+          liveRow ? round2(liveRow.base_salary) : netSalary,
+          liveRow ? round2(liveRow.payable_salary) : netSalary,
+          netSalary,
+          totalCash, totalBank, totalPaid, newStatus, insertPaidDate,
+          liveRow ? round2(liveRow.khata_deduction) : 0
+        ]
       );
     }
 

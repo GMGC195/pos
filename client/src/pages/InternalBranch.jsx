@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import axios from '../api';
@@ -999,6 +1000,10 @@ function DishSearchDropdown({ value, imageUrl, dishes, popularityMap = {}, onSel
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState(value || '');
   const containerRef = useRef(null);
+  const dropdownRef = useRef(null);
+  // Viewport position of the open list. It is rendered in a portal so it can be wider than
+  // the field (full dish names stay readable) without being clipped by the form layout.
+  const [dropdownPos, setDropdownPos] = useState(null);
 
   const setOpenState = (open) => {
     setIsOpen(open);
@@ -1013,6 +1018,7 @@ function DishSearchDropdown({ value, imageUrl, dishes, popularityMap = {}, onSel
 
   useEffect(() => {
     function handleClickOutside(event) {
+      if (dropdownRef.current && dropdownRef.current.contains(event.target)) return;
       if (containerRef.current && !containerRef.current.contains(event.target)) {
         setOpenState(false);
       }
@@ -1020,6 +1026,46 @@ function DishSearchDropdown({ value, imageUrl, dishes, popularityMap = {}, onSel
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setDropdownPos(null);
+      return undefined;
+    }
+    const MARGIN = 8;
+    const PREFERRED_WIDTH = 440;
+    const MAX_LIST_HEIGHT = 280;
+    const place = () => {
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const viewportW = window.innerWidth;
+      const viewportH = window.innerHeight;
+      // At least as wide as the field, preferably wide enough for full dish names,
+      // never wider than the screen.
+      const width = Math.min(Math.max(rect.width, PREFERRED_WIDTH), viewportW - MARGIN * 2);
+      const left = Math.min(Math.max(rect.left, MARGIN), viewportW - MARGIN - width);
+      const spaceAbove = rect.top - MARGIN - 6;
+      const spaceBelow = viewportH - rect.bottom - MARGIN - 6;
+      // Opens upward as before; downward only when there is clearly more room below.
+      const openUp = spaceAbove >= Math.min(MAX_LIST_HEIGHT, 180) || spaceAbove >= spaceBelow;
+      setDropdownPos({
+        left,
+        width,
+        openUp,
+        top: openUp ? null : rect.bottom + 6,
+        bottom: openUp ? viewportH - rect.top + 6 : null,
+        maxHeight: Math.max(120, Math.min(MAX_LIST_HEIGHT, openUp ? spaceAbove : spaceBelow))
+      });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [isOpen]);
 
   const safeDishes = Array.isArray(dishes) ? dishes : [];
 
@@ -1191,21 +1237,26 @@ function DishSearchDropdown({ value, imageUrl, dishes, popularityMap = {}, onSel
         </div>
       </div>
 
-      {/* Floating Dropdown with Ultra-High Z-Index & Elevation (Opens upward to prevent clipping) */}
-      {isOpen && (
+      {/* Floating Dropdown (portal, viewport-positioned): wider than the field when space allows,
+          always kept inside the screen; opens upward unless there is clearly more room below */}
+      {isOpen && dropdownPos && createPortal(
         <div
+          ref={dropdownRef}
           style={{
-            position: 'absolute',
-            bottom: 'calc(100% + 6px)',
-            top: 'auto',
-            left: 0,
-            right: 0,
-            maxHeight: 280,
+            position: 'fixed',
+            left: dropdownPos.left,
+            width: dropdownPos.width,
+            top: dropdownPos.top ?? 'auto',
+            bottom: dropdownPos.bottom ?? 'auto',
+            maxHeight: dropdownPos.maxHeight,
             overflowY: 'auto',
+            boxSizing: 'border-box',
             background: '#ffffff',
             borderRadius: 8,
             border: '2px solid #2563eb',
-            boxShadow: '0 -10px 25px -4px rgba(0,0,0,0.25), 0 -4px 10px -4px rgba(0,0,0,0.15)',
+            boxShadow: dropdownPos.openUp
+              ? '0 -10px 25px -4px rgba(0,0,0,0.25), 0 -4px 10px -4px rgba(0,0,0,0.15)'
+              : '0 10px 25px -4px rgba(0,0,0,0.25), 0 4px 10px -4px rgba(0,0,0,0.15)',
             zIndex: 9999999
           }}
         >
@@ -1270,14 +1321,15 @@ function DishSearchDropdown({ value, imageUrl, dishes, popularityMap = {}, onSel
 
                 {/* Dish Name */}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flex: 1, minWidth: 0, gap: 8 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: '#1e293b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: '#1e293b', whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.3 }}>
                     {dish.name}
                   </span>
                 </div>
               </div>
             ))
           )}
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
@@ -5891,8 +5943,8 @@ export default function InternalBranch() {
                                 background: '#eff6ff',
                                 border: '1.5px solid #3b82f6',
                                 borderRadius: 6,
-                                padding: '8px 10px',
-                                fontSize: 12,
+                                padding: '0 8px',
+                                fontSize: 11.5,
                                 fontWeight: 700,
                                 color: '#1d4ed8',
                                 cursor: 'pointer',
@@ -5900,11 +5952,13 @@ export default function InternalBranch() {
                                 alignItems: 'center',
                                 gap: 4,
                                 whiteSpace: 'nowrap',
-                                height: 38
+                                height: 38,
+                                flexShrink: 0
                               }}
                               title="Open menu catalog to select dishes"
+                              aria-label="Open menu catalog"
                             >
-                              <BookOpen size={14} /> Open Menu
+                              <BookOpen size={14} /> Menu
                             </button>
                           </div>
                         </div>

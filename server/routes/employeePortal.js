@@ -343,9 +343,10 @@ router.get('/khata', async (req, res) => {
     if (custRes.rows.length === 0) {
       const matchRes = await pool.query(
         `SELECT * FROM credit_customers 
-         WHERE (category = 'Employee' AND (LOWER(TRIM(name)) = LOWER(TRIM($1)) OR (phone IS NOT NULL AND phone != '' AND phone = $2)))
+         WHERE employee_id IS NULL -- never take over a Khata that is already linked to another employee
+           AND ((category = 'Employee' AND (LOWER(TRIM(name)) = LOWER(TRIM($1)) OR (phone IS NOT NULL AND phone != '' AND phone = $2)))
             OR LOWER(TRIM(name)) = LOWER(TRIM($1))
-            OR reference = $3
+            OR reference = $3)
          ORDER BY (category = 'Employee') DESC, id ASC
          LIMIT 1`,
         [emp.name, emp.phone || '', emp.employee_id || `EMP-${emp.id}`]

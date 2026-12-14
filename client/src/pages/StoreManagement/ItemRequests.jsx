@@ -43,21 +43,10 @@ export default function ItemRequests({
   const [statusFilter, setStatusFilter] = useState('All');
   const [search, setSearch] = useState('');
 
-  // New Request Modal state
+  // New Request Modal state (the form itself lives in AddNewItemRequestModal).
+  // An unused copy of that form here read an undefined `selectedStoreId`, which threw a
+  // ReferenceError on every render and broke the Requisitions tab.
   const [showNewModal, setShowNewModal] = useState(false);
-  const [formData, setFormData] = useState({
-    store_id: selectedStoreId && selectedStoreId !== 'All' ? selectedStoreId : '',
-    branch: selectedBranch && selectedBranch !== 'All' ? selectedBranch : '',
-    item_name: '',
-    category_id: '',
-    unit: 'kg',
-    required_quantity: 10,
-    min_stock: 5,
-    suggested_vendor: '',
-    estimated_price: 0,
-    reason: ''
-  });
-  const [submitting, setSubmitting] = useState(false);
 
   // Approve Modal state
   const [approvingReq, setApprovingReq] = useState(null);

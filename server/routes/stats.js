@@ -110,7 +110,7 @@ router.get('/', authenticateToken, async (req, res) => {
       SELECT COALESCE(SUM(ct.amount), 0) as major_payment
       FROM credit_transactions ct
       JOIN credit_customers cc ON ct.credit_customer_id = cc.id
-      WHERE ct.type = 'PAYMENT' AND (ct.created_at AT TIME ZONE 'Asia/Riyadh')::date = ${targetDateExpr}
+      WHERE ct.type = 'PAYMENT' AND COALESCE(ct.classification, '') NOT IN ('Khata Transfer Out', 'Khata Transfer In') AND (ct.created_at AT TIME ZONE 'Asia/Riyadh')::date = ${targetDateExpr}
     `;
     let mpParams = [];
     if (branch && branch !== 'All') {

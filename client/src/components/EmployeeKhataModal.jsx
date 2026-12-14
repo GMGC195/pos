@@ -262,6 +262,10 @@ export default function EmployeeKhataModal({
                   const isPayment = ['PAYMENT', 'ORDER_CANCELLED'].includes(t.type);
                   const isSalaryDeduct = t.classification === 'Salary Deduction';
                   const isSettlementNotice = t.type === 'SETTLEMENT_NOTICE' || t.classification === 'Settlement History';
+                  // Automatic transfer of Khata entered after the salary was paid
+                  const transferLabel = t.classification === 'Khata Transfer Out'
+                    ? 'Moved to Next Month'
+                    : t.classification === 'Khata Transfer In' ? 'Previous Month Khata' : null;
                   const amt = parseFloat(t.amount || 0);
 
                   return (
@@ -278,11 +282,11 @@ export default function EmployeeKhataModal({
                           fontWeight: 700,
                           padding: '2px 6px',
                           borderRadius: 4,
-                          background: isSettlementNotice ? '#eff6ff' : isSalaryDeduct ? '#ecfdf5' : isDebit ? '#fef2f2' : '#f0fdf4',
-                          color: isSettlementNotice ? '#1d4ed8' : isSalaryDeduct ? '#047857' : isDebit ? '#b91c1c' : '#15803d',
-                          border: `1px solid ${isSettlementNotice ? '#bfdbfe' : isSalaryDeduct ? '#a7f3d0' : isDebit ? '#fecaca' : '#bbf7d0'}`
+                          background: transferLabel ? '#fff7ed' : isSettlementNotice ? '#eff6ff' : isSalaryDeduct ? '#ecfdf5' : isDebit ? '#fef2f2' : '#f0fdf4',
+                          color: transferLabel ? '#c2410c' : isSettlementNotice ? '#1d4ed8' : isSalaryDeduct ? '#047857' : isDebit ? '#b91c1c' : '#15803d',
+                          border: `1px solid ${transferLabel ? '#fed7aa' : isSettlementNotice ? '#bfdbfe' : isSalaryDeduct ? '#a7f3d0' : isDebit ? '#fecaca' : '#bbf7d0'}`
                         }}>
-                          {isSettlementNotice ? 'Settlement History' : isSalaryDeduct ? (amt < 0 ? 'Salary Credit' : 'Salary Deduction') : t.type}
+                          {transferLabel || (isSettlementNotice ? 'Settlement History' : isSalaryDeduct ? (amt < 0 ? 'Salary Credit' : 'Salary Deduction') : t.type)}
                         </span>
                       </td>
                       <td style={{ padding: '8px 10px', maxWidth: 260 }}>
