@@ -17,12 +17,17 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import { usePOS } from '../contexts/POSContext'
+import {
+  MENU_BRANCH_OPTIONS, DEFAULT_MENU_BRANCHES, INTERNAL_BRANCH,
+  parseItemBranches, menuBranchShort, sortMenuBranches,
+} from '../utils/menuBranches'
 
 const SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'REGULAR', 'HALF', 'FULL', 'HALF KG', '1 KG']
 
 const emptyForm = {
   name: '', category_ids: [], price: '', image_url: '',
-  size_options: [], status: 'Active', short_code: ''
+  size_options: [], status: 'Active', short_code: '',
+  available_branches: DEFAULT_MENU_BRANCHES,
 }
 
 const parseSizeOpt = (str, defaultPrice) => {
@@ -79,17 +84,7 @@ export default function Inventory() {
       (item.category_name && item.category_name.toLowerCase().includes(search.toLowerCase())) ||
       (item.short_code && item.short_code.toLowerCase().includes(search.toLowerCase()));
 
-    let branches = [];
-    if (Array.isArray(item.available_branches)) {
-      branches = item.available_branches;
-    } else if (typeof item.available_branches === 'string') {
-      try {
-        branches = JSON.parse(item.available_branches);
-      } catch (e) {
-        branches = item.available_branches.replace(/^{|}$/g, '').split(',').map(b => b.replace(/(^"|"$)/g, '').trim());
-      }
-    }
-    
+    const branches = parseItemBranches(item.available_branches);
     const matchesBranch = branchFilter === 'All' || branches.includes(branchFilter);
     return matchesCategory && matchesSearch && matchesBranch;
   });
@@ -112,13 +107,7 @@ export default function Inventory() {
           }).join(', ');
         }
         
-        let branches = [];
-        if (Array.isArray(item.available_branches)) {
-          branches = item.available_branches;
-        } else if (typeof item.available_branches === 'string') {
-          try { branches = JSON.parse(item.available_branches); } 
-          catch(e) { branches = item.available_branches.replace(/^{|}$/g, '').split(',').map(b=>b.replace(/(^"|"$)/g, '').trim()); }
-        }
+        const branches = sortMenuBranches(parseItemBranches(item.available_branches)).map(menuBranchShort);
 
         return {
           'Short Code': item.short_code || '',
@@ -161,7 +150,9 @@ export default function Inventory() {
       size_options: item.size_options || [],
       status: item.status,
       short_code: item.short_code || '',
+      available_branches: sortMenuBranches(parseItemBranches(item.available_branches)),
       _id: item.id,
+      _originalBranches: sortMenuBranches(parseItemBranches(item.available_branches)),
     })
     setImgPreview(item.image_url || '')
     setModal('edit')
@@ -190,8 +181,24 @@ export default function Inventory() {
     }));
   }
 
+  const toggleFormBranch = value => {
+    setForm(f => {
+      const current = f.available_branches || []
+      const next = current.includes(value) ? current.filter(b => b !== value) : [...current, value]
+      return { ...f, available_branches: sortMenuBranches(next) }
+    })
+  }
+
   const handleSave = async () => {
     if (!form.name) return toast.error('Item name is required')
+    const chosenBranches = sortMenuBranches(form.available_branches || [])
+    // On edit, visibility is sent only when it was changed, so existing items
+    // keep their saved visibility exactly as it is.
+    const branchesChanged = modal === 'add'
+      || chosenBranches.join('|') !== (form._originalBranches || []).join('|')
+    if (isAdmin && branchesChanged && chosenBranches.length === 0) {
+      return toast.error('Select at least one branch: R1, R2, R3 or INB')
+    }
     setSaving(true)
     try {
       const payload = {
@@ -203,6 +210,7 @@ export default function Inventory() {
         status: form.status,
         short_code: form.short_code,
       }
+      if (isAdmin && branchesChanged) payload.available_branches = chosenBranches
       if (modal === 'add') {
         const addRes = await axios.post('/api/items', payload)
         // Optimistic append to items list quickly to prevent flashing empty
@@ -216,7 +224,7 @@ export default function Inventory() {
       toast.success(modal === 'add' ? 'Item Added' : 'Item Updated')
     } catch (err) {
       console.error(err)
-      toast.error('Failed to save item.')
+      toast.error(err?.response?.data?.error || 'Failed to save item.')
     } finally {
       setSaving(false)
     }
@@ -303,20 +311,10 @@ export default function Inventory() {
 
   const toggleBranch = async (item, branchName) => {
     try {
-      let branches = [];
-      if (Array.isArray(item.available_branches)) {
-        branches = item.available_branches;
-      } else if (typeof item.available_branches === 'string') {
-        try {
-          branches = JSON.parse(item.available_branches);
-        } catch (e) {
-          branches = item.available_branches.replace(/^{|}$/g, '').split(',').map(b => b.replace(/(^"|"$)/g, '').trim());
-        }
-      }
-
+      const branches = parseItemBranches(item.available_branches);
       const newBranches = branches.includes(branchName)
         ? branches.filter(b => b !== branchName)
-        : [...branches, branchName];
+        : sortMenuBranches([...branches, branchName]);
       
       // Optimistic update
       setItems(prev => prev.map(i => i.id === item.id ? { ...i, available_branches: newBranches } : i));
@@ -352,6 +350,7 @@ export default function Inventory() {
             <option value="Branch 1">Restaurant 1</option>
             <option value="Branch 2">Restaurant 2</option>
             <option value="Branch 3">Restaurant 3</option>
+            <option value={INTERNAL_BRANCH}>Internal Branch (INB)</option>
           </select>
         )}
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 10 }}>
@@ -380,6 +379,7 @@ export default function Inventory() {
                 {isAdmin && <th>B1</th>}
                 {isAdmin && <th>B2</th>}
                 {isAdmin && <th>B3</th>}
+                {isAdmin && <th title="Internal Branch">INB</th>}
                 <th>Actions</th>
               </tr>
             </thead>
@@ -387,7 +387,7 @@ export default function Inventory() {
               {loading
                 ? Array.from({ length: 6 }).map((_, i) => (
                     <tr key={i}>
-                      {Array.from({ length: isAdmin ? 10 : 7 }).map((__, j) => (
+                      {Array.from({ length: isAdmin ? 12 : 8 }).map((__, j) => (
                         <td key={j}><div className="skeleton" style={{ height: 18, width: '80%', borderRadius: 4 }} /></td>
                       ))}
                     </tr>
@@ -452,7 +452,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={(item.available_branches || []).includes('Branch 1')}
+                              checked={parseItemBranches(item.available_branches).includes('Branch 1')}
                               onChange={() => toggleBranch(item, 'Branch 1')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 1"
@@ -465,7 +465,7 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={Array.isArray(item.available_branches) ? item.available_branches.includes('Branch 2') : (typeof item.available_branches === 'string' ? item.available_branches.includes('Branch 2') : false)}
+                              checked={parseItemBranches(item.available_branches).includes('Branch 2')}
                               onChange={() => toggleBranch(item, 'Branch 2')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 2"
@@ -478,10 +478,23 @@ export default function Inventory() {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                             <input 
                               type="checkbox" 
-                              checked={(item.available_branches || []).includes('Branch 3')}
+                              checked={parseItemBranches(item.available_branches).includes('Branch 3')}
                               onChange={() => toggleBranch(item, 'Branch 3')}
                               style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
                               title="Toggle Branch 3"
+                            />
+                          </div>
+                        </td>
+                      )}
+                      {isAdmin && (
+                        <td>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            <input
+                              type="checkbox"
+                              checked={parseItemBranches(item.available_branches).includes(INTERNAL_BRANCH)}
+                              onChange={() => toggleBranch(item, INTERNAL_BRANCH)}
+                              style={{ cursor: 'pointer', width: 20, height: 20, accentColor: 'var(--primary)' }}
+                              title="Toggle Internal Branch (INB)"
                             />
                           </div>
                         </td>
@@ -497,7 +510,7 @@ export default function Inventory() {
               }
               {!loading && filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
+                  <td colSpan={isAdmin ? 12 : 8} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
                     No items found. Click "Add New Item" to get started.
                   </td>
                 </tr>
@@ -627,6 +640,42 @@ export default function Inventory() {
                 </select>
               </div>
             </div>
+
+            {isAdmin && (
+              <div className="form-group">
+                <label>Branch Visibility</label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {MENU_BRANCH_OPTIONS.map(opt => {
+                    const checked = (form.available_branches || []).includes(opt.value)
+                    return (
+                      <label
+                        key={opt.value}
+                        title={opt.label}
+                        style={{
+                          display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', margin: 0,
+                          padding: '6px 12px', borderRadius: 8, fontWeight: 600, fontSize: 13,
+                          border: `1px solid ${checked ? 'var(--primary)' : 'var(--surface-2, #e5e7eb)'}`,
+                          background: checked ? 'rgba(255, 75, 75, 0.08)' : 'transparent',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleFormBranch(opt.value)}
+                          style={{ width: 16, height: 16, cursor: 'pointer', accentColor: 'var(--primary)' }}
+                        />
+                        {opt.short}
+                      </label>
+                    )
+                  })}
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
+                  {modal === 'edit' && (form._originalBranches || []).length === 0 && (form.available_branches || []).length === 0
+                    ? 'No branch set: shown in R1, R2 and R3 (not in INB). Select branches to restrict it.'
+                    : 'R1-R3 = restaurants, INB = Internal Branch. The item appears only where selected.'}
+                </div>
+              </div>
+            )}
 
             <div className="form-group">
               <label>Image URL</label>

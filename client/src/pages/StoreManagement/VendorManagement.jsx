@@ -19,6 +19,8 @@ import {
   Trash2
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
+import BranchCheckboxes from './BranchCheckboxes';
+import { BRANCH_CHOICES, CANONICAL_BRANCHES, branchesOf } from './storeUtils';
 
 export default function VendorManagement({ user }) {
   const canWrite = useMemo(() => {
@@ -58,6 +60,8 @@ export default function VendorManagement({ user }) {
   const [taxNumber, setTaxNumber] = useState('');
   const [paymentTerms, setPaymentTerms] = useState('Cash');
   const [notes, setNotes] = useState('');
+  // Branches the supplier serves (R1/R2/R3); all three by default
+  const [vendorBranches, setVendorBranches] = useState([...CANONICAL_BRANCHES]);
 
   const fetchVendors = async () => {
     setLoading(true);
@@ -94,6 +98,7 @@ export default function VendorManagement({ user }) {
       setTaxNumber(vendor.tax_number || '');
       setPaymentTerms(vendor.payment_terms || 'Cash');
       setNotes(vendor.notes || '');
+      setVendorBranches(branchesOf(vendor));
       try {
         const res = await axios.get(`/api/store/vendors/${vendor.id}/items`);
         setSelectedItemIds((res.data || []).map(it => it.item_id));
@@ -111,6 +116,7 @@ export default function VendorManagement({ user }) {
       setTaxNumber('');
       setPaymentTerms('Cash');
       setNotes('');
+      setVendorBranches([...CANONICAL_BRANCHES]);
       setSelectedItemIds([]);
     }
     setShowModal(true);
@@ -130,6 +136,7 @@ export default function VendorManagement({ user }) {
   const handleSaveVendor = async (e) => {
     e.preventDefault();
     if (!name.trim()) return toast.error('Vendor name is required');
+    if (vendorBranches.length === 0) return toast.error('Select at least one branch (R1, R2 or R3) for this supplier');
 
     setSaving(true);
     try {
@@ -143,6 +150,7 @@ export default function VendorManagement({ user }) {
         tax_number: taxNumber,
         payment_terms: paymentTerms,
         notes,
+        branches: vendorBranches,
         item_ids: selectedItemIds
       };
 
@@ -332,6 +340,13 @@ export default function VendorManagement({ user }) {
                         Tax #: {v.tax_number}
                       </div>
                     )}
+                    <div style={{ display: 'flex', gap: 4, marginTop: 3 }}>
+                      {BRANCH_CHOICES.filter(b => branchesOf(v).includes(b.id)).map(b => (
+                        <span key={b.id} style={{ fontSize: 10, fontWeight: 700, padding: '1px 6px', borderRadius: 4, background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' }}>
+                          {b.label}
+                        </span>
+                      ))}
+                    </div>
                   </td>
 
                   <td style={{ padding: '12px 12px' }}>
@@ -437,6 +452,9 @@ export default function VendorManagement({ user }) {
                   style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
                 />
               </div>
+
+              {/* Branches: the supplier is offered only in the branches ticked here */}
+              <BranchCheckboxes value={vendorBranches} onChange={setVendorBranches} label="Supplies Branches" />
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <div>

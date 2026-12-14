@@ -7,6 +7,7 @@ import toast from 'react-hot-toast';
 import { useAuth } from '../contexts/AuthContext';
 import { usePOS } from '../contexts/POSContext';
 import { getMenuItems as getCachedMenuItems } from '../utils/db';
+import { onlyInternalBranchItems } from '../utils/menuBranches';
 import { socket } from '../socket';
 import { 
   playIncomingTransferAlert, 
@@ -1342,7 +1343,7 @@ export default function InternalBranch() {
   const isSuperUser = userRole === 'admin' || userRole === 'developer';
 
   // POS Menu System integration
-  const { items: posItems, categories: posCategories, loadData: reloadPOSData } = usePOS();
+  const { items: posItems, categories: posCategories } = usePOS();
 
   // Active Tab - default to transfer_request so latest requests appear right away
   const location = useLocation();
@@ -1362,15 +1363,21 @@ export default function InternalBranch() {
 
   // Branches & Menu Items
   const [branches, setBranches] = useState(INITIAL_BRANCHES);
-  const [dishes, setDishes] = useState(() => (Array.isArray(posItems) && posItems.length > 0 ? posItems : []));
+  // Only menu items marked INB (Internal Branch) are offered on this page.
+  const [dishes, setDishes] = useState(() => onlyInternalBranchItems(posItems));
   const [loadingDishes, setLoadingDishes] = useState(false);
   const [popularityMap, setPopularityMap] = useState({ by_id: {}, by_name: {} });
+  // Set once /api/internal-branch/dishes answered: from then on the server list
+  // is the source of truth and POS / cache lists no longer replace it.
+  const serverDishesLoadedRef = useRef(false);
+  const posItemsRef = useRef(posItems);
 
-  // Sync dishes whenever POSContext items update
+  // Until the server list arrives, show the INB items already in POSContext
   useEffect(() => {
-    if (Array.isArray(posItems) && posItems.length > 0) {
-      setDishes(posItems);
-    }
+    posItemsRef.current = posItems;
+    if (serverDishesLoadedRef.current) return;
+    const inb = onlyInternalBranchItems(posItems);
+    if (inb.length > 0) setDishes(inb);
   }, [posItems]);
 
   // Load product popularity ranking from backend
@@ -1591,7 +1598,7 @@ export default function InternalBranch() {
 
   const allMenuCategories = useMemo(() => {
     const cats = new Set();
-    const list = Array.isArray(dishes) && dishes.length > 0 ? dishes : (Array.isArray(posItems) ? posItems : []);
+    const list = Array.isArray(dishes) ? dishes : [];
     list.forEach(d => {
       if (!d) return;
       const itemCats = Array.isArray(d.category_names)
@@ -1608,10 +1615,10 @@ export default function InternalBranch() {
       });
     }
     return ['All', ...Array.from(cats).sort()];
-  }, [dishes, posItems, posCategories]);
+  }, [dishes, posCategories]);
 
   const filteredBrowserDishes = useMemo(() => {
-    const list = Array.isArray(dishes) && dishes.length > 0 ? dishes : (Array.isArray(posItems) ? posItems : []);
+    const list = Array.isArray(dishes) ? dishes : [];
     const searchLower = (menuBrowserSearch || '').trim().toLowerCase();
     const matching = list.filter(d => {
       if (!d) return false;
@@ -1650,7 +1657,7 @@ export default function InternalBranch() {
       }
       return cleanA.localeCompare(cleanB);
     });
-  }, [dishes, posItems, menuBrowserSearch, menuBrowserCategory, popularityMap]);
+  }, [dishes, menuBrowserSearch, menuBrowserCategory, popularityMap]);
 
   const handleAddDishFromBrowser = (dish) => {
     if (!dish) return;
@@ -1748,51 +1755,45 @@ export default function InternalBranch() {
   const [audioEnabled, setAudioEnabled] = useState(true);
 
   // Fetch centralized dishes from POS system, IndexedDB cache, and APIs
+  // Every source is filtered to INB items: items assigned only to R1/R2/R3 never
+  // appear here. POSContext items are branch-filtered for order takers, so the
+  // server list (all INB items) is always fetched.
   const fetchDishes = useCallback(() => {
     setLoadingDishes(true);
 
-    // 1. If posItems is already in memory from POSContext, use immediately
-    if (Array.isArray(posItems) && posItems.length > 0) {
-      setDishes(posItems);
-      setLoadingDishes(false);
-      return;
+    // 1. INB items already in memory from POSContext, for instant display
+    const inbPos = onlyInternalBranchItems(posItemsRef.current);
+    if (!serverDishesLoadedRef.current && inbPos.length > 0) {
+      setDishes(inbPos);
     }
 
-    // 2. Check IndexedDB cache for instant display
+    // 2. IndexedDB cache for instant display (offline / slow network)
     getCachedMenuItems().then(cached => {
-      if (Array.isArray(cached) && cached.length > 0) {
-        setDishes(prev => prev.length > 0 ? prev : cached);
+      const inbCached = onlyInternalBranchItems(cached);
+      if (!serverDishesLoadedRef.current && inbCached.length > 0) {
+        setDishes(prev => prev.length > 0 ? prev : inbCached);
       }
     }).catch(console.error);
 
-    // 3. Centralized dishes endpoint
+    // 3. Centralized dishes endpoint (returns only INB items)
     axios.get('/api/internal-branch/dishes')
       .then(res => {
-        if (Array.isArray(res.data) && res.data.length > 0) {
-          setDishes(res.data);
-        } else {
-          // 4. Fallback to /api/items?all=true
-          return axios.get('/api/items?all=true').then(fallbackRes => {
-            if (Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0) {
-              setDishes(fallbackRes.data);
-            } else if (typeof reloadPOSData === 'function') {
-              reloadPOSData(true);
-            }
-          });
+        if (Array.isArray(res.data)) {
+          serverDishesLoadedRef.current = true;
+          setDishes(onlyInternalBranchItems(res.data));
         }
       })
       .catch(() => {
-        // 5. Fallback to /api/items?all=true
+        // 4. Fallback to the full catalog, filtered to INB
         return axios.get('/api/items?all=true')
           .then(fallbackRes => {
-            if (Array.isArray(fallbackRes.data) && fallbackRes.data.length > 0) {
-              setDishes(fallbackRes.data);
-            }
+            const inb = onlyInternalBranchItems(fallbackRes.data);
+            if (inb.length > 0) setDishes(inb);
           })
           .catch(err => console.error('Failed to load menu dishes:', err));
       })
       .finally(() => setLoadingDishes(false));
-  }, [posItems, reloadPOSData]);
+  }, []);
 
   const fetchHandoverUsers = useCallback(async () => {
     try {
@@ -5925,7 +5926,7 @@ export default function InternalBranch() {
                               <DishSearchDropdown
                                 value={row.dish_name}
                                 imageUrl={row.image_url}
-                                dishes={Array.isArray(dishes) && dishes.length > 0 ? dishes : (Array.isArray(posItems) ? posItems : [])}
+                                dishes={Array.isArray(dishes) ? dishes : []}
                                 popularityMap={popularityMap}
                                 excludedDishIds={trfDishRows.filter(r => r.id !== row.id && r.item_id).map(r => r.item_id)}
                                 excludedDishNames={trfDishRows.filter(r => r.id !== row.id && r.dish_name).map(r => r.dish_name)}
@@ -9475,7 +9476,7 @@ export default function InternalBranch() {
                             <DishSearchDropdown
                               value={row.dish_name}
                               imageUrl={row.image_url}
-                              dishes={Array.isArray(dishes) && dishes.length > 0 ? dishes : (Array.isArray(posItems) ? posItems : [])}
+                              dishes={Array.isArray(dishes) ? dishes : []}
                               popularityMap={popularityMap}
                               excludedDishIds={editDishRows.filter(r => r.id !== row.id && r.item_id).map(r => r.item_id)}
                               excludedDishNames={editDishRows.filter(r => r.id !== row.id && r.dish_name).map(r => r.dish_name)}
@@ -9818,7 +9819,9 @@ export default function InternalBranch() {
                   <Utensils size={40} color="#cbd5e1" style={{ margin: '0 auto 10px' }} />
                   <p style={{ margin: 0, fontWeight: 700, fontSize: 15, color: '#334155' }}>No dishes found</p>
                   <span style={{ fontSize: 12, color: '#94a3b8', display: 'block', marginBottom: 14 }}>
-                    Try adjusting your search query, or click reload to refresh from menu
+                    {dishes.length === 0
+                      ? 'No menu items are enabled for the Internal Branch yet. Tick INB on items in Menu Items, then reload.'
+                      : 'Try adjusting your search query, or click reload to refresh from menu'}
                   </span>
                   <button
                     type="button"

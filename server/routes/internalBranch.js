@@ -385,6 +385,10 @@ router.delete('/handover-users/:id', authenticateToken, async (req, res) => {
   }
 });
 
+// Only menu items explicitly assigned to the Internal Branch (INB) are offered
+// here; items visible only in R1/R2/R3 (or with no branch list) are excluded.
+const INB_VISIBLE_SQL = `i.available_branches IS NOT NULL AND jsonb_typeof(i.available_branches::jsonb) = 'array' AND i.available_branches::jsonb ? 'Internal Branch'`;
+
 // GET /api/internal-branch/dishes - Centralized menu dishes with smart popularity ranking (fail-safe)
 router.get('/dishes', authenticateToken, async (req, res) => {
   try {
@@ -419,6 +423,7 @@ router.get('/dishes', authenticateToken, async (req, res) => {
           GROUP BY ti.item_id, LOWER(TRIM(ti.dish_name))
         ) pop ON (i.id = pop.item_id OR LOWER(TRIM(i.name)) = pop.dish_name_clean)
         WHERE i.name IS NOT NULL AND TRIM(i.name) != ''
+          AND ${INB_VISIBLE_SQL}
       `;
       const params = [];
       if (search && search.trim()) {
@@ -448,6 +453,7 @@ router.get('/dishes', authenticateToken, async (req, res) => {
           0 as total_requested_qty
         FROM items i
         WHERE i.name IS NOT NULL AND TRIM(i.name) != ''
+          AND ${INB_VISIBLE_SQL}
       `;
       const fallbackParams = [];
       if (search && search.trim()) {

@@ -4,13 +4,18 @@ const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
+const { PRIMARY_STORES_SQL, monthlyStock } = require('./stockLedger');
+
+// Branch 1/2/3 rows come only from each branch's own store (the one Stock Entry and
+// Purchases post to); other locations labelled with the same branch are left out.
+const PRIMARY_STORE_FILTER = `(sl.branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3') OR inv.store_id IN (SELECT id FROM (${PRIMARY_STORES_SQL}) ps))`;
 
 // -------------------------------------------------------------
 // GET /api/store/inventory (List stock levels per location)
 // -------------------------------------------------------------
 router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'management', 'management store', 'store man', 'data entry']), async (req, res) => {
   try {
-    const { store_id, branch, category_id, search, low_stock_only } = req.query;
+    const { store_id, branch, category_id, search, low_stock_only, vendor_id } = req.query;
     const access = await enforceBranchAccess(req, res, { branch, store_id });
     if (!access.ok) return;
 
@@ -27,14 +32,48 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
         sl.name as store_name,
         sl.branch as store_branch,
         (inv.current_stock <= inv.min_stock_level) as is_low_stock,
-        GREATEST(0, inv.min_stock_level - inv.current_stock) as replenishment_needed
+        GREATEST(0, inv.min_stock_level - inv.current_stock) as replenishment_needed,
+        si.urdu_name,
+        si.default_vendor_id,
+        dv.name as default_vendor_name,
+        COALESCE(
+          (SELECT json_agg(DISTINCT v2.name) FROM store_vendor_items vi2
+             JOIN store_vendors v2 ON v2.id = vi2.vendor_id WHERE vi2.item_id = si.id),
+          '[]'::json
+        ) as vendor_names,
+        -- Everything received into this store (purchases), for Stock History
+        COALESCE((
+          SELECT SUM(pi.quantity) FROM store_purchase_items pi
+          JOIN store_purchases p ON p.id = pi.purchase_id
+          WHERE pi.item_id = si.id AND p.store_id = inv.store_id AND p.status = 'Received'
+        ), 0) as total_purchased,
+        COALESCE((
+          SELECT SUM(pi.quantity) FROM store_purchase_items pi
+          JOIN store_purchases p ON p.id = pi.purchase_id
+          WHERE pi.item_id = si.id AND p.store_id = inv.store_id AND p.status = 'Received'
+            AND ($VENDOR::int IS NULL OR p.vendor_id = $VENDOR::int)
+        ), 0) as vendor_purchased
       FROM store_inventory inv
       JOIN store_items si ON inv.item_id = si.id
       JOIN store_locations sl ON inv.store_id = sl.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
+      LEFT JOIN store_vendors dv ON dv.id = si.default_vendor_id
       WHERE si.status = 'Active'
+        -- an item is listed only in the branches it is assigned to
+        AND (sl.branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3') OR si.branches ? sl.branch)
+        AND ${PRIMARY_STORE_FILTER}
     `;
-    const params = [];
+    const vendorFilter = vendor_id && vendor_id !== 'All' ? parseInt(vendor_id, 10) : null;
+    const params = [Number.isFinite(vendorFilter) ? vendorFilter : null];
+    query = query.replace(/\$VENDOR/g, '$1');
+
+    if (params[0] !== null) {
+      // Items of this vendor: its default vendor, a linked supplier, or bought from it
+      query += ` AND (si.default_vendor_id = $1
+        OR EXISTS (SELECT 1 FROM store_vendor_items vi WHERE vi.item_id = si.id AND vi.vendor_id = $1)
+        OR EXISTS (SELECT 1 FROM store_purchase_items pi JOIN store_purchases p ON p.id = pi.purchase_id
+                   WHERE pi.item_id = si.id AND p.vendor_id = $1 AND p.store_id = inv.store_id))`;
+    }
 
     if (access.allowedBranches) {
       params.push(access.allowedBranches);
@@ -101,6 +140,7 @@ router.get('/alerts', authenticateToken, requireStoreRoles(['admin', 'developer'
       JOIN store_locations sl ON inv.store_id = sl.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
       WHERE si.status = 'Active' AND inv.current_stock <= inv.min_stock_level
+        AND ${PRIMARY_STORE_FILTER}
     `;
     const params = [];
 
@@ -120,6 +160,82 @@ router.get('/alerts', authenticateToken, requireStoreRoles(['admin', 'developer'
   } catch (err) {
     console.error('Error fetching inventory alerts:', err);
     res.status(500).json({ error: 'Failed to fetch alerts' });
+  }
+});
+
+// -------------------------------------------------------------
+// GET /api/store/inventory/monthly?branch=Branch 1&month=YYYY-MM
+// Month-wise stock per item: Opening (previous month's Remaining, carried forward),
+// Purchased, Available, Consumed (this month only), Adjustment and Remaining.
+// -------------------------------------------------------------
+router.get('/monthly', authenticateToken, requireStoreRoles(['admin', 'developer', 'management', 'management store', 'store man', 'data entry']), async (req, res) => {
+  try {
+    const { branch, vendor_id, category_id, search } = req.query;
+    const access = await enforceBranchAccess(req, res, { branch });
+    if (!access.ok) return;
+
+    const nowMonthRes = await pool.query("SELECT to_char((NOW() AT TIME ZONE 'Asia/Riyadh')::date, 'YYYY-MM') AS m");
+    const currentMonth = nowMonthRes.rows[0].m;
+    const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.month || '')) ? req.query.month : currentMonth;
+    if (month > currentMonth) {
+      return res.status(400).json({ error: 'Month cannot be in the future' });
+    }
+
+    const storesRes = await pool.query(PRIMARY_STORES_SQL);
+    let stores = storesRes.rows;
+    if (branch && branch !== 'All') stores = stores.filter(st => st.branch === branch);
+    if (access.allowedBranches) stores = stores.filter(st => access.allowedBranches.includes(st.branch));
+
+    const vendorId = vendor_id && vendor_id !== 'All' ? parseInt(vendor_id, 10) : null;
+    const catId = category_id && category_id !== 'All' ? parseInt(category_id, 10) : null;
+    const term = search && search.trim() ? `%${search.trim().toLowerCase()}%` : null;
+
+    const rows = [];
+    for (const st of stores) {
+      const itemsRes = await pool.query(`
+        SELECT si.id AS item_id, si.name AS item_name, si.item_code, si.arabic_name, si.urdu_name,
+               si.primary_unit, sc.name AS category_name, dv.name AS default_vendor_name
+        FROM store_items si
+        LEFT JOIN store_categories sc ON sc.id = si.category_id
+        LEFT JOIN store_vendors dv ON dv.id = si.default_vendor_id
+        WHERE si.status = 'Active' AND si.branches ? $1
+          AND ($2::int IS NULL OR si.category_id = $2)
+          AND ($3::int IS NULL OR si.default_vendor_id = $3
+               OR EXISTS (SELECT 1 FROM store_vendor_items vi WHERE vi.item_id = si.id AND vi.vendor_id = $3))
+          AND ($4::text IS NULL OR LOWER(si.name) LIKE $4 OR LOWER(si.item_code) LIKE $4
+               OR LOWER(COALESCE(si.arabic_name, '')) LIKE $4 OR LOWER(COALESCE(si.urdu_name, '')) LIKE $4)
+        ORDER BY sc.sort_order ASC NULLS LAST, si.name ASC
+      `, [st.branch, Number.isFinite(catId) ? catId : null, Number.isFinite(vendorId) ? vendorId : null, term]);
+      if (itemsRes.rows.length === 0) continue;
+
+      const ids = itemsRes.rows.map(r => r.item_id);
+      const figures = await monthlyStock(pool, { storeId: st.id, month, itemIds: ids });
+      const byItem = {};
+      figures.forEach(f => { byItem[f.item_id] = f; });
+      itemsRes.rows.forEach(it => {
+        const f = byItem[it.item_id] || {
+          opening_stock: 0, purchased: 0, available: 0, consumed: 0, consumed_value: 0, adjustment: 0, remaining: 0, min_stock_level: 0
+        };
+        rows.push({ ...it, store_id: st.id, store_branch: st.branch, ...f, is_low_stock: f.remaining <= f.min_stock_level });
+      });
+    }
+
+    // Months with stock activity, oldest first, up to the current month
+    const monthsRes = await pool.query(`
+      SELECT to_char(gs, 'YYYY-MM') AS m
+      FROM generate_series(
+        date_trunc('month', COALESCE(
+          (SELECT MIN(COALESCE(business_date, (created_at AT TIME ZONE 'Asia/Riyadh')::date)) FROM store_stock_history),
+          (NOW() AT TIME ZONE 'Asia/Riyadh')::date)),
+        date_trunc('month', (NOW() AT TIME ZONE 'Asia/Riyadh')::date),
+        INTERVAL '1 month') gs
+      ORDER BY 1 DESC
+    `);
+
+    res.json({ month, current_month: currentMonth, months: monthsRes.rows.map(r => r.m), rows });
+  } catch (err) {
+    console.error('Error fetching monthly stock:', err);
+    res.status(500).json({ error: 'Failed to fetch monthly stock' });
   }
 });
 
@@ -169,8 +285,8 @@ router.post('/adjust', authenticateToken, requireStoreRoles(['admin', 'developer
     await client.query(`
       INSERT INTO store_stock_history (
         store_id, item_id, movement_type, reference_id, quantity_change,
-        stock_before, stock_after, performed_by_name, reason
-      ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, $5, $6, $7, $8)
+        stock_before, stock_after, performed_by_name, reason, business_date
+      ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, $5, $6, $7, $8, (NOW() AT TIME ZONE 'Asia/Riyadh')::date)
     `, [
       store_id, item_id, `ADJ-${Date.now().toString().slice(-6)}`,
       qtyDiff, stockBefore, targetQty, userName, `${reason.trim()} ${notes ? '(' + notes.trim() + ')' : ''}`

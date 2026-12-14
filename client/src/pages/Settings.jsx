@@ -2075,7 +2075,7 @@ export default function Settings() {
                   </div>
                   
                   {/* System vs Employee Tabs */}
-                  <div style={{ display: 'flex', gap: '8px', padding: '16px 24px 0 24px', background: 'var(--surface-1)', overflowX: 'auto', whiteSpace: 'nowrap' }}>
+                  <div className="users-filter-strip" style={{ display: 'flex', gap: '8px', padding: '16px 24px 0 24px', background: 'var(--surface-1)', overflowX: 'auto', whiteSpace: 'nowrap' }}>
                     <button 
                       onClick={() => { setUserTypeTab('system'); setUserRoleFilter('Admin'); setUserBranchFilter('All'); }}
                       style={{
@@ -2109,7 +2109,7 @@ export default function Settings() {
                   </div>
                   
                   {/* Filters Bar */}
-                  <div style={{
+                  <div className="users-filter-strip" style={{
                     display: 'flex',
                     flexWrap: 'wrap',
                     gap: '12px',
@@ -2118,7 +2118,7 @@ export default function Settings() {
                     background: 'var(--surface-1)',
                     alignItems: 'center'
                   }}>
-                    <div style={{ flex: 1, minWidth: '240px', position: 'relative' }}>
+                    <div style={{ flex: '1 1 200px', minWidth: 0, position: 'relative' }}>
                       <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', display: 'flex', alignItems: 'center' }}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
                           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
@@ -2145,7 +2145,7 @@ export default function Settings() {
 
                   {/* Role Filters Row for System Users */}
                   {userTypeTab === 'system' && (
-                    <div style={{
+                    <div className="users-filter-strip" style={{
                       display: 'flex',
                       gap: '8px',
                       padding: '12px 24px 0',
@@ -2165,7 +2165,8 @@ export default function Settings() {
                             fontSize: '13px',
                             cursor: 'pointer',
                             fontWeight: 500,
-                            whiteSpace: 'nowrap'
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0
                           }}
                         >
                           {r}
@@ -2175,7 +2176,7 @@ export default function Settings() {
                   )}
                   
                   {/* Branch Filters Row */}
-                  <div style={{
+                  <div className="users-filter-strip" style={{
                     display: 'flex',
                     gap: '8px',
                     padding: '12px 24px',
@@ -2206,13 +2207,14 @@ export default function Settings() {
 
                   {/* Desktop Table View */}
                   <div className="users-table-wrap desktop-table-view" style={{ overflowX: 'auto', width: '100%' }}>
-                    <div style={{ minWidth: '800px' }}>
+                    <div style={{ minWidth: '720px' }}>
                       <table className="users-table" style={{ width: '100%' }}>
                         <thead>
                           <tr>
                             <th style={{ width: '50px' }}>#</th>
                             <th>User</th>
                             <th>Role</th>
+                            <th>Branch</th>
                             <th>Shift</th>
                             <th>Date Joined</th>
                             <th style={{ textAlign: 'right' }}>Actions</th>
@@ -2238,6 +2240,9 @@ export default function Settings() {
                                   {u.role === 'Admin' ? <ShieldCheck size={14} /> : u.role === 'Developer' ? <Shield size={14} /> : <User size={14} />}
                                   {u.role}
                                 </span>
+                              </td>
+                              <td style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', maxWidth: 180 }}>
+                                {userBranchText(u)}
                               </td>
                               <td style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
                                 {u.role === 'Employee' ? (
@@ -3238,6 +3243,17 @@ export default function Settings() {
             flex: 1 !important;
             min-height: 40px !important;
           }
+          .settings-team-actions {
+            flex-wrap: wrap !important;
+          }
+          .users-filter-strip {
+            padding-left: 4px !important;
+            padding-right: 4px !important;
+            -webkit-overflow-scrolling: touch;
+          }
+          .form-actions-bar {
+            z-index: 5;
+          }
           .settings-content, .settings-card, .settings-form {
             max-width: 100%;
             overflow-x: hidden;
@@ -3536,6 +3552,14 @@ export default function Settings() {
   )
 }
 
+// Branch(es) a user is limited to; empty for roles that see every branch
+function userBranchText(u) {
+  const list = Array.isArray(u?.assigned_branches) && u.assigned_branches.length > 0
+    ? u.assigned_branches
+    : String(u?.branch || '').split(',').map(b => b.trim()).filter(Boolean);
+  return list.length ? list.join(', ') : 'All';
+}
+
 function UserMobileCard({ u, currentUser, onEdit, onDelete }) {
   const [showDropdown, setShowDropdown] = useState(false)
 
@@ -3578,10 +3602,15 @@ function UserMobileCard({ u, currentUser, onEdit, onDelete }) {
         <div>
           <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '2px' }}>{u.username}</div>
           <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '6px' }}>{u.email}</div>
-          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
             <span className={`role-badge ${u.role.toLowerCase()}`} style={{ fontSize: '10px', padding: '2px 8px' }}>
               {u.role}
             </span>
+            {userBranchText(u) !== 'All' && (
+              <span style={{ fontSize: '10.5px', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                • {userBranchText(u)}
+              </span>
+            )}
             {u.role === 'Operator' && (
               <span style={{ fontSize: '10.5px', color: 'var(--text-secondary)', fontWeight: 600 }}>
                 • Shift {u.shift || 'None'}

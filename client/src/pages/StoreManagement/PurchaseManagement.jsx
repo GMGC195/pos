@@ -72,6 +72,14 @@ export default function PurchaseManagement({
   const [formPaymentMethod, setFormPaymentMethod] = useState('Cash');
   const [formPaymentStatus, setFormPaymentStatus] = useState('Paid');
   const [formNotes, setFormNotes] = useState('');
+  // Suppliers assigned to the purchase branch (vendor branch checkboxes)
+  const [formVendors, setFormVendors] = useState([]);
+  // Current stock of the purchase branch per item (same figure Stock Entry saves to).
+  // Reloaded on branch change, after every purchase and when the app regains focus,
+  // so Available Qty is never an old number.
+  const [branchStock, setBranchStock] = useState({});
+  // Name of the vendor of a restored draft (it may be inactive or not assigned to the branch)
+  const [draftVendorName, setDraftVendorName] = useState('');
 
   // Category-wise progress state (persisted in PostgreSQL via Drafts)
   const [activeCategory, setActiveCategory] = useState('All');
@@ -134,6 +142,7 @@ export default function PurchaseManagement({
   const applyDraftToForm = (draft, items = []) => {
     setActiveDraftId(draft.id);
     pendingDraftItemsRef.current = items;
+    setDraftVendorName(draft.vendor_name || '');
     setFormVendorId(String(draft.vendor_id));
     if (draft.branch) setFormBranch(draft.branch);
     setFormInvoiceNumber(draft.invoice_number || '');
@@ -150,6 +159,74 @@ export default function PurchaseManagement({
     axios.get('/api/store/items?status=Active').then(r => setStoreItems(r.data || [])).catch(console.error);
     restoreActiveDraft();
   }, []);
+
+  // Only suppliers that serve the selected purchase branch can be chosen
+  useEffect(() => {
+    if (!formBranch || formBranch === 'All') { setFormVendors([]); return; }
+    let cancelled = false;
+    axios.get('/api/store/vendors', { params: { status: 'Active', branch: formBranch } })
+      .then(r => {
+        if (cancelled) return;
+        const list = r.data || [];
+        setFormVendors(list);
+        // Clear a vendor that does not serve this branch, but keep the vendor of an open draft
+        // (shown as not active for this branch) so the draft is never silently emptied.
+        if (!activeDraftIdRef.current) {
+          setFormVendorId(prev => (prev && !list.some(v => String(v.id) === String(prev)) ? '' : prev));
+        }
+      })
+      .catch(err => { if (!cancelled) { console.error(err); setFormVendors([]); } });
+    return () => { cancelled = true; };
+  }, [formBranch]);
+
+  const refreshBranchStock = React.useCallback(async () => {
+    if (!formBranch || formBranch === 'All') { setBranchStock({}); return; }
+    try {
+      const res = await axios.get('/api/store/inventory', { params: { branch: formBranch } });
+      const map = {};
+      (res.data || []).forEach(r => { map[String(r.item_id)] = parseFloat(r.current_stock) || 0; });
+      setBranchStock(map);
+    } catch (err) {
+      console.error('Error loading branch stock:', err);
+    }
+  }, [formBranch]);
+
+  useEffect(() => {
+    refreshBranchStock();
+    const onFocus = () => { if (document.visibilityState !== 'hidden') refreshBranchStock(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [refreshBranchStock]);
+
+  const availableOf = (line) => {
+    const key = String(line.item_id || '');
+    if (key && Object.prototype.hasOwnProperty.call(branchStock, key)) return branchStock[key];
+    return parseFloat(line.available_quantity) || 0;
+  };
+
+  const activeDraftIdRef = useRef(null);
+  useEffect(() => { activeDraftIdRef.current = activeDraftId; }, [activeDraftId]);
+
+  // "Payment Done" (checked by default). Unchecking = Credit Purchase: saved as Unpaid
+  // (Credit / Pending) and added to the vendor's outstanding balance.
+  const paymentDone = formPaymentStatus === 'Paid';
+  const handlePaymentDoneChange = (checked) => {
+    if (checked) {
+      setFormPaymentStatus('Paid');
+      if (formPaymentMethod === 'Credit') setFormPaymentMethod('Cash');
+      return;
+    }
+    const ok = window.confirm(
+      'Is this a Credit Purchase?\n\nThe purchase will be saved as Credit / Pending (Unpaid) and the amount will be added to the vendor\'s outstanding balance.'
+    );
+    if (!ok) return;
+    setFormPaymentStatus('Unpaid');
+    setFormPaymentMethod('Credit');
+  };
 
   useEffect(() => {
     fetchPurchases();
@@ -470,6 +547,7 @@ export default function PurchaseManagement({
       }
 
       resetFormAfterComplete();
+      refreshBranchStock();
       await Promise.all([fetchPurchases(), fetchDrafts()]);
       if (onPurchaseCreated) onPurchaseCreated();
       setPurchaseTab('list');
@@ -506,6 +584,7 @@ export default function PurchaseManagement({
       toast.success(res.data.message || 'Draft completed and inventory updated');
       if (activeDraftId === draft.id) {
         resetFormAfterComplete();
+      refreshBranchStock();
       }
       await Promise.all([fetchPurchases(), fetchDrafts()]);
       if (onPurchaseCreated) onPurchaseCreated();
@@ -521,6 +600,7 @@ export default function PurchaseManagement({
       toast.success('Draft deleted');
       if (activeDraftId === draft.id) {
         resetFormAfterComplete();
+      refreshBranchStock();
       }
       fetchDrafts();
     } catch (err) {
@@ -643,8 +723,8 @@ export default function PurchaseManagement({
               </div>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
-              <div>
+            <div className="purchase-head-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
+              <div className="purchase-head-vendor">
                 <label className="store-form-label">
                   Supplier / Vendor <span style={{ color: '#ef4444' }}>*</span>
                 </label>
@@ -659,8 +739,13 @@ export default function PurchaseManagement({
                   required
                   className="store-form-select"
                 >
-                  <option value="">Select Vendor...</option>
-                  {vendors.map(v => (
+                  <option value="">{formVendors.length ? 'Select Vendor...' : 'No supplier assigned to this branch'}</option>
+                  {formVendorId && !formVendors.some(v => String(v.id) === String(formVendorId)) && (
+                    <option value={formVendorId}>
+                      {draftVendorName || `Vendor #${formVendorId}`} (not active for this branch)
+                    </option>
+                  )}
+                  {formVendors.map(v => (
                     <option key={v.id} value={v.id}>
                       {v.name} {v.phone ? `(${v.phone})` : ''}
                     </option>
@@ -732,7 +817,7 @@ export default function PurchaseManagement({
                   className="store-form-select"
                 >
                   <option value="Paid">Paid</option>
-                  <option value="Unpaid">Unpaid</option>
+                  <option value="Unpaid">Unpaid (Credit / Pending)</option>
                   <option value="Partial">Partial</option>
                 </select>
               </div>
@@ -741,9 +826,9 @@ export default function PurchaseManagement({
 
           {/* Category-Wise Switchable Filter Pills */}
           {formVendorId && vendorCategories.length > 0 && (
-            <div className="store-card" style={{ padding: '10px 14px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflowX: 'auto', flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--text-secondary)', textTransform: 'uppercase', marginRight: 4 }}>
+            <div className="store-card purchase-cat-card" style={{ padding: '10px 14px' }}>
+              <div className="purchase-cat-pills" style={{ display: 'flex', alignItems: 'center', gap: 8, overflowX: 'auto', flexWrap: 'wrap' }}>
+                <span className="purchase-cat-label" style={{ fontSize: 11, fontWeight: 800, color: 'var(--text-secondary)', textTransform: 'uppercase', marginRight: 4 }}>
                   Categories:
                 </span>
                 <button
@@ -797,8 +882,8 @@ export default function PurchaseManagement({
           )}
 
           {/* Vendor Items Entry Table */}
-          <div className="store-card" style={{ padding: 0, overflow: 'hidden' }}>
-            <div style={{
+          <div className="store-card purchase-items-card" style={{ padding: 0, overflow: 'hidden' }}>
+            <div className="purchase-items-head" style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
@@ -811,12 +896,35 @@ export default function PurchaseManagement({
                 <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--text-primary)' }}>
                   Menu Items Received {activeCategory !== 'All' ? `— ${activeCategory}` : ''}
                 </h3>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                <span className="purchase-items-hint" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                   Enter Quantity Received and Total Price; Available Qty shows current {formatBranchLabel(formBranch)} stock.
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label
+                  title="Uncheck for a Credit Purchase (amount added to the vendor's outstanding)"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    fontSize: 12,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    border: paymentDone ? '1px solid rgba(16, 185, 129, 0.5)' : '1px solid #f59e0b',
+                    background: paymentDone ? 'rgba(16, 185, 129, 0.10)' : '#fef3c7',
+                    color: paymentDone ? '#065f46' : '#92400e'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={paymentDone}
+                    onChange={e => handlePaymentDoneChange(e.target.checked)}
+                  />
+                  {paymentDone ? 'Payment Done' : 'Credit Purchase (Pending)'}
+                </label>
                 <button
                   type="button"
                   onClick={() => {
@@ -903,7 +1011,7 @@ export default function PurchaseManagement({
                       style={{ background: qty > 0 ? 'rgba(16, 185, 129, 0.04)' : 'transparent' }}
                     >
                       {/* 1. Menu Item */}
-                      <div>
+                      <div className="pe-item">
                         {line.isFromVendor ? (
                           <div>
                             <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-primary)' }}>
@@ -939,10 +1047,11 @@ export default function PurchaseManagement({
                       </div>
 
                       {/* 2. Quantity Received */}
-                      <div>
-                        <label className="purchase-mobile-label">1. Quantity Received ({line.unit || 'Unit'})</label>
+                      <div className="pe-qty">
+                        <label className="purchase-mobile-label">Qty Received ({line.unit || 'Unit'})</label>
                         <input
                           type="number"
+                          inputMode="decimal"
                           step="any"
                           min="0"
                           placeholder="0"
@@ -958,8 +1067,8 @@ export default function PurchaseManagement({
                       </div>
 
                       {/* Available Quantity (Before this purchase) */}
-                      <div>
-                        <label className="purchase-mobile-label">Available Quantity ({formatBranchLabel(formBranch)})</label>
+                      <div className="pe-avail">
+                        <label className="purchase-mobile-label">Available ({formatBranchLabel(formBranch)})</label>
                         <div style={{
                           padding: '7px 10px',
                           borderRadius: 6,
@@ -971,15 +1080,16 @@ export default function PurchaseManagement({
                           fontSize: 12,
                           color: 'var(--secondary, #103C43)'
                         }}>
-                          {Number(line.available_quantity || 0).toLocaleString()} {line.unit}
+                          {Number(availableOf(line)).toLocaleString()} {line.unit}
                         </div>
                       </div>
 
                       {/* 3. Total Price */}
-                      <div>
-                        <label className="purchase-mobile-label">2. Total Price ({BRAND_CURRENCY})</label>
+                      <div className="pe-total">
+                        <label className="purchase-mobile-label">Total Price ({BRAND_CURRENCY})</label>
                         <input
                           type="number"
+                          inputMode="decimal"
                           step="any"
                           min="0"
                           placeholder="0.00"
@@ -991,8 +1101,8 @@ export default function PurchaseManagement({
                       </div>
 
                       {/* 4. Per Unit Price (Auto-calculated: Total Price / Quantity Received) */}
-                      <div>
-                        <label className="purchase-mobile-label">3. Per Unit Price (Auto)</label>
+                      <div className="pe-unit">
+                        <label className="purchase-mobile-label">Per Unit</label>
                         <div
                           style={{
                             padding: '8px 10px',
@@ -1011,7 +1121,7 @@ export default function PurchaseManagement({
                       </div>
 
                       {/* Remove Row */}
-                      <div style={{ textAlign: 'right' }}>
+                      <div className="pe-del" style={{ textAlign: 'right' }}>
                         <button
                           type="button"
                           onClick={() => setLineItems(prev => prev.filter(it => it !== line))}
@@ -1028,7 +1138,7 @@ export default function PurchaseManagement({
             </div>
 
             {/* Footer Totals & Action Buttons */}
-            <div style={{
+            <div className="purchase-footer" style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
@@ -1038,12 +1148,17 @@ export default function PurchaseManagement({
               background: 'var(--surface, #f9fafb)',
               borderTop: '1px solid var(--surface-2, #e5e7eb)'
             }}>
-              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+              <div className="purchase-footer-total" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
                 Items with quantity: <strong>{formTotals.activeCount}</strong> &nbsp;|&nbsp;
                 Grand Total: <strong style={{ fontSize: 16, color: 'var(--secondary)' }}>{BRAND_CURRENCY} {formTotals.grandTotal.toFixed(2)}</strong>
+                {!paymentDone && (
+                  <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: '#92400e', background: '#fef3c7', padding: '2px 8px', borderRadius: 10 }}>
+                    Credit — added to vendor outstanding
+                  </span>
+                )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div className="purchase-footer-actions" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   disabled={savingDraft || !formVendorId}
@@ -1074,7 +1189,7 @@ export default function PurchaseManagement({
                       gap: 6
                     }}
                   >
-                    <span>Save & Next Category</span>
+                    <span>Save & Next</span>
                     <ArrowRight size={15} />
                   </button>
                 )}

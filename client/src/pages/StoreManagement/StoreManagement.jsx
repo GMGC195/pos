@@ -14,7 +14,8 @@ import {
   BarChart3, 
   TrendingUp, 
   Settings, 
-  RefreshCw
+  RefreshCw,
+  Menu
 } from 'lucide-react';
 
 // Sub-components
@@ -28,18 +29,26 @@ import ItemRequests from './ItemRequests';
 import ConsumptionReports from './ConsumptionReports';
 import PriceComparison from './PriceComparison';
 import StoreSettings from './StoreSettings';
+import { STORE_VIEWS } from './storeView';
 
 export default function StoreManagement({ user: propUser }) {
   const { user: authUser } = useAuth();
-  const user = propUser || authUser;
 
-  // Store context for branch
+  // Store context for branch, Admin "Switch View" and the unsaved-changes guard
   const {
     selectedBranch,
-    refreshLocations
+    refreshLocations,
+    storeUser,
+    realIsAdmin,
+    viewAs,
+    setViewAs,
+    requestLeave
   } = useStore();
 
+  // The user the pages act as: the simulated view for an Admin who switched, else the real user
+  const user = storeUser || propUser || authUser;
   const userRole = (user?.role || '').trim().toLowerCase();
+  const activeView = STORE_VIEWS.find(v => v.id === viewAs) || STORE_VIEWS[0];
 
   // Exact requested 10-tab navigation order:
   // 1. Dashboard, 2. Purchases, 3. Stock Entry, 4. Stock History, 5. Suppliers,
@@ -59,6 +68,15 @@ export default function StoreManagement({ user: propUser }) {
 
   const tabs = React.useMemo(() => {
     if (userRole === 'developer' || userRole === 'admin') return allTabs;
+    const roleTabs = tabsForRole();
+    // A real Admin keeps Store Settings (with Switch View) in every simulated view
+    if (realIsAdmin && !roleTabs.some(t => t.id === 'settings')) {
+      return [...roleTabs, allTabs.find(t => t.id === 'settings')];
+    }
+    return roleTabs;
+  }, [userRole, realIsAdmin]);
+
+  function tabsForRole() {
     if (userRole === 'store man' || userRole === 'data entry') {
       return allTabs.filter(t => ['purchases', 'entry', 'history', 'items'].includes(t.id));
     }
@@ -69,7 +87,27 @@ export default function StoreManagement({ user: propUser }) {
       return allTabs.filter(t => ['dashboard', 'purchases', 'history', 'vendors', 'items', 'requests', 'reports', 'price-comparison', 'settings'].includes(t.id));
     }
     return allTabs.filter(t => ['items', 'history'].includes(t.id));
-  }, [userRole]);
+  }
+
+  // Store users (Store Man / Data Entry) work from phones: on small screens their store
+  // tabs move to a fixed bottom bar (icons + short labels). It hides while typing so it
+  // never covers an input.
+  const isStoreUserRole = userRole === 'store man' || userRole === 'data entry';
+  const SHORT_LABELS = { purchases: 'Purchase', entry: 'Stock Entry', history: 'History', items: 'Items' };
+  const [typing, setTyping] = useState(false);
+  React.useEffect(() => {
+    if (!isStoreUserRole) return undefined;
+    const isTextField = (el) => !!(el && el.matches &&
+      el.matches('input:not([type=checkbox]):not([type=radio]):not([type=date]):not([type=button]), textarea'));
+    const onIn = (e) => { if (isTextField(e.target)) setTyping(true); };
+    const onOut = () => setTimeout(() => setTyping(isTextField(document.activeElement)), 60);
+    document.addEventListener('focusin', onIn);
+    document.addEventListener('focusout', onOut);
+    return () => {
+      document.removeEventListener('focusin', onIn);
+      document.removeEventListener('focusout', onOut);
+    };
+  }, [isStoreUserRole]);
 
   // Navigation tab state
   const [activeTab, setActiveTab] = useState(() => {
@@ -84,6 +122,8 @@ export default function StoreManagement({ user: propUser }) {
   }, [tabs, activeTab]);
 
   const [dataRefreshKey, setDataRefreshKey] = useState(0);
+  // Reload every page when the Admin switches view (data is filtered differently)
+  React.useEffect(() => { setDataRefreshKey(prev => prev + 1); }, [viewAs]);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const handleRefresh = async () => {
@@ -103,7 +143,7 @@ export default function StoreManagement({ user: propUser }) {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, paddingBottom: 32 }}>
+    <div className={`store-shell${isStoreUserRole ? ' has-bottom-nav' : ''}${isStoreUserRole && typing ? ' is-typing' : ''}`} style={{ display: 'flex', flexDirection: 'column', gap: 18, paddingBottom: 32 }}>
       {/* Navigation Tabs Bar in clean horizontal row with Refresh button at far right */}
       <div 
         className="card store-nav-tabs-card"
@@ -138,7 +178,7 @@ export default function StoreManagement({ user: propUser }) {
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => tab.id !== activeTab && requestLeave(() => setActiveTab(tab.id))}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -206,6 +246,23 @@ export default function StoreManagement({ user: propUser }) {
           </button>
         </div>
       </div>
+
+      {/* Admin "Switch View" banner: what is shown and a one-click way back */}
+      {realIsAdmin && activeView.id !== 'admin' && (
+        <div style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap',
+          padding: '8px 14px', borderRadius: 10, background: '#fff7ed', border: '1px solid #fed7aa', color: '#9a3412', fontSize: 13
+        }}>
+          <span>
+            <strong>Viewing as {activeView.label}</strong> — menus, actions and data are limited exactly like that role.
+            Your Admin account is not changed.
+          </span>
+          <button type="button" className="store-btn store-btn-secondary" style={{ padding: '5px 12px', fontWeight: 700 }}
+            onClick={() => setViewAs('admin')}>
+            Back to Admin view
+          </button>
+        </div>
+      )}
 
       {/* Main Tab View Rendering */}
       <div>
@@ -286,10 +343,36 @@ export default function StoreManagement({ user: propUser }) {
           <StoreSettings
             key={`settings-${dataRefreshKey}`}
             user={user}
+            realIsAdmin={realIsAdmin}
             onLocationsChanged={refreshLocations}
           />
         )}
       </div>
+
+      {isStoreUserRole && (
+        <nav className={`store-bottom-nav${typing ? ' is-hidden' : ''}`} aria-label="Store navigation">
+          {tabs.map(tab => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                className={isActive ? 'active' : ''}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => tab.id !== activeTab && requestLeave(() => setActiveTab(tab.id))}
+              >
+                <Icon size={20} strokeWidth={isActive ? 2.5 : 2} />
+                <span>{SHORT_LABELS[tab.id] || tab.label}</span>
+              </button>
+            );
+          })}
+          <button type="button" onClick={() => window.dispatchEvent(new Event('app:open-sidebar'))}>
+            <Menu size={20} />
+            <span>More</span>
+          </button>
+        </nav>
+      )}
     </div>
   );
 }

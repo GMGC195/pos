@@ -106,15 +106,30 @@ export default function Layout() {
     selectedBranch: storeSelectedBranch,
     setSelectedBranch: setStoreSelectedBranch,
     isBranchLocked: storeIsBranchLocked,
-    allowedBranches: storeAllowedBranches
+    allowedBranches: storeAllowedBranches,
+    requestLeave: storeRequestLeave
   } = useStore()
   const navigate = useNavigate()
+  // Unsaved Store Management changes (e.g. Stock Entry) ask Save as Draft / Discard first
+  const guardedNav = (e, to) => {
+    setIsSidebarOpen(false)
+    if (!storeRequestLeave) return
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1) return
+    e.preventDefault()
+    storeRequestLeave(() => navigate(to))
+  }
   const [alerts, setAlerts] = useState([])
   const [isNotifOpen, setIsNotifOpen] = useState(false)
   const [hasNewAlerts, setHasNewAlerts] = useState(false)
   const knownAlertIdsRef = useRef(new Set())
   const isInitialAlertFetchRef = useRef(true)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
+  // Pages can open the menu (e.g. the Store bottom bar's "More" button)
+  useEffect(() => {
+    const open = () => setIsSidebarOpen(true)
+    window.addEventListener('app:open-sidebar', open)
+    return () => window.removeEventListener('app:open-sidebar', open)
+  }, [])
   const [isProfileOpen, setIsProfileOpen] = useState(false)
   const location = useLocation()
 
@@ -741,7 +756,7 @@ export default function Layout() {
                   to={item.to}
                   end={item.to === '/'}
                   className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
-                  onClick={() => setIsSidebarOpen(false)}
+                  onClick={(e) => guardedNav(e, item.to)}
                 >
                   <span className="nav-icon">{item.icon}</span>
                   <span className="nav-label">{item.label}</span>
@@ -753,7 +768,7 @@ export default function Layout() {
           <NavLink 
             to="/settings" 
             className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
-            onClick={() => setIsSidebarOpen(false)}
+            onClick={(e) => guardedNav(e, '/settings')}
           >
             <span className="nav-icon"><Settings size={18} strokeWidth={2.2} /></span>
             <span className="nav-label">Settings</span>
@@ -761,7 +776,7 @@ export default function Layout() {
           <NavLink 
             to="/help-support" 
             className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
-            onClick={() => setIsSidebarOpen(false)}
+            onClick={(e) => guardedNav(e, '/help-support')}
           >
             <span className="nav-icon"><HelpCircle size={18} strokeWidth={2.2} /></span>
             <span className="nav-label">Help & Support</span>

@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { STORAGE_TOKEN_KEY, STORAGE_USER_KEY } from './branding'
+import { currentStoreViewHeader } from './pages/StoreManagement/storeView'
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '',
@@ -10,6 +11,14 @@ api.interceptors.request.use(config => {
   const token = localStorage.getItem(STORAGE_TOKEN_KEY)
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
+  }
+
+  // Store Management "Switch View" (Admin / Developer only; the server checks the real role)
+  if (String(config.url || '').startsWith('/api/store')) {
+    let realUser = null
+    try { realUser = JSON.parse(localStorage.getItem(STORAGE_USER_KEY) || 'null') } catch { realUser = null }
+    const view = currentStoreViewHeader(realUser)
+    if (view) config.headers['X-Store-View-As'] = view
   }
 
   // Prevent Hostinger / Nginx / LiteSpeed proxy from caching GET requests

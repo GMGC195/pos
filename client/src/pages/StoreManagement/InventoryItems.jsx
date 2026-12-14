@@ -24,12 +24,19 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { BRAND_CURRENCY } from '../../branding';
+import BranchCheckboxes from './BranchCheckboxes';
+import { CANONICAL_BRANCHES, branchesOf, findUnit, subUnitText } from './storeUtils';
+
+// Name fields and their language codes (automatic translation)
+const NAME_FIELDS = { name: 'en', urdu_name: 'ur', arabic_name: 'ar' };
 
 export default function InventoryItems({ user }) {
   const [items, setItems] = useState([]);
   const [categories, setCategories] = useState([]);
   const [units, setUnits] = useState([]);
   const [vendors, setVendors] = useState([]);
+  const [menuItems, setMenuItems] = useState([]);
+  const [vendorError, setVendorError] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Filters
@@ -44,12 +51,15 @@ export default function InventoryItems({ user }) {
   const [formData, setFormData] = useState({
     item_code: '',
     name: '',
+    urdu_name: '',
     arabic_name: '',
     category_id: '',
     primary_unit: 'kg',
     secondary_unit: '',
     unit_conversion_ratio: 1,
     default_vendor_id: '',
+    branches: [...CANONICAL_BRANCHES],
+    menu_item_ids: [],
     min_stock_level: 5,
     reorder_quantity: 10,
     last_purchase_price: 0,
@@ -57,6 +67,113 @@ export default function InventoryItems({ user }) {
     status: 'Active'
   });
   const [submitting, setSubmitting] = useState(false);
+  // ---------------------------------------------------------------------------------
+  // Item names in English / Urdu / Arabic with automatic translation.
+  // Typing a name translates it into the other two fields, but a field the user typed or
+  // corrected by hand is never overwritten; the same text is never translated twice.
+  // ---------------------------------------------------------------------------------
+  const nameOriginRef = useRef({ name: null, urdu_name: null, arabic_name: null }); // 'manual' | 'auto' | null
+  const lastTranslatedRef = useRef({});
+  const translateTimerRef = useRef(null);
+  const formDataRef = useRef(formData);
+  formDataRef.current = formData;
+  const [translating, setTranslating] = useState({});
+  const [translateNote, setTranslateNote] = useState('');
+
+  const resetNameTracking = (data) => {
+    const origin = {};
+    Object.keys(NAME_FIELDS).forEach(f => { origin[f] = data && String(data[f] || '').trim() ? 'manual' : null; });
+    nameOriginRef.current = origin;
+    lastTranslatedRef.current = {};
+    if (translateTimerRef.current) clearTimeout(translateTimerRef.current);
+    setTranslating({});
+    setTranslateNote('');
+  };
+
+  const runTranslation = async (sourceField, text) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (lastTranslatedRef.current[sourceField] === clean) return; // nothing new to translate
+    const targets = Object.keys(NAME_FIELDS).filter(f => f !== sourceField &&
+      (nameOriginRef.current[f] !== 'manual' || !String(formDataRef.current[f] || '').trim()));
+    if (targets.length === 0) return;
+    lastTranslatedRef.current[sourceField] = clean;
+    setTranslating(prev => ({ ...prev, ...Object.fromEntries(targets.map(t => [t, true])) }));
+    setTranslateNote('');
+    try {
+      const res = await axios.post('/api/store/translate', {
+        text: clean,
+        source: NAME_FIELDS[sourceField],
+        targets: targets.map(t => NAME_FIELDS[t])
+      });
+      // Ignore a late answer when the source text has changed meanwhile
+      if (String(formDataRef.current[sourceField] || '').trim() !== clean) return;
+      const tr = res.data?.translations || {};
+      const updates = {};
+      targets.forEach(t => {
+        const val = tr[NAME_FIELDS[t]];
+        if (val && nameOriginRef.current[t] !== 'manual') {
+          updates[t] = val;
+          nameOriginRef.current[t] = 'auto';
+        }
+      });
+      if (Object.keys(updates).length) setFormData(prev => ({ ...prev, ...updates }));
+      if (res.data?.errors && Object.keys(res.data.errors).length) {
+        setTranslateNote('Some translations were unavailable; please type them manually.');
+      }
+    } catch (err) {
+      lastTranslatedRef.current[sourceField] = null; // allow a retry on the next change
+      setTranslateNote(err.response?.data?.error || 'Automatic translation is unavailable right now; you can type the names manually.');
+    } finally {
+      setTranslating(prev => ({ ...prev, ...Object.fromEntries(targets.map(t => [t, false])) }));
+    }
+  };
+
+  const handleNameChange = (field, value) => {
+    setFormData(prev => ({ ...prev, [field]: value }));
+    nameOriginRef.current = { ...nameOriginRef.current, [field]: value.trim() ? 'manual' : null };
+    if (translateTimerRef.current) clearTimeout(translateTimerRef.current);
+    if (value.trim()) {
+      translateTimerRef.current = setTimeout(() => runTranslation(field, value), 800);
+    }
+  };
+
+  useEffect(() => () => { if (translateTimerRef.current) clearTimeout(translateTimerRef.current); }, []);
+
+  // ---------------------------------------------------------------------------------
+  // Branches, vendors and menu items
+  // ---------------------------------------------------------------------------------
+  const formBranches = Array.isArray(formData.branches) ? formData.branches : CANONICAL_BRANCHES;
+  // Only vendors that serve at least one of the item's branches
+  const vendorsForBranches = useMemo(
+    () => vendors.filter(v => (v.status || 'Active') !== 'Inactive' && branchesOf(v).some(b => formBranches.includes(b))),
+    [vendors, formBranches]
+  );
+
+  const handleBranchesChange = (next) => {
+    setFormData(prev => {
+      const stillOk = (vid) => {
+        const v = vendors.find(x => String(x.id) === String(vid));
+        return v && branchesOf(v).some(b => next.includes(b));
+      };
+      const updates = { branches: next };
+      if (prev.default_vendor_id && !stillOk(prev.default_vendor_id)) {
+        updates.default_vendor_id = '';
+        toast('The selected vendor does not serve these branches; please select a vendor again.', { icon: 'ℹ️' });
+      }
+      if (Array.isArray(prev.vendor_ids)) updates.vendor_ids = prev.vendor_ids.filter(stillOk);
+      return { ...prev, ...updates };
+    });
+  };
+
+  const [menuSearch, setMenuSearch] = useState('');
+  const visibleMenuItems = useMemo(() => {
+    const q = menuSearch.trim().toLowerCase();
+    return q ? menuItems.filter(m => `${m.name} ${m.category_name || ''}`.toLowerCase().includes(q)) : menuItems;
+  }, [menuItems, menuSearch]);
+
+  const selectedUnit = findUnit(units, formData.primary_unit);
+
 
   // Import Modal state
   const [showImportModal, setShowImportModal] = useState(false);
@@ -75,14 +192,16 @@ export default function InventoryItems({ user }) {
   // Load auxiliary data (categories, units, vendors)
   const fetchAuxData = async () => {
     try {
-      const [catsRes, unitsRes, vensRes] = await Promise.all([
+      const [catsRes, unitsRes, vensRes, menuRes] = await Promise.all([
         axios.get('/api/store/locations/categories'),
         axios.get('/api/store/locations/units'),
-        axios.get('/api/store/vendors')
+        axios.get('/api/store/vendors'),
+        axios.get('/api/store/items/menu-items').catch(() => ({ data: [] }))
       ]);
       setCategories(catsRes.data || []);
       setUnits(unitsRes.data || []);
       setVendors(vensRes.data || []);
+      setMenuItems(menuRes.data || []);
     } catch (err) {
       console.error('Error fetching categories or units:', err);
     }
@@ -119,11 +238,15 @@ export default function InventoryItems({ user }) {
   // Open modal for new item
   const handleAddNew = async () => {
     setEditingItem(null);
+    setVendorError('');
+    setMenuSearch('');
+    resetNameTracking(null);
     try {
       const res = await axios.get('/api/store/items/next-code');
       setFormData({
         item_code: res.data.nextCode || 'STR-1001',
         name: '',
+        urdu_name: '',
         arabic_name: '',
         category_id: categories.length > 0 ? categories[0].id : '',
         primary_unit: units.length > 0 ? units[0].short_code : 'kg',
@@ -131,6 +254,8 @@ export default function InventoryItems({ user }) {
         unit_conversion_ratio: 1,
         default_vendor_id: '',
         vendor_ids: [],
+        branches: [...CANONICAL_BRANCHES],
+        menu_item_ids: menuItems.map(m => m.id),
         min_stock_level: 5,
         reorder_quantity: 10,
         last_purchase_price: 0,
@@ -141,6 +266,7 @@ export default function InventoryItems({ user }) {
       setFormData({
         item_code: '',
         name: '',
+        urdu_name: '',
         arabic_name: '',
         category_id: categories.length > 0 ? categories[0].id : '',
         primary_unit: 'kg',
@@ -148,6 +274,8 @@ export default function InventoryItems({ user }) {
         unit_conversion_ratio: 1,
         default_vendor_id: '',
         vendor_ids: [],
+        branches: [...CANONICAL_BRANCHES],
+        menu_item_ids: menuItems.map(m => m.id),
         min_stock_level: 5,
         reorder_quantity: 10,
         last_purchase_price: 0,
@@ -161,9 +289,13 @@ export default function InventoryItems({ user }) {
   // Open modal for editing item
   const handleEdit = (item) => {
     setEditingItem(item);
+    setVendorError('');
+    setMenuSearch('');
+    resetNameTracking(item);
     setFormData({
       item_code: item.item_code || '',
       name: item.name || '',
+      urdu_name: item.urdu_name || '',
       arabic_name: item.arabic_name || '',
       category_id: item.category_id || '',
       primary_unit: item.primary_unit || 'kg',
@@ -171,6 +303,8 @@ export default function InventoryItems({ user }) {
       unit_conversion_ratio: item.unit_conversion_ratio || 1,
       default_vendor_id: item.default_vendor_id || '',
       vendor_ids: Array.isArray(item.vendor_ids) ? item.vendor_ids : (item.default_vendor_id ? [item.default_vendor_id] : []),
+      branches: branchesOf(item),
+      menu_item_ids: Array.isArray(item.menu_item_ids) ? item.menu_item_ids : [],
       min_stock_level: item.min_stock_level || 0,
       reorder_quantity: item.reorder_quantity || 0,
       last_purchase_price: item.last_purchase_price || 0,
@@ -189,6 +323,15 @@ export default function InventoryItems({ user }) {
     }
     if (!formData.primary_unit) {
       toast.error('Primary unit is required');
+      return;
+    }
+    if (!Array.isArray(formData.branches) || formData.branches.length === 0) {
+      toast.error('Select at least one branch (R1, R2 or R3)');
+      return;
+    }
+    if (!formData.default_vendor_id) {
+      setVendorError('Please select a vendor for this item.');
+      toast.error('Vendor is required');
       return;
     }
 
@@ -519,8 +662,13 @@ export default function InventoryItems({ user }) {
                     {/* Name & Arabic */}
                     <td>
                       <div style={{ fontWeight: 600, color: 'var(--text-primary, #111827)' }}>{item.name}</div>
+                      {item.urdu_name && (
+                        <div lang="ur" style={{ fontSize: 11, color: 'var(--text-secondary, #6b7280)', direction: 'rtl' }}>
+                          {item.urdu_name}
+                        </div>
+                      )}
                       {item.arabic_name && (
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary, #6b7280)', direction: 'rtl' }}>
+                        <div lang="ar" style={{ fontSize: 11, color: 'var(--text-secondary, #6b7280)', direction: 'rtl' }}>
                           {item.arabic_name}
                         </div>
                       )}
@@ -659,8 +807,8 @@ export default function InventoryItems({ user }) {
 
             <form onSubmit={handleSubmit}>
               <div className="store-modal-body">
-                <div className="store-form-grid-3">
-                  {/* ROW 1: Item Code, Name (English), Name (Arabic) */}
+                <div className="store-form-grid-auto">
+                  {/* Identity */}
                   <div className="store-form-group">
                     <label className="store-form-label">
                       Item Code <span style={{ color: 'var(--primary-dark, #d97706)' }}>*</span>
@@ -676,33 +824,39 @@ export default function InventoryItems({ user }) {
                     />
                   </div>
 
-                  <div className="store-form-group">
-                    <label className="store-form-label">
-                      Item Name (English) <span style={{ color: 'var(--red, #ef4444)' }}>*</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={formData.name}
-                      onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                      required
-                      placeholder="e.g. Mozzarella Cheese Block"
-                      className="store-form-input"
-                    />
-                  </div>
+                  {/* Names: English / Urdu / Arabic with automatic translation */}
+                  {[
+                    { field: 'name', label: 'English Name', required: true, dir: 'ltr', placeholder: 'e.g. Mozzarella Cheese Block' },
+                    { field: 'urdu_name', label: 'Urdu Name', dir: 'rtl', placeholder: 'مثال: موزریلا پنیر' },
+                    { field: 'arabic_name', label: 'Arabic Name', dir: 'rtl', placeholder: 'مثال: جبنة موزاريلا قالب' }
+                  ].map(f => (
+                    <div className="store-form-group" key={f.field}>
+                      <label className="store-form-label">
+                        {f.label} {f.required && <span style={{ color: 'var(--red, #ef4444)' }}>*</span>}
+                      </label>
+                      <input
+                        type="text"
+                        dir={f.dir}
+                        lang={NAME_FIELDS[f.field]}
+                        value={formData[f.field] || ''}
+                        onChange={(e) => handleNameChange(f.field, e.target.value)}
+                        required={!!f.required}
+                        placeholder={f.placeholder}
+                        className="store-form-input"
+                        aria-busy={!!translating[f.field]}
+                      />
+                      <span className="store-translate-hint">
+                        {translating[f.field] ? (<><RefreshCw size={11} className="spin" /> Translating…</>) : ' '}
+                      </span>
+                    </div>
+                  ))}
+                  {translateNote && (
+                    <div className="col-full" style={{ fontSize: 12, color: '#b45309', marginTop: -6 }}>
+                      {translateNote}
+                    </div>
+                  )}
 
-                  <div className="store-form-group">
-                    <label className="store-form-label">Item Name (Arabic)</label>
-                    <input
-                      type="text"
-                      dir="rtl"
-                      value={formData.arabic_name}
-                      onChange={(e) => setFormData({ ...formData, arabic_name: e.target.value })}
-                      placeholder="مثال: جبنة موزاريلا قالب"
-                      className="store-form-input"
-                    />
-                  </div>
-
-                  {/* ROW 2: Category, Primary Unit, Status */}
+                  {/* Classification & units */}
                   <div className="store-form-group">
                     <label className="store-form-label">Category</label>
                     <select
@@ -735,6 +889,18 @@ export default function InventoryItems({ user }) {
                     </select>
                   </div>
 
+                  {/* Sub-Unit comes from the selected unit (Store Settings → Units) */}
+                  <div className="store-form-group">
+                    <label className="store-form-label">Sub-Unit (from unit)</label>
+                    <div
+                      className="store-form-input"
+                      style={{ background: 'var(--surface, #f9fafb)', color: selectedUnit?.sub_unit ? 'var(--text-primary)' : 'var(--text-muted)', fontWeight: selectedUnit?.sub_unit ? 700 : 400 }}
+                      title="Set the Sub-Unit of each unit in Store Settings → Units"
+                    >
+                      {selectedUnit?.sub_unit ? `${selectedUnit.sub_unit} · ${subUnitText(selectedUnit)}` : 'None for this unit'}
+                    </div>
+                  </div>
+
                   <div className="store-form-group">
                     <label className="store-form-label">Status</label>
                     <select
@@ -745,75 +911,6 @@ export default function InventoryItems({ user }) {
                       <option value="Active">Active</option>
                       <option value="Inactive">Inactive</option>
                     </select>
-                  </div>
-
-                  {/* ROW 3: Default Supplier, Secondary Unit, Conversion Ratio */}
-                  <div className="store-form-group">
-                    <label className="store-form-label">Primary Supplier</label>
-                    <select
-                      value={formData.default_vendor_id}
-                      onChange={(e) => {
-                        const vid = e.target.value;
-                        const parsed = vid ? parseInt(vid, 10) : null;
-                        const curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
-                        const nextIds = parsed && !curr.includes(parsed) ? [...curr, parsed] : curr;
-                        setFormData({ ...formData, default_vendor_id: vid, vendor_ids: nextIds });
-                      }}
-                      className="store-form-select"
-                    >
-                      <option value="">None / Select</option>
-                      {vendors.map(v => (
-                        <option key={v.id} value={v.id}>{v.name}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="store-form-group col-span-3">
-                    <label className="store-form-label">
-                      Assigned Suppliers (Multiple Vendors Supported — {(formData.vendor_ids || []).length} selected)
-                    </label>
-                    <div style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      gap: 8,
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border, #e5e7eb)',
-                      background: 'var(--surface, #f9fafb)',
-                      maxHeight: 110,
-                      overflowY: 'auto'
-                    }}>
-                      {vendors.map(v => {
-                        const curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
-                        const checked = curr.includes(v.id);
-                        return (
-                          <label
-                            key={v.id}
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 6,
-                              padding: '4px 10px',
-                              borderRadius: 6,
-                              fontSize: 12,
-                              background: checked ? 'rgba(244, 180, 0, 0.14)' : 'white',
-                              border: checked ? '1px solid var(--primary)' : '1px solid #e5e7eb',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => {
-                                const next = checked ? curr.filter(id => id !== v.id) : [...curr, v.id];
-                                setFormData({ ...formData, vendor_ids: next });
-                              }}
-                            />
-                            <span>{v.name}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
                   </div>
 
                   <div className="store-form-group">
@@ -839,7 +936,7 @@ export default function InventoryItems({ user }) {
                     />
                   </div>
 
-                  {/* ROW 4: Cost Price, Min Stock, Suggested Reorder */}
+                  {/* Stock & price */}
                   <div className="store-form-group">
                     <label className="store-form-label">Cost Price ({BRAND_CURRENCY})</label>
                     <input
@@ -876,8 +973,116 @@ export default function InventoryItems({ user }) {
                     />
                   </div>
 
-                  {/* ROW 5: Notes / Description (Span 3 columns) */}
-                  <div className="store-form-group col-span-3">
+                  {/* Branches */}
+                  <div className="store-form-group col-full">
+                    <BranchCheckboxes value={formBranches} onChange={handleBranchesChange} label="Available in Branches" />
+                  </div>
+
+                  {/* Vendor: mandatory, chosen by hand, only vendors of these branches */}
+                  <div className="store-form-group">
+                    <label className="store-form-label">
+                      Vendor <span style={{ color: 'var(--red, #ef4444)' }}>*</span>
+                    </label>
+                    <select
+                      value={formData.default_vendor_id || ''}
+                      onChange={(e) => {
+                        const vid = e.target.value;
+                        const parsed = vid ? parseInt(vid, 10) : null;
+                        const curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
+                        const nextIds = parsed && !curr.includes(parsed) ? [...curr, parsed] : curr;
+                        setFormData({ ...formData, default_vendor_id: vid, vendor_ids: nextIds });
+                        if (vid) setVendorError('');
+                      }}
+                      className="store-form-select"
+                      aria-invalid={!!vendorError}
+                      style={vendorError ? { borderColor: '#ef4444' } : undefined}
+                    >
+                      <option value="">Select vendor…</option>
+                      {vendorsForBranches.map(v => (
+                        <option key={v.id} value={v.id}>{v.name}</option>
+                      ))}
+                    </select>
+                    {vendorError ? (
+                      <span style={{ fontSize: 11, color: '#dc2626' }}>{vendorError}</span>
+                    ) : vendorsForBranches.length === 0 ? (
+                      <span style={{ fontSize: 11, color: '#b45309' }}>No vendor serves the selected branches yet.</span>
+                    ) : null}
+                  </div>
+
+                  <div className="store-form-group col-full">
+                    <label className="store-form-label">
+                      Other Suppliers (optional — {(formData.vendor_ids || []).length} selected)
+                    </label>
+                    <div className="store-check-list" style={{ maxHeight: 110 }}>
+                      {vendorsForBranches.map(v => {
+                        const curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
+                        const checked = curr.includes(v.id);
+                        return (
+                          <label key={v.id}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const next = checked ? curr.filter(id => id !== v.id) : [...curr, v.id];
+                                setFormData({ ...formData, vendor_ids: next });
+                              }}
+                            />
+                            <span>{v.name}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Menu items that use this store item (all selected for a new item) */}
+                  <div className="store-form-group col-full">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <label className="store-form-label" style={{ margin: 0 }}>
+                        Menu Items ({(formData.menu_item_ids || []).length} of {menuItems.length} selected)
+                      </label>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          type="search"
+                          value={menuSearch}
+                          onChange={(e) => setMenuSearch(e.target.value)}
+                          placeholder="Search menu items"
+                          className="store-form-input"
+                          style={{ width: 180, padding: '5px 10px' }}
+                        />
+                        <button type="button" className="store-btn store-btn-secondary" style={{ padding: '5px 10px', fontSize: 12 }}
+                          onClick={() => setFormData({ ...formData, menu_item_ids: menuItems.map(m => m.id) })}>
+                          All
+                        </button>
+                        <button type="button" className="store-btn store-btn-secondary" style={{ padding: '5px 10px', fontSize: 12 }}
+                          onClick={() => setFormData({ ...formData, menu_item_ids: [] })}>
+                          None
+                        </button>
+                      </div>
+                    </div>
+                    <div className="store-check-list">
+                      {visibleMenuItems.length === 0 ? (
+                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No menu items found.</span>
+                      ) : visibleMenuItems.map(m => {
+                        const curr = Array.isArray(formData.menu_item_ids) ? formData.menu_item_ids : [];
+                        const checked = curr.includes(m.id);
+                        return (
+                          <label key={m.id} title={m.category_name ? `${m.name} — ${m.category_name}` : m.name}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => setFormData({
+                                ...formData,
+                                menu_item_ids: checked ? curr.filter(id => id !== m.id) : [...curr, m.id]
+                              })}
+                            />
+                            <span>{m.name}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="store-form-group col-full">
                     <label className="store-form-label">Notes / Description</label>
                     <textarea
                       rows="2"

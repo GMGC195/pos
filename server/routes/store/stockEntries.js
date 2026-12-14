@@ -4,6 +4,7 @@ const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isTodayOrYesterday, isOperationalStoreRole, getRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
+const { applyStockCount, sheetOpenings } = require('./stockLedger');
 
 // Helper to generate unique entry number (e.g. ENT-20261117-001)
 async function generateEntryNumber(client) {
@@ -80,7 +81,7 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
       });
     }
 
-    // 2. Query all active store items
+    // 2. Query the active store items assigned to this branch
     const allItemsRes = await pool.query(`
       SELECT 
         si.id as item_id,
@@ -97,13 +98,23 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
       LEFT JOIN store_categories sc ON si.category_id = sc.id
       LEFT JOIN store_inventory inv ON (inv.item_id = si.id AND inv.store_id = $1)
       WHERE si.status = 'Active'
+        AND ($2::text IS NULL OR si.branches ? $2::text)
       ORDER BY sc.sort_order ASC, si.name ASC
-    `, [parsedStoreId]);
+    `, [parsedStoreId, ['Branch 1', 'Branch 2', 'Branch 3'].includes(store.branch) ? store.branch : null]);
+    const entryDateStr = String(entry_date).slice(0, 10);
 
     // 3. For each item, resolve Previous Stock from last valid closing
     // If Day shift: previous is yesterday Night shift or last submitted entry
     // If Night shift: previous is today Day shift
     const sheetItems = [];
+    const openings = await sheetOpenings(pool, {
+      storeId: parsedStoreId,
+      entryDate: entryDateStr,
+      shift,
+      items: allItemsRes.rows
+        .filter(it => !savedItemsMap[it.item_id])
+        .map(it => ({ item_id: it.item_id, current_stock: parseFloat(it.current_inv_stock) || 0 }))
+    });
 
     for (const item of allItemsRes.rows) {
       if (savedItemsMap[item.item_id]) {
@@ -111,10 +122,10 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
         const saved = savedItemsMap[item.item_id];
         const prev = parseFloat(saved.previous_stock) || 0;
         const recv = parseFloat(saved.received_stock) || 0;
-        const handover = parseFloat(saved.handover_stock ?? saved.calculated_consumption) || 0;
+        const handover = parseFloat(saved.calculated_consumption ?? saved.handover_stock) || 0;
         const totalAvail = prev + recv;
-        const remaining = Math.max(0, totalAvail - handover);
-        const excess = Math.max(0, handover - totalAvail);
+        const remaining = parseFloat(saved.in_hand_stock) || 0;
+        const excess = parseFloat(saved.excess_consumption) || 0;
 
         sheetItems.push({
           item_id: item.item_id,
@@ -129,44 +140,23 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
           purchased_received: recv,
           handover_stock: handover,
           in_hand_stock: remaining,
+          // Counted In-Hand quantity as saved (the input of the Overhead / In-Hand column)
+          in_hand_count: parseFloat(saved.in_hand_stock) || 0,
+          is_saved: true,
+          stock_applied: !!saved.stock_applied,
+          base_available: totalAvail,
+          current_stock: parseFloat(item.current_inv_stock) || 0,
           calculated_consumption: handover,
           excess_consumption: excess,
           unit_cost: parseFloat(saved.unit_cost || item.last_purchase_price) || 0,
           notes: saved.notes || ''
         });
       } else {
-        // Check if any purchase deliveries occurred on this date for this item
-        const purRes = await pool.query(`
-          SELECT COALESCE(SUM(pi.quantity), 0) as total_received
-          FROM store_purchase_items pi
-          JOIN store_purchases p ON pi.purchase_id = p.id
-          WHERE p.store_id = $1 AND pi.item_id = $2 AND p.invoice_date = $3 AND p.status = 'Received'
-        `, [parsedStoreId, item.item_id, entry_date]);
-
-        const autoReceived = parseFloat(purRes.rows[0]?.total_received) || 0;
-
-        // Resolve last closing/remaining stock
-        let prevStock = 0;
-
-        // Subquery: find remaining stock from last submitted entry for this store & item
-        const lastEntryRes = await pool.query(`
-          SELECT sei.in_hand_stock 
-          FROM store_stock_entry_items sei
-          JOIN store_stock_entries se ON sei.entry_id = se.id
-          WHERE se.store_id = $1 
-            AND sei.item_id = $2 
-            AND se.status = 'Submitted'
-            AND (se.entry_date < $3 OR (se.entry_date = $3 AND se.shift = 'Day' AND $4 = 'Night'))
-          ORDER BY se.entry_date DESC, (CASE WHEN se.shift = 'Night' THEN 2 ELSE 1 END) DESC
-          LIMIT 1
-        `, [parsedStoreId, item.item_id, entry_date, shift]);
-
-        if (lastEntryRes.rows.length > 0) {
-          prevStock = parseFloat(lastEntryRes.rows[0].in_hand_stock) || 0;
-        } else {
-          // Fallback to current inventory stock MINUS today's purchase receipts so purchases are never counted twice
-          prevStock = Math.max(0, (parseFloat(item.current_inv_stock) || 0) - autoReceived);
-        }
+        // Previous Available = stock at the last count, Received = purchases recorded since,
+        // Available = current stock of this branch store (Purchases shows the same figure).
+        const opening = openings[item.item_id] || { previous: 0, received: 0, available: 0 };
+        const prevStock = opening.previous;
+        const autoReceived = opening.received;
 
         // Handover is NEVER autofilled — starts empty ('') for manual entry
         sheetItems.push({
@@ -182,6 +172,11 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
           purchased_received: autoReceived,
           handover_stock: '',
           in_hand_stock: prevStock + autoReceived,
+          in_hand_count: '',
+          is_saved: false,
+          stock_applied: false,
+          base_available: opening.available,
+          current_stock: parseFloat(item.current_inv_stock) || 0,
           calculated_consumption: 0,
           excess_consumption: 0,
           unit_cost: parseFloat(item.last_purchase_price) || 0,
@@ -207,6 +202,9 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
 // -------------------------------------------------------------
 router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer', 'store man', 'data entry']), async (req, res) => {
   const { store_id: rawStoreId, branch, entry_date, shift, action, items, notes } = req.body;
+  // partial: Save Item / Save Category / Save as Draft of the edited rows only — the rows
+  // sent are saved and every other saved row of the sheet is kept as it is.
+  const partial = req.body.partial === true || req.body.partial === 'true';
 
   if ((!rawStoreId && (!branch || branch === 'All')) || !entry_date || !shift) {
     return res.status(400).json({ error: 'Branch, entry date, and shift are required' });
@@ -248,6 +246,14 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     if (entry && entry.status === 'Submitted' && isSubmit) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'This shift has already been submitted and finalized.' });
+    }
+    if (entry && entry.status === 'Submitted' && partial) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This shift has already been submitted. Reopen it before changing quantities.' });
+    }
+    if (partial && isSubmit) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Submit the whole sheet, not part of it.' });
     }
 
     const userName = req.user?.username || req.user?.name || 'Store Staff';
@@ -292,83 +298,104 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
       entry = updRes.rows[0];
     }
 
-    // 2. Clear old items for this entry
-    await client.query('DELETE FROM store_stock_entry_items WHERE entry_id = $1', [entry.id]);
+    // 2. Rows already saved on this sheet (their old In-Hand is needed to apply edits as a
+    //    difference). A full save drops only unsent rows that never moved the stock.
+    const entryDateStr = String(entry_date).slice(0, 10);
+    const oldRowsRes = await client.query(
+      'SELECT * FROM store_stock_entry_items WHERE entry_id = $1 FOR UPDATE',
+      [entry.id]
+    );
+    const oldRows = {};
+    oldRowsRes.rows.forEach(r => { oldRows[r.item_id] = r; });
+    if (!partial) {
+      const sentIds = items.map(it => parseInt(it.item_id, 10)).filter(Number.isFinite);
+      await client.query(
+        'DELETE FROM store_stock_entry_items WHERE entry_id = $1 AND stock_applied = FALSE AND NOT (item_id = ANY($2::int[]))',
+        [entry.id, sentIds]
+      );
+    }
 
     // 3. Insert fresh items and calculate remaining / consumed stock
     for (const it of items) {
-      const prev = Math.max(0, parseFloat(it.previous_stock) || 0);
+      const oldRow = oldRows[it.item_id] || null;
+      // A row that already moved the stock keeps the server's Previous Available (an earlier
+      // count edit may have recalculated it since the sheet was loaded).
+      const prev = oldRow && oldRow.stock_applied
+        ? Math.max(0, parseFloat(oldRow.previous_stock) || 0)
+        : Math.max(0, parseFloat(it.previous_stock) || 0);
       const recv = Math.max(0, parseFloat(it.received_stock) || 0);
       const totalAvailable = prev + recv;
-      const handover = Math.max(0, parseFloat(it.handover_stock !== undefined && it.handover_stock !== '' ? it.handover_stock : it.calculated_consumption) || 0);
-
-      // Remaining Stock = Total Available - Handover (never negative)
-      const inHand = Math.max(0, totalAvailable - handover);
-      const consumption = handover;
-      const excessConsumption = Math.max(0, handover - totalAvailable);
+      // Overhead / In-Hand: the quantity counted in hand is entered and
+      //   Consumed = Total Available (previous + received) − In-Hand   (e.g. 10 − 9 = 1).
+      // Older clients send the consumed (handover) quantity instead; both are accepted.
+      const hasInHandCount = it.in_hand_count !== undefined && it.in_hand_count !== null && it.in_hand_count !== '';
+      let inHand;
+      let consumption;
+      let excessConsumption;
+      let handover;
+      if (hasInHandCount) {
+        inHand = Math.max(0, parseFloat(it.in_hand_count) || 0);
+        consumption = Math.max(0, Math.round((totalAvailable - inHand) * 1000) / 1000);
+        handover = consumption;
+        excessConsumption = 0;
+      } else {
+        handover = Math.max(0, parseFloat(it.handover_stock !== undefined && it.handover_stock !== '' ? it.handover_stock : it.calculated_consumption) || 0);
+        // Remaining Stock = Total Available - Handover (never negative)
+        inHand = Math.max(0, totalAvailable - handover);
+        consumption = handover;
+        excessConsumption = Math.max(0, handover - totalAvailable);
+      }
       const unitCost = parseFloat(it.unit_cost) || 0;
       const totalCost = Math.round(consumption * unitCost * 100) / 100;
       totalConsumptionVal += totalCost;
 
+      // Move the inventory (first save: stock = In-Hand; edit: by the difference only)
+      await applyStockCount(client, {
+        storeId: store_id,
+        itemId: it.item_id,
+        entryNumber: entry.entry_number,
+        entryDate: entryDateStr,
+        shift,
+        oldRow,
+        inHand,
+        received: recv,
+        consumption,
+        baseAvailable: it.base_available,
+        unitCost,
+        userName
+      });
+
       await client.query(`
         INSERT INTO store_stock_entry_items (
           entry_id, item_id, unit, previous_stock, received_stock,
-          in_hand_stock, calculated_consumption, handover_stock, excess_consumption, unit_cost, total_cost, notes
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          in_hand_stock, calculated_consumption, handover_stock, excess_consumption, unit_cost, total_cost, notes,
+          stock_applied, applied_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, clock_timestamp())
+        ON CONFLICT (entry_id, item_id) DO UPDATE SET
+          stock_applied = TRUE, applied_at = COALESCE(store_stock_entry_items.applied_at, EXCLUDED.applied_at),
+          unit = EXCLUDED.unit, previous_stock = EXCLUDED.previous_stock,
+          received_stock = EXCLUDED.received_stock, in_hand_stock = EXCLUDED.in_hand_stock,
+          calculated_consumption = EXCLUDED.calculated_consumption,
+          handover_stock = EXCLUDED.handover_stock, excess_consumption = EXCLUDED.excess_consumption,
+          unit_cost = EXCLUDED.unit_cost, total_cost = EXCLUDED.total_cost, notes = EXCLUDED.notes
       `, [
         entry.id, it.item_id, it.unit || 'KG',
         prev, recv, inHand, consumption, handover, excessConsumption, unitCost, totalCost, it.notes || null
       ]);
 
-      // If SUBMITTING, atomically update store_inventory and write audit history
-      if (isSubmit) {
-        // Fetch current stock before update
-        const curInvRes = await client.query(`
-          SELECT current_stock FROM store_inventory WHERE store_id = $1 AND item_id = $2
-        `, [store_id, it.item_id]);
-        const stockBefore = curInvRes.rows.length > 0 ? parseFloat(curInvRes.rows[0].current_stock) : 0;
-
-        await client.query(`
-          INSERT INTO store_inventory (
-            store_id, item_id, current_stock, last_closing_stock,
-            last_received_stock, last_consumption, last_entry_date, last_entry_shift, updated_at
-          ) VALUES ($1, $2, $3, $3, $4, $5, $6, $7, NOW())
-          ON CONFLICT (store_id, item_id) DO UPDATE
-          SET current_stock = EXCLUDED.current_stock,
-              last_closing_stock = EXCLUDED.last_closing_stock,
-              last_received_stock = EXCLUDED.last_received_stock,
-              last_consumption = EXCLUDED.last_consumption,
-              last_entry_date = EXCLUDED.last_entry_date,
-              last_entry_shift = EXCLUDED.last_entry_shift,
-              updated_at = NOW()
-        `, [
-          store_id, it.item_id, inHand, recv, consumption, entry_date, shift
-        ]);
-
-        // Write to store_stock_history
-        if (consumption > 0 || Math.abs(inHand - stockBefore) > 0.0001) {
-          await client.query(`
-            INSERT INTO store_stock_history (
-              store_id, item_id, movement_type, reference_id, quantity_change,
-              stock_before, stock_after, unit_price, total_value, performed_by_name, reason
-            ) VALUES ($1, $2, 'SHIFT_CONSUMPTION', $3, $4, $5, $6, $7, $8, $9, $10)
-          `, [
-            store_id, it.item_id, entry.entry_number,
-            -consumption, stockBefore, inHand,
-            unitCost, totalCost, userName,
-            `Shift ${shift} consumption submission (${entry_date})`
-          ]);
-        }
-      }
     }
 
-    // Update totals on entry
-    await client.query(`
+    // Update totals on entry (from every saved row, so partial saves add up)
+    const totalsRes = await client.query(`
       UPDATE store_stock_entries
-      SET total_items = $1,
-          total_consumption_value = $2
-      WHERE id = $3
-    `, [items.length, totalConsumptionVal, entry.id]);
+      SET total_items = t.cnt,
+          total_consumption_value = t.val
+      FROM (SELECT COUNT(*)::int AS cnt, COALESCE(SUM(total_cost), 0) AS val
+            FROM store_stock_entry_items WHERE entry_id = $1) t
+      WHERE id = $1
+      RETURNING total_items, total_consumption_value
+    `, [entry.id]);
+    totalConsumptionVal = parseFloat(totalsRes.rows[0]?.total_consumption_value) || totalConsumptionVal;
 
     await recordActivityLog(client, {
       module: 'Store',
@@ -384,8 +411,11 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     await client.query('COMMIT');
     res.json({
       success: true,
-      message: isSubmit ? 'Shift entry successfully submitted and stock updated.' : 'Draft saved successfully.',
+      message: isSubmit
+        ? 'Shift entry submitted. Stock is updated.'
+        : (partial ? `${items.length} item(s) saved. Stock is updated.` : 'Saved. Stock is updated.'),
       entry_id: entry.id,
+      saved_item_ids: items.map(it => it.item_id),
       status: isSubmit ? 'Submitted' : 'Draft'
     });
   } catch (err) {

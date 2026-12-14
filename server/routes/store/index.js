@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { ensureStoreManagementSchema } = require('./schema');
 const { authenticateToken, blockSalaryPayOperator } = require('../../middleware/auth');
-const { requireStoreRoles } = require('../../middleware/storeAuth');
+const { requireStoreRoles, applyStoreViewSimulation } = require('../../middleware/storeAuth');
 
 const ALL_STORE_ROLES = ['developer', 'admin', 'management', 'management store', 'store man', 'data entry'];
 
@@ -11,6 +11,9 @@ router.use(blockSalaryPayOperator);
 
 // Require authenticated user with a valid Store Management role
 router.use(authenticateToken, requireStoreRoles(ALL_STORE_ROLES));
+
+// Admin / Developer "Switch View": run the request as the chosen role and branch
+router.use(applyStoreViewSimulation);
 
 // Auto-verify and ensure independent schema tables exist
 ensureStoreManagementSchema();
@@ -29,5 +32,6 @@ router.use('/purchases', require('./purchases'));
 router.use('/vendors', require('./vendors'));
 router.use('/requests', require('./requests'));
 router.use('/reports', require('./reports'));
+router.use('/translate', require('./translate'));
 
 module.exports = router;

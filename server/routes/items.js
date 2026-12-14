@@ -4,13 +4,42 @@ const pool = require('../db');
 const { authenticateToken, blockSalaryPayOperator } = require('../middleware/auth');
 router.use(blockSalaryPayOperator);
 
+// Menu item visibility targets. 'Internal Branch' (short label INB) is an
+// independent option like R1/R2/R3: an item is visible there only when it is
+// explicitly assigned.
+const INTERNAL_BRANCH = 'Internal Branch';
+const MENU_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3', INTERNAL_BRANCH];
+const DEFAULT_MENU_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
+
 function normalizeBranch(b) {
   if (!b) return null;
   const lower = String(b).trim().toLowerCase();
-  if (lower === 'restaurant 1' || lower === 'r1') return 'Branch 1';
-  if (lower === 'restaurant 2' || lower === 'r2') return 'Branch 2';
-  if (lower === 'restaurant 3' || lower === 'r3') return 'Branch 3';
-  return b.trim();
+  if (lower === 'restaurant 1' || lower === 'r1' || lower === 'b1' || lower === 'branch 1') return 'Branch 1';
+  if (lower === 'restaurant 2' || lower === 'r2' || lower === 'b2' || lower === 'branch 2') return 'Branch 2';
+  if (lower === 'restaurant 3' || lower === 'r3' || lower === 'b3' || lower === 'branch 3') return 'Branch 3';
+  if (lower === 'inb' || lower === 'ib' || lower === 'internal branch' || lower === 'internal-branch') return INTERNAL_BRANCH;
+  return String(b).trim();
+}
+
+// Returns a clean, de-duplicated list of valid visibility values, or null when
+// the input is not an array or contains an unknown branch.
+function parseMenuBranches(value) {
+  let list = value;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { return null; }
+  }
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const raw of list) {
+    const b = normalizeBranch(raw);
+    if (!MENU_BRANCHES.includes(b)) return null;
+    if (!out.includes(b)) out.push(b);
+  }
+  return MENU_BRANCHES.filter(b => out.includes(b));
+}
+
+function isAdminOrDeveloper(user) {
+  return ['admin', 'developer'].includes(user?.role?.trim().toLowerCase());
 }
 
 // GET all items with category name
@@ -58,7 +87,12 @@ router.get('/', authenticateToken, async (req, res) => {
 
     if (targetBranch) {
       params.push(`%"${targetBranch}"%`);
-      query += ` AND (i.available_branches IS NULL OR i.available_branches::text = '[]' OR i.available_branches::text = 'null' OR i.available_branches::text LIKE $${params.length})`;
+      if (targetBranch === INTERNAL_BRANCH) {
+        // INB is opt-in: items with no explicit branch list are not shown there.
+        query += ` AND i.available_branches::text LIKE $${params.length}`;
+      } else {
+        query += ` AND (i.available_branches IS NULL OR i.available_branches::text = '[]' OR i.available_branches::text = 'null' OR i.available_branches::text LIKE $${params.length})`;
+      }
     }
 
     if (category && category !== 'All') {
@@ -101,15 +135,22 @@ router.post('/', authenticateToken, async (req, res) => {
   let { category_id, category_ids, name, price, image_url, size_options, status, short_code } = req.body;
   if (!category_ids && category_id) category_ids = [category_id];
   if (!category_ids) category_ids = [];
-  
+
+  const userRole = req.user.role?.trim().toLowerCase();
+  const isRestrictedRole = ['order taker', 'operator', 'cashier'].includes(userRole) && req.user.branch;
+  let available_branches = [...DEFAULT_MENU_BRANCHES];
+  if (isRestrictedRole) {
+    available_branches = [req.user.branch];
+  } else if (req.body.available_branches !== undefined && isAdminOrDeveloper(req.user)) {
+    const chosen = parseMenuBranches(req.body.available_branches);
+    if (!chosen) return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
+    if (chosen.length === 0) return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
+    available_branches = chosen;
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    let available_branches = ['Branch 1', 'Branch 2', 'Branch 3'];
-    const userRole = req.user.role?.trim().toLowerCase();
-    if (['order taker', 'operator', 'cashier'].includes(userRole) && req.user.branch) {
-      available_branches = [req.user.branch];
-    }
 
     const result = await client.query(
       `INSERT INTO items (category_id, name, price, image_url, size_options, status, available_branches, short_code)
@@ -185,11 +226,26 @@ router.put('/:id', authenticateToken, async (req, res) => {
       await client.query('COMMIT');
       return res.json(newItem);
     } else {
-      // Normal update
+      // Normal update. Branch visibility changes only when an Admin/Developer
+      // sends it; otherwise the item's existing visibility is kept as-is.
+      let branchesJson = null;
+      if (req.body.available_branches !== undefined && isAdminOrDeveloper(req.user)) {
+        const chosen = parseMenuBranches(req.body.available_branches);
+        if (!chosen) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
+        }
+        if (chosen.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Select at least one branch (R1, R2, R3 or INB).' });
+        }
+        branchesJson = JSON.stringify(chosen);
+      }
       const result = await client.query(
-        `UPDATE items SET category_id=$1, name=$2, price=$3, image_url=$4, size_options=$5, status=$6, short_code=$7
+        `UPDATE items SET category_id=$1, name=$2, price=$3, image_url=$4, size_options=$5, status=$6, short_code=$7,
+           available_branches = COALESCE($9::jsonb, available_branches)
          WHERE id=$8 RETURNING *`,
-        [category_id || null, name, price, image_url || '', size_options || [], status || 'Active', short_code || '', req.params.id]
+        [category_id || null, name, price, image_url || '', size_options || [], status || 'Active', short_code || '', req.params.id, branchesJson]
       );
       
       // Update item_categories
@@ -211,7 +267,10 @@ router.put('/:id', authenticateToken, async (req, res) => {
 
 // PATCH update available branches
 router.patch('/:id/branches', authenticateToken, async (req, res) => {
-  const { available_branches } = req.body;
+  const available_branches = parseMenuBranches(req.body.available_branches);
+  if (!available_branches) {
+    return res.status(400).json({ error: 'Invalid branch visibility. Allowed: R1, R2, R3, INB.' });
+  }
   try {
     const result = await pool.query(
       'UPDATE items SET available_branches = $1 WHERE id = $2 RETURNING *',

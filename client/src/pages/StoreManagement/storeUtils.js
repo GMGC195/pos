@@ -34,3 +34,24 @@ export const SHIFT_OPTIONS = [
   { id: 'Day', label: '☀️ Day' },
   { id: 'Night', label: '🌙 Night' }
 ];
+
+/**
+ * Units & Sub-Units: "1 KG = 1000 G" for a unit with a Sub-Unit, '' otherwise.
+ */
+export const subUnitText = (u) => (u?.sub_unit && Number(u.sub_unit_factor) > 0
+  ? `1 ${u.short_code} = ${Number(u.sub_unit_factor).toLocaleString()} ${u.sub_unit}`
+  : '');
+
+/** The unit record for a short code (case-insensitive). */
+export const findUnit = (units, code) =>
+  (units || []).find(u => String(u.short_code).toUpperCase() === String(code || '').toUpperCase()) || null;
+
+/** R1/R2/R3 labels for the canonical branches. */
+export const BRANCH_CHOICES = [
+  { id: 'Branch 1', label: 'R1' },
+  { id: 'Branch 2', label: 'R2' },
+  { id: 'Branch 3', label: 'R3' }
+];
+
+/** Branch list of a supplier / store item (all three when not set). */
+export const branchesOf = (row) => (Array.isArray(row?.branches) && row.branches.length > 0 ? row.branches : CANONICAL_BRANCHES);

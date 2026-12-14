@@ -1111,7 +1111,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-developer-token, Cache-Control, Pragma, Expires, X-Requested-With, Accept, Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-developer-token, Cache-Control, Pragma, Expires, X-Requested-With, Accept, Origin, X-Store-View-As');
   }
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
@@ -1125,7 +1125,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-developer-token', 'Cache-Control', 'Pragma', 'Expires', 'X-Requested-With', 'Accept', 'Origin'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-developer-token', 'Cache-Control', 'Pragma', 'Expires', 'X-Requested-With', 'Accept', 'Origin', 'X-Store-View-As'],
 }));
 
 // Handle preflight for all routes

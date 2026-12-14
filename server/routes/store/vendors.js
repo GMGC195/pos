@@ -2,14 +2,23 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken, isAdmin } = require('../../middleware/auth');
-const { requireStoreRoles } = require('../../middleware/storeAuth');
+const { requireStoreRoles, parseBranchList, branchListCondition, getUserAllowedBranches } = require('../../middleware/storeAuth');
+const { PRIMARY_STORES_SQL } = require('./stockLedger');
+
+// A supplier is used only in the branches it is assigned to (default: all three).
+async function vendorVisibleToUser(vendorId, user) {
+  const allowed = getUserAllowedBranches(user);
+  if (allowed === null) return true;
+  const r = await pool.query('SELECT 1 FROM store_vendors WHERE id = $1 AND branches ?| $2::text[]', [vendorId, allowed]);
+  return r.rows.length > 0;
+}
 
 // -------------------------------------------------------------
 // GET /api/store/vendors (List all vendors)
 // -------------------------------------------------------------
 router.get('/', authenticateToken, async (req, res) => {
   try {
-    const { status, search } = req.query;
+    const { status, search, branch } = req.query;
     let query = `
       SELECT 
         v.*,
@@ -19,6 +28,8 @@ router.get('/', authenticateToken, async (req, res) => {
       WHERE 1=1
     `;
     const params = [];
+    // Only suppliers assigned to the user's branches (and to ?branch= when given)
+    query += branchListCondition('v.branches', req.user, branch, params);
 
     if (status && status !== 'All') {
       params.push(status);
@@ -50,12 +61,17 @@ router.get('/:id/items', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'Valid vendor ID is required' });
   }
   try {
+    if (!(await vendorVisibleToUser(vendorId, req.user))) {
+      return res.status(403).json({ error: 'This supplier is not assigned to your branch.' });
+    }
     const hasBranch = branch && branch !== 'All' && branch !== 'undefined';
     const params = hasBranch ? [vendorId, branch] : [vendorId];
+    // Available Qty = stock of the branch's own store (the one Stock Entry and Purchases
+    // post to). Other store locations labelled with the same branch are not added in.
     const invJoin = hasBranch
-      ? `LEFT JOIN store_locations sl ON sl.branch = $2
-         LEFT JOIN store_inventory inv ON (inv.item_id = si.id AND inv.store_id = sl.id)`
-      : `LEFT JOIN store_inventory inv ON inv.item_id = si.id`;
+      ? `LEFT JOIN (${PRIMARY_STORES_SQL}) ps ON ps.branch = $2
+         LEFT JOIN store_inventory inv ON (inv.item_id = si.id AND inv.store_id = ps.id)`
+      : `LEFT JOIN store_inventory inv ON (inv.item_id = si.id AND inv.store_id IN (SELECT id FROM (${PRIMARY_STORES_SQL}) ps0))`;
 
     const result = await pool.query(`
       SELECT
@@ -75,6 +91,7 @@ router.get('/:id/items', authenticateToken, async (req, res) => {
       ${invJoin}
       WHERE si.status = 'Active'
         AND (si.default_vendor_id = $1 OR vi.vendor_id = $1)
+        ${hasBranch ? 'AND si.branches ? $2' : ''}
       GROUP BY si.id, si.item_code, si.name, si.arabic_name, si.primary_unit, si.category_id, si.last_purchase_price, sc.name, sc.sort_order
       ORDER BY sc.sort_order ASC NULLS LAST, si.name ASC
     `, params);
@@ -91,6 +108,9 @@ router.get('/:id/items', authenticateToken, async (req, res) => {
 router.get('/:id', authenticateToken, async (req, res) => {
   const { id } = req.params;
   try {
+    if (!(await vendorVisibleToUser(id, req.user))) {
+      return res.status(403).json({ error: 'This supplier is not assigned to your branch.' });
+    }
     const vRes = await pool.query('SELECT * FROM store_vendors WHERE id = $1', [id]);
     if (vRes.rows.length === 0) {
       return res.status(404).json({ error: 'Vendor not found' });
@@ -132,18 +152,21 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), a
   if (!name || !name.trim()) {
     return res.status(400).json({ error: 'Vendor name is required' });
   }
+  const branchList = parseBranchList(req.body.branches);
+  if (branchList.error) return res.status(400).json({ error: branchList.error });
 
   try {
     const result = await pool.query(`
       INSERT INTO store_vendors (
         name, contact_person, phone, whatsapp, email,
-        address, tax_number, payment_terms, notes, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Active')
+        address, tax_number, payment_terms, notes, status, branches
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Active', $10::jsonb)
       RETURNING *
     `, [
       name.trim(), contact_person?.trim() || null, phone?.trim() || null,
       whatsapp?.trim() || null, email?.trim() || null, address?.trim() || null,
-      tax_number?.trim() || null, payment_terms || 'Cash', notes || null
+      tax_number?.trim() || null, payment_terms || 'Cash', notes || null,
+      JSON.stringify(branchList.branches)
     ]);
 
     const createdVendor = result.rows[0];
@@ -175,6 +198,13 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
     name, contact_person, phone, whatsapp, email,
     address, tax_number, payment_terms, notes, status, item_ids
   } = req.body;
+  // Branches change only when sent (older clients leave them as they are)
+  let branchJson = null;
+  if (req.body.branches !== undefined) {
+    const branchList = parseBranchList(req.body.branches);
+    if (branchList.error) return res.status(400).json({ error: branchList.error });
+    branchJson = JSON.stringify(branchList.branches);
+  }
 
   try {
     const result = await pool.query(`
@@ -189,11 +219,12 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
           payment_terms = COALESCE($8, payment_terms),
           notes = COALESCE($9, notes),
           status = COALESCE($10, status),
+          branches = COALESCE($12::jsonb, branches),
           updated_at = NOW()
       WHERE id = $11 RETURNING *
     `, [
       name, contact_person, phone, whatsapp, email,
-      address, tax_number, payment_terms, notes, status, id
+      address, tax_number, payment_terms, notes, status, id, branchJson
     ]);
 
     if (result.rows.length === 0) {

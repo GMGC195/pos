@@ -238,17 +238,40 @@ router.get('/units', authenticateToken, async (req, res) => {
   }
 });
 
+// A Unit's Sub-Unit: the smaller unit it is counted in and how many of them make one Unit
+// (KG → G, 1000). Both empty = no Sub-Unit. Returns { sub_unit, sub_unit_factor } or { error }.
+function parseSubUnit(body, shortCode) {
+  const sub = typeof body.sub_unit === 'string' ? body.sub_unit.trim().toUpperCase() : '';
+  const rawFactor = body.sub_unit_factor;
+  if (!sub) {
+    if (rawFactor !== undefined && rawFactor !== null && rawFactor !== '' && parseFloat(rawFactor) !== 0) {
+      return { error: 'Choose the Sub-Unit for this conversion, or clear the conversion.' };
+    }
+    return { sub_unit: null, sub_unit_factor: null };
+  }
+  if (shortCode && sub === String(shortCode).trim().toUpperCase()) {
+    return { error: 'A unit cannot be its own Sub-Unit.' };
+  }
+  const factor = parseFloat(rawFactor);
+  if (!Number.isFinite(factor) || factor <= 0) {
+    return { error: `Enter how many ${sub} make one ${shortCode || 'unit'} (a number greater than 0).` };
+  }
+  return { sub_unit: sub, sub_unit_factor: factor };
+}
+
 router.post('/units', authenticateToken, isStoreAdminOrManager, async (req, res) => {
   const { name, short_code, conversion_factor } = req.body;
   if (!name || !short_code) {
     return res.status(400).json({ error: 'Unit name and short code are required' });
   }
+  const subUnit = parseSubUnit(req.body, short_code);
+  if (subUnit.error) return res.status(400).json({ error: subUnit.error });
 
   try {
     const result = await pool.query(
-      `INSERT INTO store_units (name, short_code, conversion_factor)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [name.trim(), short_code.trim().toUpperCase(), parseFloat(conversion_factor) || 1.0]
+      `INSERT INTO store_units (name, short_code, conversion_factor, sub_unit, sub_unit_factor)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [name.trim(), short_code.trim().toUpperCase(), parseFloat(conversion_factor) || 1.0, subUnit.sub_unit, subUnit.sub_unit_factor]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -264,19 +287,34 @@ router.put('/units/:id', authenticateToken, isStoreAdminOrManager, async (req, r
   const { id } = req.params;
   const { name, short_code, conversion_factor, is_active } = req.body;
   try {
+    // The Sub-Unit is updated only when the request sends it (older clients leave it as is).
+    const sendsSubUnit = Object.prototype.hasOwnProperty.call(req.body, 'sub_unit');
+    let subUnit = { sub_unit: null, sub_unit_factor: null };
+    if (sendsSubUnit) {
+      const current = await pool.query('SELECT short_code FROM store_units WHERE id = $1', [id]);
+      if (current.rows.length === 0) return res.status(404).json({ error: 'Unit not found' });
+      subUnit = parseSubUnit(req.body, short_code || current.rows[0].short_code);
+      if (subUnit.error) return res.status(400).json({ error: subUnit.error });
+    }
     const result = await pool.query(
       `UPDATE store_units
        SET name = COALESCE($1, name),
            short_code = COALESCE($2, short_code),
            conversion_factor = COALESCE($3, conversion_factor),
-           is_active = COALESCE($4, is_active)
+           is_active = COALESCE($4, is_active),
+           sub_unit = CASE WHEN $6 THEN $7 ELSE sub_unit END,
+           sub_unit_factor = CASE WHEN $6 THEN $8::numeric ELSE sub_unit_factor END
        WHERE id = $5 RETURNING *`,
-      [name?.trim() || null, short_code?.trim().toUpperCase() || null, conversion_factor !== undefined ? parseFloat(conversion_factor) : null, is_active, id]
+      [name?.trim() || null, short_code?.trim().toUpperCase() || null, conversion_factor !== undefined ? parseFloat(conversion_factor) : null, is_active, id,
+        sendsSubUnit, subUnit.sub_unit, subUnit.sub_unit_factor]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Unit not found' });
     res.json(result.rows[0]);
   } catch (err) {
     console.error('Error updating unit:', err);
+    if (err.code === '23505') {
+      return res.status(400).json({ error: 'A unit with this short code already exists' });
+    }
     res.status(500).json({ error: 'Failed to update unit' });
   }
 });

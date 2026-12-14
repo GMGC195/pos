@@ -25,6 +25,8 @@ import { BRAND_CURRENCY } from '../../branding';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import { useStore } from '../../contexts/StoreContext';
 import { formatBranchLabel, SHIFT_OPTIONS } from './storeUtils';
+import ItemStockList from './ItemStockList';
+import MonthlyStock from './MonthlyStock';
 
 export default function StockHistory({ 
   selectedBranch: propBranch, 
@@ -35,6 +37,8 @@ export default function StockHistory({
   const branches = storeContext?.branches || ['Branch 1', 'Branch 2', 'Branch 3'];
   const setSelectedBranch = storeContext?.setSelectedBranch || (() => {});
 
+  // 'items' = per-item stock listing, 'sheets' = shift entry sheets (existing view)
+  const [historyView, setHistoryView] = useState('items');
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(false);
 
@@ -207,8 +211,79 @@ export default function StockHistory({
     );
   }, [entries, searchQuery]);
 
+  const viewToggle = (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+      {[['items', 'Item Stock'], ['monthly', 'Monthly Stock'], ['sheets', 'Shift Entry Sheets']].map(([key, label]) => (
+        <button
+          key={key}
+          type="button"
+          onClick={() => setHistoryView(key)}
+          style={{
+            padding: '7px 14px',
+            borderRadius: 20,
+            fontSize: 12,
+            fontWeight: 800,
+            cursor: 'pointer',
+            border: historyView === key ? '1px solid var(--secondary)' : '1px solid var(--surface-2)',
+            background: historyView === key ? 'var(--secondary)' : 'var(--white)',
+            color: historyView === key ? '#ffffff' : 'var(--text-secondary)'
+          }}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+
+  const viewBranches = storeContext?.allowedBranches ? branches.filter(b => storeContext.allowedBranches.includes(b)) : branches;
+
+  if (historyView === 'monthly') {
+    return (
+      <div className="store-module-wrap">
+        <div className="store-card">
+          <div className="store-header-row">
+            <div className="store-header-left">
+              <div className="store-header-icon"><History size={20} /></div>
+              <div className="store-header-info">
+                <h2 className="store-header-title">Monthly Stock</h2>
+                <p className="store-header-desc">
+                  Opening (last month's Remaining) + Purchased = Available; Available − Consumed = Remaining, carried into the next month.
+                </p>
+              </div>
+            </div>
+            <div className="store-header-actions">{viewToggle}</div>
+          </div>
+        </div>
+        <MonthlyStock branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} />
+      </div>
+    );
+  }
+
+  if (historyView === 'items') {
+    return (
+      <div className="store-module-wrap">
+        <div className="store-card">
+          <div className="store-header-row">
+            <div className="store-header-left">
+              <div className="store-header-icon"><History size={20} /></div>
+              <div className="store-header-info">
+                <h2 className="store-header-title">Stock History — Items</h2>
+                <p className="store-header-desc">
+                  Every item with its purchased total, remaining stock and minimum level. Rows at or below the minimum are highlighted.
+                </p>
+              </div>
+            </div>
+            <div className="store-header-actions">{viewToggle}</div>
+          </div>
+        </div>
+        <ItemStockList branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} />
+      </div>
+    );
+  }
+
   return (
     <div className="store-module-wrap">
+      <div style={{ marginBottom: 10 }}>{viewToggle}</div>
       {/* Top Filter Card */}
       <div className="store-card">
         {/* Header Row: Title, Records Badge, Description, and Actions Aligned */}

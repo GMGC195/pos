@@ -181,7 +181,85 @@ async function resolveBranchStoreId(db, branch) {
   return ins.rows[0].id;
 }
 
+/**
+ * Branch list for a supplier or store item (R1/R2/R3 = Branch 1/2/3). Missing means all
+ * three (the default). Returns { branches } or { error } when nothing valid is selected.
+ */
+function parseBranchList(raw) {
+  if (raw === undefined || raw === null) return { branches: [...CANONICAL_BRANCHES] };
+  let list = raw;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { list = list.split(','); }
+  }
+  if (!Array.isArray(list)) return { error: 'Branches must be a list.' };
+  const norm = Array.from(new Set(list.map(b => normalizeBranch(String(b).trim().replace(/^r(?=\d$)/i, 'b')))))
+    .filter(b => CANONICAL_BRANCHES.includes(b));
+  if (norm.length === 0) return { error: 'Select at least one branch (R1, R2 or R3).' };
+  return { branches: CANONICAL_BRANCHES.filter(b => norm.includes(b)) };
+}
+
+/**
+ * SQL condition limiting rows with a JSONB `branches` column to the branches the user may
+ * see and, optionally, to one requested branch. Pushes its parameters onto `params`.
+ */
+function branchListCondition(column, user, requestedBranch, params) {
+  const parts = [];
+  const allowed = getUserAllowedBranches(user);
+  if (allowed !== null) {
+    params.push(allowed);
+    parts.push(`${column} ?| $${params.length}::text[]`);
+  }
+  if (requestedBranch && requestedBranch !== 'All') {
+    params.push(normalizeBranch(requestedBranch));
+    parts.push(`${column} ? $${params.length}`);
+  }
+  return parts.length ? ` AND ${parts.join(' AND ')}` : '';
+}
+
+// -------------------------------------------------------------------------------------
+// Admin "Switch View" (Store Settings): an Admin / Developer can look at Store Management
+// exactly as Management or a branch Store user sees it. The client sends the chosen view in
+// the X-Store-View-As header; for a real Admin / Developer only, the request then runs as
+// that role and branch, so every existing role and branch check applies on the server too.
+// It only ever narrows access, never widens it, changes nothing in the database, and is
+// ignored for anyone else. Store Settings (categories / units / the switcher itself) stay
+// with the real role so the Admin can always switch back.
+// -------------------------------------------------------------------------------------
+const STORE_VIEWS = {
+  admin: null,
+  management: { role: 'Management', branch: null, assigned_branches: [] },
+  'store:Branch 1': { role: 'Store Man', branch: 'Branch 1', assigned_branches: ['Branch 1'] },
+  'store:Branch 2': { role: 'Store Man', branch: 'Branch 2', assigned_branches: ['Branch 2'] },
+  'store:Branch 3': { role: 'Store Man', branch: 'Branch 3', assigned_branches: ['Branch 3'] }
+};
+
+function resolveStoreView(raw) {
+  if (!raw) return null;
+  const key = String(raw).trim();
+  const norm = key.toLowerCase() === 'management' ? 'management'
+    : key.toLowerCase() === 'admin' ? 'admin'
+      : /^store:/i.test(key) ? `store:${normalizeBranch(key.slice(6))}` : key;
+  return Object.prototype.hasOwnProperty.call(STORE_VIEWS, norm) ? { key: norm, view: STORE_VIEWS[norm] } : null;
+}
+
+function applyStoreViewSimulation(req, res, next) {
+  const realRole = getRole(req);
+  if (!isFullAccessRole(realRole)) return next();
+  const resolved = resolveStoreView(req.headers['x-store-view-as']);
+  if (!resolved || !resolved.view) return next();
+  if (/^\/locations\/(categories|units)(\/|$)/.test(req.path)) return next();
+  req.realUser = req.user;
+  req.storeViewAs = resolved.key;
+  req.user = { ...req.user, ...resolved.view, simulated_by: req.user?.username || 'admin' };
+  return next();
+}
+
 module.exports = {
+  parseBranchList,
+  branchListCondition,
+  STORE_VIEWS,
+  resolveStoreView,
+  applyStoreViewSimulation,
   CANONICAL_BRANCHES,
   normalizeBranch,
   resolveBranchStoreId,

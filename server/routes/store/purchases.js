@@ -392,12 +392,20 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
     await client.query('BEGIN');
 
     // 1. Verify vendor and store
-    const vCheck = await client.query('SELECT name FROM store_vendors WHERE id = $1', [vendor_id]);
+    const vCheck = await client.query('SELECT name, branches FROM store_vendors WHERE id = $1', [vendor_id]);
     if (vCheck.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Vendor not found' });
     }
     const vendorName = vCheck.rows[0].name;
+    {
+      const locBranch = (await client.query('SELECT branch FROM store_locations WHERE id = $1', [resolvedStoreId])).rows[0]?.branch;
+      const vb = Array.isArray(vCheck.rows[0].branches) ? vCheck.rows[0].branches : null;
+      if (vb && locBranch && ['Branch 1', 'Branch 2', 'Branch 3'].includes(locBranch) && !vb.includes(locBranch)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Supplier '${vendorName}' is not assigned to ${locBranch}.` });
+      }
+    }
 
     // Check duplicate invoice number for the same vendor
     if (invoice_number && invoice_number.trim()) {
@@ -522,11 +530,12 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
       await client.query(`
         INSERT INTO store_stock_history (
           store_id, item_id, movement_type, reference_id, quantity_change,
-          stock_before, stock_after, unit_price, total_value, performed_by_name, reason
-        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10)
+          stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date
+        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10, $11::date)
       `, [
         resolvedStoreId, it.item_id, purchaseNum, qty, stockBefore, stockAfter,
-        price, lineTotal, userName, `Purchased from ${vendorName} (Inv: ${invoice_number || 'N/A'})`
+        price, lineTotal, userName, `Purchased from ${vendorName} (Inv: ${invoice_number || 'N/A'})`,
+        String(invoice_date).slice(0, 10)
       ]);
     }
 
@@ -715,11 +724,13 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
       await client.query(`
         INSERT INTO store_stock_history (
           store_id, item_id, movement_type, reference_id, quantity_change,
-          stock_before, stock_after, unit_price, total_value, performed_by_name, reason
-        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10)
+          stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date
+        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10,
+                  (SELECT invoice_date FROM store_purchases WHERE id = $11))
       `, [
         resolvedStoreId, it.item_id, purchaseNum, qty, stockBefore, stockAfter,
-        price, lineTotal, userName, `Completed Draft Purchase from ${vendorName}`
+        price, lineTotal, userName, `Completed Draft Purchase from ${vendorName}`,
+        completedPurchase.id
       ]);
     }
 

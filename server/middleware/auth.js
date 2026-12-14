@@ -2,6 +2,9 @@ const jwt = require('jsonwebtoken');
 
 // Middleware to authenticate JWT token
 const authenticateToken = (req, res, next) => {
+  // Already verified and narrowed to an Admin "Switch View" in Store Management
+  // (middleware/storeAuth.js): keep the simulated user for the nested route checks.
+  if (req.storeViewAs && req.realUser && req.user) return next();
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 

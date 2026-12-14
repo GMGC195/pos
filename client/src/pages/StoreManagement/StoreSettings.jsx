@@ -9,12 +9,17 @@ import {
   Edit3,
   Trash2,
   X,
-  RefreshCw
+  RefreshCw,
+  Eye
 } from 'lucide-react';
 import './storeManagement.css';
+import { useStore } from '../../contexts/StoreContext';
+import { STORE_VIEWS } from './storeView';
+import { subUnitText } from './storeUtils';
 
-export default function StoreSettings({ user }) {
-  const [activeTab, setActiveTab] = useState('categories'); // 'categories' | 'units'
+export default function StoreSettings({ user, realIsAdmin = false }) {
+  const [activeTab, setActiveTab] = useState('categories'); // 'categories' | 'units' | 'view'
+  const { viewAs, setViewAs } = useStore();
 
   const [categories, setCategories] = useState([]);
   const [units, setUnits] = useState([]);
@@ -37,15 +42,19 @@ export default function StoreSettings({ user }) {
   const [unitForm, setUnitForm] = useState({
     name: '',
     short_code: '',
-    conversion_factor: 1.0
+    conversion_factor: 1.0,
+    sub_unit: '',
+    sub_unit_factor: ''
   });
 
   const [saving, setSaving] = useState(false);
 
+  // Settings stay editable for a real Admin in every Switch View (the server keeps the
+  // real role for categories and units)
   const isManagerOrAdmin = useMemo(() => {
     const role = (user?.role || '').toLowerCase();
-    return ['admin', 'developer'].includes(role);
-  }, [user]);
+    return realIsAdmin || ['admin', 'developer'].includes(role);
+  }, [user, realIsAdmin]);
 
   const fetchAllSettings = async () => {
     setLoading(true);
@@ -138,7 +147,9 @@ export default function StoreSettings({ user }) {
     setUnitForm({
       name: '',
       short_code: '',
-      conversion_factor: 1.0
+      conversion_factor: 1.0,
+      sub_unit: '',
+      sub_unit_factor: ''
     });
     setShowUnitModal(true);
   };
@@ -148,7 +159,9 @@ export default function StoreSettings({ user }) {
     setUnitForm({
       name: unit.name,
       short_code: unit.short_code,
-      conversion_factor: parseFloat(unit.conversion_factor) || 1.0
+      conversion_factor: parseFloat(unit.conversion_factor) || 1.0,
+      sub_unit: unit.sub_unit || '',
+      sub_unit_factor: unit.sub_unit_factor ? Number(unit.sub_unit_factor) : ''
     });
     setShowUnitModal(true);
   };
@@ -158,6 +171,17 @@ export default function StoreSettings({ user }) {
     if (!unitForm.name.trim() || !unitForm.short_code.trim()) {
       toast.error('Unit name and short code are required');
       return;
+    }
+    const sub = String(unitForm.sub_unit || '').trim().toUpperCase();
+    if (sub) {
+      if (sub === unitForm.short_code.trim().toUpperCase()) {
+        toast.error('A unit cannot be its own Sub-Unit');
+        return;
+      }
+      if (!(parseFloat(unitForm.sub_unit_factor) > 0)) {
+        toast.error(`Enter how many ${sub} make 1 ${unitForm.short_code.trim().toUpperCase()}`);
+        return;
+      }
     }
     setSaving(true);
     try {
@@ -232,8 +256,58 @@ export default function StoreSettings({ user }) {
             <Scale size={14} />
             <span>Units ({units.length})</span>
           </button>
+
+          {realIsAdmin && (
+            <button
+              onClick={() => setActiveTab('view')}
+              className={`store-tab-btn ${activeTab === 'view' ? 'active' : ''}`}
+            >
+              <Eye size={14} />
+              <span>Switch View</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* TAB: SWITCH VIEW (real Admin / Developer only) */}
+      {activeTab === 'view' && realIsAdmin && (
+        <div className="store-card">
+          <div className="store-header-info" style={{ marginBottom: 12 }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Switch View</h3>
+            <p className="store-header-desc">
+              See Store Management exactly as another role or branch sees it: only its menus, buttons and
+              data. This is a temporary view; your Admin account and permissions are not changed, and
+              Store Settings with this switch stay available so you can switch back at any time.
+            </p>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
+            {STORE_VIEWS.map(v => {
+              const active = viewAs === v.id;
+              return (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => setViewAs(v.id)}
+                  aria-pressed={active}
+                  style={{
+                    padding: '12px 14px', borderRadius: 10, textAlign: 'left', cursor: 'pointer',
+                    border: active ? '2px solid var(--primary)' : '1px solid var(--border, #e5e7eb)',
+                    background: active ? 'rgba(244, 180, 0, 0.12)' : 'var(--surface, #fff)'
+                  }}
+                >
+                  <div style={{ fontWeight: 800, fontSize: 14 }}>{v.label}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {v.id === 'admin' ? 'Full access, all branches'
+                      : v.id === 'management' ? 'Read-only, all branches'
+                        : `Store user, ${v.branch} only`}
+                  </div>
+                  {active && <div style={{ fontSize: 11, fontWeight: 700, color: '#15803d', marginTop: 4 }}>Current view</div>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: CATEGORIES */}
       {activeTab === 'categories' && (
@@ -325,6 +399,7 @@ export default function StoreSettings({ user }) {
                 <tr>
                   <th>Unit Name</th>
                   <th style={{ textAlign: 'center' }}>Short Code</th>
+                  <th>Sub-Unit</th>
                   <th style={{ textAlign: 'right' }}>Base Conversion Factor</th>
                   {isManagerOrAdmin && <th style={{ textAlign: 'right' }}>Actions</th>}
                 </tr>
@@ -337,6 +412,14 @@ export default function StoreSettings({ user }) {
                       <span className="store-badge-count" style={{ fontFamily: 'monospace', fontWeight: 700 }}>
                         {u.short_code}
                       </span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {u.sub_unit ? (
+                        <span>
+                          <strong style={{ fontFamily: 'monospace' }}>{u.sub_unit}</strong>
+                          <span style={{ color: 'var(--text-muted)', fontSize: 12 }}> · {subUnitText(u)}</span>
+                        </span>
+                      ) : <span style={{ color: 'var(--text-muted)' }}>—</span>}
                     </td>
                     <td style={{ textAlign: 'right', fontFamily: 'monospace' }}>
                       {Number(u.conversion_factor || 1).toFixed(2)}
@@ -486,6 +569,48 @@ export default function StoreSettings({ user }) {
                       className="store-form-input"
                     />
                   </div>
+
+                  {/* Sub-Unit: the smaller unit this unit is counted in (KG → Gram) */}
+                  <div className="store-form-group">
+                    <label className="store-form-label">Sub-Unit (optional)</label>
+                    <input
+                      type="text"
+                      list="store-unit-codes"
+                      value={unitForm.sub_unit}
+                      onChange={(e) => setUnitForm({ ...unitForm, sub_unit: e.target.value.toUpperCase() })}
+                      placeholder="e.g. G for KG, ML for L"
+                      className="store-form-input"
+                      style={{ fontFamily: 'monospace', textTransform: 'uppercase' }}
+                    />
+                    <datalist id="store-unit-codes">
+                      {units.filter(u => u.short_code !== String(unitForm.short_code).toUpperCase()).map(u => (
+                        <option key={u.id} value={u.short_code}>{u.name}</option>
+                      ))}
+                    </datalist>
+                  </div>
+
+                  <div className="store-form-group">
+                    <label className="store-form-label">
+                      {unitForm.sub_unit ? `${unitForm.sub_unit} in 1 ${String(unitForm.short_code || 'unit').toUpperCase()}` : 'Sub-Units per Unit'}
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      disabled={!unitForm.sub_unit}
+                      value={unitForm.sub_unit_factor}
+                      onChange={(e) => setUnitForm({ ...unitForm, sub_unit_factor: e.target.value })}
+                      placeholder="e.g. 1000"
+                      className="store-form-input"
+                    />
+                  </div>
+
+                  {unitForm.sub_unit && parseFloat(unitForm.sub_unit_factor) > 0 && (
+                    <div className="store-form-group col-span-2" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      Conversion: <strong>1 {String(unitForm.short_code || 'unit').toUpperCase()} = {Number(unitForm.sub_unit_factor).toLocaleString()} {unitForm.sub_unit}</strong>.
+                      Store items using this unit show this Sub-Unit automatically.
+                    </div>
+                  )}
                 </div>
               </div>
 
