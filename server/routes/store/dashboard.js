@@ -3,6 +3,7 @@ const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles } = require('../../middleware/storeAuth');
+const { PRIMARY_STORES_SQL } = require('./stockLedger');
 
 // -------------------------------------------------------------
 // GET /api/store/dashboard/metrics
@@ -15,7 +16,8 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
     const storeFilter = store_id && store_id !== 'All' ? parseInt(store_id, 10) : null;
 
     let storeJoin = 'JOIN store_locations sl ON inv.store_id = sl.id';
-    let storeWhere = '1=1';
+    // Same stores as Purchases / Stock Entry / Stock History use for each branch
+    let storeWhere = `(sl.branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3') OR inv.store_id IN (SELECT id FROM (${PRIMARY_STORES_SQL}) ps))`;
     const params = [];
 
     if (storeFilter) {
@@ -138,10 +140,10 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
     const recentPurchasesRes = await pool.query(`
       SELECT 
         p.*,
-        v.name as vendor_name,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         sl.branch as branch
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       JOIN store_locations sl ON p.store_id = sl.id
       WHERE ${recentPurWhere}
       ORDER BY p.created_at DESC

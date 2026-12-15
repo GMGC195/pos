@@ -21,6 +21,16 @@ import { getSaudiTodayDate } from '../../utils/timezone';
 import { useStore } from '../../contexts/StoreContext';
 import { formatBranchLabel } from './storeUtils';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
+import useStockSync from './useStockSync';
+import { editPriceLine, fmtMoney, fmtQty, num, priceLine, r2, r3 } from './stockMath';
+
+// Quantity and prices of a saved draft line, without the database's trailing zeros
+const draftPrices = (di) => ({
+  quantity: String(num(di.quantity)),
+  total_price: String(num(di.total_price)),
+  unit_price: String(priceLine({ quantity: di.quantity, total: di.total_price }).unitPrice),
+  price_source: 'total'
+});
 
 export default function PurchaseManagement({
   selectedBranch: propBranch,
@@ -86,7 +96,7 @@ export default function PurchaseManagement({
   const [completedCategories, setCompletedCategories] = useState([]);
   const pendingDraftItemsRef = useRef(null);
 
-  // Line items: { item_id, item_name, item_code, unit, category_name, available_quantity, quantity, total_price, isFromVendor }
+  // Line items: { item_id, item_name, item_code, unit, category_name, available_quantity, quantity, total_price, unit_price, price_source, isFromVendor }
   const [lineItems, setLineItems] = useState([]);
   const [loadingVendorItems, setLoadingVendorItems] = useState(false);
 
@@ -143,7 +153,7 @@ export default function PurchaseManagement({
     setActiveDraftId(draft.id);
     pendingDraftItemsRef.current = items;
     setDraftVendorName(draft.vendor_name || '');
-    setFormVendorId(String(draft.vendor_id));
+    setFormVendorId(draft.vendor_id ? String(draft.vendor_id) : '');
     if (draft.branch) setFormBranch(draft.branch);
     setFormInvoiceNumber(draft.invoice_number || '');
     if (draft.invoice_date) setFormInvoiceDate(String(draft.invoice_date).slice(0, 10));
@@ -191,16 +201,8 @@ export default function PurchaseManagement({
     }
   }, [formBranch]);
 
-  useEffect(() => {
-    refreshBranchStock();
-    const onFocus = () => { if (document.visibilityState !== 'hidden') refreshBranchStock(); };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onFocus);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onFocus);
-    };
-  }, [refreshBranchStock]);
+  useEffect(() => { refreshBranchStock(); }, [refreshBranchStock]);
+  useStockSync(refreshBranchStock);
 
   const availableOf = (line) => {
     const key = String(line.item_id || '');
@@ -270,6 +272,10 @@ export default function PurchaseManagement({
           const idStr = String(it.item_id);
           const draftMatch = draftItemsMap[idStr];
           const prevMatch = prevMap[idStr];
+          const typed = draftMatch ? draftPrices(draftMatch) : {
+            quantity: prevMatch?.quantity || '', total_price: prevMatch?.total_price || '',
+            unit_price: prevMatch?.unit_price || '', price_source: prevMatch?.price_source || 'total'
+          };
           return {
             item_id: idStr,
             item_name: it.item_name,
@@ -277,8 +283,7 @@ export default function PurchaseManagement({
             unit: it.primary_unit || 'KG',
             category_name: it.category_name || 'Other',
             available_quantity: parseFloat(it.available_quantity) || 0,
-            quantity: draftMatch ? String(draftMatch.quantity) : (prevMatch ? prevMatch.quantity : ''),
-            total_price: draftMatch ? String(draftMatch.total_price) : (prevMatch ? prevMatch.total_price : ''),
+            ...typed,
             isFromVendor: true
           };
         });
@@ -293,8 +298,7 @@ export default function PurchaseManagement({
               unit: di.unit || 'KG',
               category_name: di.category_name || 'Other',
               available_quantity: 0,
-              quantity: String(di.quantity),
-              total_price: String(di.total_price),
+              ...draftPrices(di),
               isFromVendor: false
             });
           }
@@ -335,6 +339,10 @@ export default function PurchaseManagement({
 
   const handleItemSelect = (itemIdVal, rowIndexInLineItems) => {
     const sel = storeItems.find(it => it.id === parseInt(itemIdVal, 10));
+    if (itemIdVal && lineItems.some((it, i) => i !== rowIndexInLineItems && String(it.item_id) === String(itemIdVal))) {
+      toast.error(`${sel?.name || 'This item'} is already in the list`);
+      return;
+    }
     setLineItems(prev => {
       const updated = [...prev];
       updated[rowIndexInLineItems] = {
@@ -352,7 +360,7 @@ export default function PurchaseManagement({
 
   const handleLineChange = (itemObj, field, val) => {
     setLineItems(prev =>
-      prev.map(it => (it === itemObj ? { ...it, [field]: val } : it))
+      prev.map(it => (it === itemObj ? editPriceLine(it, field, val) : it))
     );
   };
 
@@ -368,21 +376,36 @@ export default function PurchaseManagement({
         available_quantity: 0,
         quantity: '',
         total_price: '',
+        unit_price: '',
+        price_source: 'total',
         isFromVendor: false
       }
     ]);
   };
 
-  // Calculations: Per Unit Price = Total Price / Quantity Received
+  // Lines with a quantity, priced the same way the server saves them
+  const purchasedLines = () => lineItems
+    .filter(it => it.item_id && num(it.quantity) > 0)
+    .map(it => {
+      const p = priceLine({ quantity: it.quantity, total: it.total_price, unit: it.unit_price, source: it.price_source });
+      return {
+        item_id: parseInt(it.item_id, 10),
+        quantity: p.quantity,
+        unit: it.unit,
+        total_price: p.totalPrice,
+        unit_price: p.unitPrice,
+        price_source: it.price_source === 'unit' ? 'unit' : 'total',
+        tax_rate: 0
+      };
+    });
+
   const formTotals = useMemo(() => {
     let grandTotal = 0;
     let activeCount = 0;
     lineItems.forEach(it => {
-      const qty = parseFloat(it.quantity) || 0;
-      const total = parseFloat(it.total_price) || 0;
-      if (qty > 0) {
+      if (num(it.quantity) > 0) {
         activeCount++;
-        grandTotal += total;
+        grandTotal += r2(it.total_price);
       }
     });
     return {
@@ -396,20 +419,6 @@ export default function PurchaseManagement({
       toast.error('Please select a vendor first');
       return null;
     }
-    const activeLines = lineItems
-      .filter(it => it.item_id && parseFloat(it.quantity) > 0)
-      .map(it => {
-        const qty = parseFloat(it.quantity);
-        const total = parseFloat(it.total_price) || 0;
-        return {
-          item_id: parseInt(it.item_id, 10),
-          quantity: qty,
-          unit: it.unit,
-          total_price: total,
-          unit_price: qty > 0 ? Math.round((total / qty) * 10000) / 10000 : 0
-        };
-      });
-
     const res = await axios.post('/api/store/purchases/draft', {
       draft_id: activeDraftId,
       vendor_id: parseInt(formVendorId, 10),
@@ -421,7 +430,7 @@ export default function PurchaseManagement({
       notes: formNotes,
       completed_categories: nextCompletedCats,
       last_active_category: nextActiveCat,
-      items: activeLines
+      items: purchasedLines()
     });
     if (res.data?.draft?.id) {
       setActiveDraftId(res.data.draft.id);
@@ -483,7 +492,7 @@ export default function PurchaseManagement({
     setActiveCategory('All');
     setFormInvoiceNumber('');
     setFormNotes('');
-    setLineItems(prev => prev.map(it => ({ ...it, quantity: '', total_price: '' })));
+    setLineItems(prev => prev.map(it => ({ ...it, quantity: '', total_price: '', unit_price: '' })));
   };
 
   // Finalize Purchase (either direct or completing the active draft)
@@ -500,25 +509,15 @@ export default function PurchaseManagement({
     for (const [idx, it] of activeLines.entries()) {
       const total = parseFloat(it.total_price);
       if (isNaN(total) || total < 0) {
-        return toast.error(`Please enter a valid Total Price for ${it.item_name || `row #${idx + 1}`}`);
+        return toast.error(`Please enter the Total or Per Item Price for ${it.item_name || `row #${idx + 1}`}`);
       }
     }
 
-    const formattedItems = activeLines.map(it => {
-      const qty = parseFloat(it.quantity);
-      const total = parseFloat(it.total_price) || 0;
-      const unitPrice = qty > 0 ? Math.round((total / qty) * 10000) / 10000 : 0;
-      return {
-        item_id: parseInt(it.item_id, 10),
-        quantity: qty,
-        unit: it.unit,
-        unit_price: unitPrice,
-        tax_rate: 0
-      };
-    });
+    const formattedItems = purchasedLines();
 
     setSaving(true);
     try {
+      let saved;
       if (activeDraftId) {
         const res = await axios.post(`/api/store/purchases/${activeDraftId}/complete`, {
           vendor_id: parseInt(formVendorId, 10),
@@ -530,6 +529,7 @@ export default function PurchaseManagement({
           notes: formNotes,
           items: formattedItems
         });
+        saved = res.data.purchase;
         toast.success(res.data.message || 'Purchase completed and stock updated');
       } else {
         const res = await axios.post('/api/store/purchases', {
@@ -543,6 +543,7 @@ export default function PurchaseManagement({
           notes: formNotes,
           items: formattedItems
         });
+        saved = res.data.purchase;
         toast.success(res.data.message || 'Purchase saved successfully');
       }
 
@@ -551,6 +552,8 @@ export default function PurchaseManagement({
       await Promise.all([fetchPurchases(), fetchDrafts()]);
       if (onPurchaseCreated) onPurchaseCreated();
       setPurchaseTab('list');
+      // Show Previous / Received / Total / Per Item of what was just saved
+      if (saved?.id) handleViewDetail(saved.id);
     } catch (err) {
       console.error('Error completing purchase:', err);
       toast.error(err.response?.data?.error || 'Failed to save purchase');
@@ -563,7 +566,7 @@ export default function PurchaseManagement({
   const handleOpenDraft = async (draft) => {
     try {
       const res = await axios.get('/api/store/purchases/drafts/active', {
-        params: { vendor_id: draft.vendor_id, branch: draft.branch }
+        params: { id: draft.id, branch: draft.branch }
       });
       if (res.data?.draft) {
         applyDraftToForm(res.data.draft, res.data.items || []);
@@ -584,8 +587,8 @@ export default function PurchaseManagement({
       toast.success(res.data.message || 'Draft completed and inventory updated');
       if (activeDraftId === draft.id) {
         resetFormAfterComplete();
-      refreshBranchStock();
       }
+      refreshBranchStock();
       await Promise.all([fetchPurchases(), fetchDrafts()]);
       if (onPurchaseCreated) onPurchaseCreated();
     } catch (err) {
@@ -600,7 +603,6 @@ export default function PurchaseManagement({
       toast.success('Draft deleted');
       if (activeDraftId === draft.id) {
         resetFormAfterComplete();
-      refreshBranchStock();
       }
       fetchDrafts();
     } catch (err) {
@@ -897,7 +899,7 @@ export default function PurchaseManagement({
                   Menu Items Received {activeCategory !== 'All' ? `— ${activeCategory}` : ''}
                 </h3>
                 <span className="purchase-items-hint" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Enter Quantity Received and Total Price; Available Qty shows current {formatBranchLabel(formBranch)} stock.
+                  Previous = stock in {formatBranchLabel(formBranch)} before this purchase. Enter the Total Price or the Per Item Price; the other is calculated.
                 </span>
               </div>
 
@@ -974,12 +976,10 @@ export default function PurchaseManagement({
 
             {/* Desktop Column Headers */}
             <div className="purchase-entry-header">
-              <div>Menu Item</div>
-              <div style={{ textAlign: 'right' }}>Quantity Received</div>
-              <div style={{ textAlign: 'right' }}>Available Qty</div>
-              <div style={{ textAlign: 'right' }}>Total Price ({BRAND_CURRENCY})</div>
-              <div style={{ textAlign: 'right' }}>Per Unit Price</div>
-              <div></div>
+              <div className="pe-item">Item</div>
+              <div className="pe-avail">Previous Qty</div>
+              <div className="pe-qty">Received Qty</div>
+              <div className="pe-total">Total Price ({BRAND_CURRENCY.trim()})</div>
             </div>
 
             {/* Rows */}
@@ -999,9 +999,9 @@ export default function PurchaseManagement({
                 </div>
               ) : (
                 displayedLineItems.map((line, idx) => {
-                  const qty = parseFloat(line.quantity) || 0;
-                  const total = parseFloat(line.total_price) || 0;
-                  const perUnit = qty > 0 ? total / qty : 0;
+                  const qty = num(line.quantity);
+                  const total = num(line.total_price);
+                  const previousQty = num(availableOf(line));
                   const lineIdxInAll = lineItems.indexOf(line);
 
                   return (
@@ -1033,7 +1033,7 @@ export default function PurchaseManagement({
                               <option value="">Select Menu Item...</option>
                               {storeItems.map(it => (
                                 <option key={it.id} value={it.id}>
-                                  {it.name} ({it.item_code}) — {it.primary_unit}
+                                  {it.name} ({it.item_code}) — {fmtQty(branchStock[String(it.id)])} {it.primary_unit} in stock
                                 </option>
                               ))}
                             </select>
@@ -1046,78 +1046,46 @@ export default function PurchaseManagement({
                         )}
                       </div>
 
-                      {/* 2. Quantity Received */}
+                      {/* Previous | Received | Total, with the per item price underneath */}
+                      <div className="pe-avail">
+                        <label className="purchase-mobile-label">Previous</label>
+                        <div className="pe-readonly">{fmtQty(previousQty)}</div>
+                      </div>
                       <div className="pe-qty">
-                        <label className="purchase-mobile-label">Qty Received ({line.unit || 'Unit'})</label>
+                        <label className="purchase-mobile-label">Received</label>
                         <input
-                          type="number"
-                          inputMode="decimal"
-                          step="any"
-                          min="0"
-                          placeholder="0"
+                          type="number" inputMode="decimal" step="any" min="0" placeholder="0"
                           value={line.quantity}
                           onChange={e => handleLineChange(line, 'quantity', e.target.value)}
                           className="store-form-input"
-                          style={{
-                            textAlign: 'right',
-                            fontWeight: qty > 0 ? 700 : 400,
-                            borderColor: qty > 0 ? '#10b981' : undefined
-                          }}
+                          aria-label={`Received quantity ${line.item_name || ''}`}
+                          style={{ textAlign: 'right', fontWeight: qty > 0 ? 700 : 400, borderColor: qty > 0 ? '#10b981' : undefined }}
                         />
                       </div>
-
-                      {/* Available Quantity (Before this purchase) */}
-                      <div className="pe-avail">
-                        <label className="purchase-mobile-label">Available ({formatBranchLabel(formBranch)})</label>
-                        <div style={{
-                          padding: '7px 10px',
-                          borderRadius: 6,
-                          background: 'rgba(16, 60, 67, 0.06)',
-                          border: '1px solid rgba(16, 60, 67, 0.14)',
-                          textAlign: 'right',
-                          fontFamily: 'monospace',
-                          fontWeight: 700,
-                          fontSize: 12,
-                          color: 'var(--secondary, #103C43)'
-                        }}>
-                          {Number(availableOf(line)).toLocaleString()} {line.unit}
-                        </div>
-                      </div>
-
-                      {/* 3. Total Price */}
                       <div className="pe-total">
-                        <label className="purchase-mobile-label">Total Price ({BRAND_CURRENCY})</label>
+                        <label className="purchase-mobile-label">Total Price</label>
                         <input
-                          type="number"
-                          inputMode="decimal"
-                          step="any"
-                          min="0"
-                          placeholder="0.00"
+                          type="number" inputMode="decimal" step="any" min="0" placeholder="0.00"
                           value={line.total_price}
                           onChange={e => handleLineChange(line, 'total_price', e.target.value)}
                           className="store-form-input"
+                          aria-label={`Total price ${line.item_name || ''}`}
                           style={{ textAlign: 'right', fontWeight: total > 0 ? 700 : 400 }}
                         />
                       </div>
-
-                      {/* 4. Per Unit Price (Auto-calculated: Total Price / Quantity Received) */}
+                      <div className="pe-after">
+                        {qty > 0 && <>Stock after purchase: <strong>{fmtQty(r3(previousQty + qty))} {line.unit}</strong></>}
+                      </div>
                       <div className="pe-unit">
-                        <label className="purchase-mobile-label">Per Unit</label>
-                        <div
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: 6,
-                            background: 'var(--surface, #f9fafb)',
-                            border: '1px solid var(--surface-2, #e5e7eb)',
-                            textAlign: 'right',
-                            fontFamily: 'monospace',
-                            fontWeight: 700,
-                            fontSize: 12,
-                            color: qty > 0 ? 'var(--secondary, #103C43)' : 'var(--text-muted)'
-                          }}
-                        >
-                          {BRAND_CURRENCY} {perUnit.toFixed(2)} / {line.unit || 'unit'}
-                        </div>
+                        <span>Per Item Price</span>
+                        <input
+                          type="number" inputMode="decimal" step="any" min="0" placeholder="0.00"
+                          value={line.unit_price}
+                          onChange={e => handleLineChange(line, 'unit_price', e.target.value)}
+                          className="store-form-input"
+                          aria-label={`Per item price ${line.item_name || ''}`}
+                          style={{ textAlign: 'right', fontWeight: num(line.unit_price) > 0 ? 700 : 400 }}
+                        />
                       </div>
 
                       {/* Remove Row */}
@@ -1498,28 +1466,35 @@ export default function PurchaseManagement({
               <thead>
                 <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--surface-2)' }}>
                   <th style={{ padding: '8px 10px', textAlign: 'left' }}>Item</th>
-                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Qty</th>
-                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Per Unit Price</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Total Price</th>
+                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Previous</th>
+                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Received</th>
+                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Total Amount</th>
                 </tr>
               </thead>
               <tbody>
                 {selectedPurchaseDetail.items?.map((it, idx) => (
-                  <tr key={idx} style={{ borderBottom: '1px solid var(--surface-2)' }}>
-                    <td style={{ padding: '8px 10px', fontWeight: 700 }}>
-                      {it.item_name}
-                      <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{it.item_code}</div>
-                    </td>
-                    <td style={{ padding: '8px 8px', textAlign: 'right' }}>
-                      {it.quantity} {it.unit}
-                    </td>
-                    <td style={{ padding: '8px 8px', textAlign: 'right' }}>
-                      {BRAND_CURRENCY}{parseFloat(it.unit_price).toFixed(2)}
-                    </td>
-                    <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700 }}>
-                      {BRAND_CURRENCY}{parseFloat(it.total_price).toFixed(2)}
-                    </td>
-                  </tr>
+                  <React.Fragment key={it.id || idx}>
+                    <tr>
+                      <td style={{ padding: '8px 10px 2px', fontWeight: 700 }}>
+                        {it.item_name}
+                        <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{it.item_code}</div>
+                      </td>
+                      <td style={{ padding: '8px 8px 2px', textAlign: 'right' }}>
+                        {it.previous_quantity === null || it.previous_quantity === undefined ? '—' : `${fmtQty(it.previous_quantity)} ${it.unit}`}
+                      </td>
+                      <td style={{ padding: '8px 8px 2px', textAlign: 'right', fontWeight: 700, color: '#059669' }}>
+                        +{fmtQty(it.quantity)} {it.unit}
+                      </td>
+                      <td style={{ padding: '8px 10px 2px', textAlign: 'right', fontWeight: 700 }}>
+                        {BRAND_CURRENCY}{fmtMoney(it.total_price)}
+                      </td>
+                    </tr>
+                    <tr style={{ borderBottom: '1px solid var(--surface-2)' }}>
+                      <td colSpan={4} style={{ padding: '2px 10px 8px', textAlign: 'right', color: 'var(--text-secondary)' }}>
+                        Per item price: <strong>{BRAND_CURRENCY}{fmtMoney(it.unit_price, 4)}</strong> / {it.unit}
+                      </td>
+                    </tr>
+                  </React.Fragment>
                 ))}
               </tbody>
             </table>

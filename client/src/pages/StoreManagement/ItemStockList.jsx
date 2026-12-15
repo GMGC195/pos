@@ -1,13 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from '../../api';
 import toast from 'react-hot-toast';
-import { AlertTriangle, Package, RefreshCw, Search } from 'lucide-react';
+import { AlertTriangle, History, Package, RefreshCw, Search } from 'lucide-react';
 import { formatBranchLabel } from './storeUtils';
-
-const fmt = (n) => {
-  const v = Number(n) || 0;
-  return Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/\.?0+$/, '');
-};
+import { fmtQty as fmt } from './stockMath';
+import ItemStatementModal from './ItemStatementModal';
+import useStockSync from './useStockSync';
 
 // Stock History → Item Stock: one row per item and branch with the purchased total,
 // what is left, the minimum level and a low-stock status (GET /api/store/inventory).
@@ -19,6 +17,7 @@ export default function ItemStockList({ branches, defaultBranch }) {
   const [vendorFilter, setVendorFilter] = useState('All');
   const [lowOnly, setLowOnly] = useState(false);
   const [search, setSearch] = useState('');
+  const [statementItem, setStatementItem] = useState(null);
 
   useEffect(() => {
     if (defaultBranch && branches.includes(defaultBranch)) setBranchFilter(defaultBranch);
@@ -32,8 +31,11 @@ export default function ItemStockList({ branches, defaultBranch }) {
       .catch(() => setVendors([]));
   }, [branchFilter]);
 
+  const loadedRef = useRef('');
   const fetchRows = useCallback(async () => {
-    setLoading(true);
+    // Background refreshes keep the list on screen
+    const key = `${branchFilter}|${vendorFilter}|${lowOnly}`;
+    if (loadedRef.current !== key) setLoading(true);
     try {
       const params = {};
       if (branchFilter !== 'All') params.branch = branchFilter;
@@ -41,6 +43,7 @@ export default function ItemStockList({ branches, defaultBranch }) {
       if (lowOnly) params.low_stock_only = 'true';
       const res = await axios.get('/api/store/inventory', { params });
       setRows(res.data || []);
+      loadedRef.current = key;
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to load item stock');
       setRows([]);
@@ -50,6 +53,7 @@ export default function ItemStockList({ branches, defaultBranch }) {
   }, [branchFilter, vendorFilter, lowOnly]);
 
   useEffect(() => { fetchRows(); }, [fetchRows]);
+  useStockSync(fetchRows);
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -120,16 +124,18 @@ export default function ItemStockList({ branches, defaultBranch }) {
               <th style={{ padding: '10px 10px' }}>Branch</th>
               <th style={{ padding: '10px 10px' }}>Vendor</th>
               <th style={{ padding: '10px 10px', textAlign: 'right' }}>Total Purchased</th>
+              <th style={{ padding: '10px 10px', textAlign: 'right' }}>Total Consumed</th>
               <th style={{ padding: '10px 10px', textAlign: 'right' }}>Remaining</th>
               <th style={{ padding: '10px 10px', textAlign: 'right' }}>Minimum</th>
               <th style={{ padding: '10px 14px', textAlign: 'center' }}>Status</th>
+              <th style={{ padding: '10px 10px' }} aria-label="History"></th>
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>Loading…</td></tr>
+              <tr><td colSpan={10} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>Loading…</td></tr>
             ) : visible.length === 0 ? (
-              <tr><td colSpan={8} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>No items found.</td></tr>
+              <tr><td colSpan={10} style={{ padding: 32, textAlign: 'center', color: 'var(--text-muted)' }}>No items found.</td></tr>
             ) : visible.map(r => {
               const low = !!r.is_low_stock;
               const out = (Number(r.current_stock) || 0) <= 0;
@@ -149,6 +155,7 @@ export default function ItemStockList({ branches, defaultBranch }) {
                   <td style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>{formatBranchLabel(r.store_branch)}</td>
                   <td style={{ padding: '10px 10px', maxWidth: 220 }}>{vendorLabel(r)}</td>
                   <td style={{ padding: '10px 10px', textAlign: 'right' }}>{fmt(purchased)} {r.primary_unit}</td>
+                  <td style={{ padding: '10px 10px', textAlign: 'right' }}>{fmt(r.total_consumed)} {r.primary_unit}</td>
                   <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 800, color: low ? '#b91c1c' : 'var(--text-primary)' }}>
                     {fmt(r.current_stock)} {r.primary_unit}
                   </td>
@@ -161,6 +168,11 @@ export default function ItemStockList({ branches, defaultBranch }) {
                     }}>
                       {out ? 'Out of Stock' : (low ? 'Low Stock' : 'In Stock')}
                     </span>
+                  </td>
+                  <td style={{ padding: '10px 10px', textAlign: 'right' }}>
+                    <button type="button" className="store-btn store-btn-outline" style={{ height: 28, padding: '0 10px', fontSize: 11 }} onClick={() => setStatementItem(r)}>
+                      <History size={12} /> <span>History</span>
+                    </button>
                   </td>
                 </tr>
               );
@@ -194,15 +206,20 @@ export default function ItemStockList({ branches, defaultBranch }) {
                   {out ? 'Out of Stock' : (low ? 'Low Stock' : 'In Stock')}
                 </span>
               </div>
-              <div className="monthly-card-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+              <div className="monthly-card-grid">
                 <div><span>Purchased</span><strong>{fmt(purchased)}</strong></div>
+                <div><span>Consumed</span><strong>{fmt(r.total_consumed)}</strong></div>
                 <div><span>Remaining</span><strong style={{ color: low ? '#b91c1c' : undefined }}>{fmt(r.current_stock)} {r.primary_unit}</strong></div>
                 <div><span>Minimum</span><strong>{fmt(r.min_stock_level)}</strong></div>
               </div>
+              <button type="button" className="store-btn store-btn-outline" style={{ height: 34, justifyContent: 'center', fontSize: 12 }} onClick={() => setStatementItem(r)}>
+                <History size={13} /> <span>History</span>
+              </button>
             </div>
           );
         })}
       </div>
+      {statementItem && <ItemStatementModal item={statementItem} onClose={() => setStatementItem(null)} />}
     </div>
   );
 }

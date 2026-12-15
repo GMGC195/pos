@@ -1,40 +1,46 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import axios from '../../api';
 import toast from 'react-hot-toast';
-import { 
-  Clock, 
-  Save, 
-  CheckCircle2, 
-  RotateCcw, 
-  Search, 
-  Filter, 
-  AlertCircle, 
-  Lock, 
-  Info, 
+import {
+  Clock,
+  Save,
+  CheckCircle2,
+  RotateCcw,
+  Search,
+  Lock,
+  Info,
   Calendar,
   Building2,
-  Package,
-  Layers,
-  ChevronRight,
-  TrendingDown,
-  RefreshCw
+  RefreshCw,
+  Trash2
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
 import { useStore } from '../../contexts/StoreContext';
+import EntryItemsTable from './EntryItemsTable';
+import useStockSync from './useStockSync';
+import { fmtQty, num, r3, stockMath } from './stockMath';
 
-// Overhead / In-Hand: the counted quantity is entered; Consumed = Total Available − In-Hand.
+const isFilled = (v) => v !== '' && v !== null && v !== undefined;
+
+// Consumed = Previous + Received − In-Hand. An empty In-Hand means "not counted": nothing is
+// consumed and the item is not saved.
 function rowMath(it) {
-  const prev = parseFloat(it.previous_stock) || 0;
-  const recv = parseFloat(it.received_stock) || 0;
-  const totalAvailable = Math.round((prev + recv) * 1000) / 1000;
-  const entered = it.in_hand_count !== '' && it.in_hand_count !== null && it.in_hand_count !== undefined;
-  const inHand = entered ? Math.max(0, parseFloat(it.in_hand_count) || 0) : totalAvailable;
-  const consumed = Math.max(0, Math.round((totalAvailable - inHand) * 1000) / 1000);
-  const surplus = Math.max(0, Math.round((inHand - totalAvailable) * 1000) / 1000);
-  return { prev, recv, totalAvailable, entered, inHand, consumed, surplus };
+  const entered = isFilled(it.in_hand_count);
+  const available = r3(num(it.previous_stock) + num(it.received_stock));
+  return {
+    entered,
+    ...stockMath({ previous: it.previous_stock, received: it.received_stock, inHand: entered ? it.in_hand_count : available })
+  };
 }
+
+// The three quantities of a stock entry, all editable
+const FIELDS = [
+  { key: 'previous_stock', label: 'Previous', math: 'previous' },
+  { key: 'received_stock', label: 'Received', math: 'received' },
+  { key: 'in_hand_count', label: 'In-Hand', math: 'inHand' }
+];
 
 function isTodayOrYesterdaySaudi(dateStr) {
   if (!dateStr) return false;
@@ -48,7 +54,6 @@ function isTodayOrYesterdaySaudi(dateStr) {
 
 export default function StockEntry({ 
   selectedBranch, 
-  onEntrySubmitted,
   user 
 }) {
   const [entryDate, setEntryDate] = useState(() => getSaudiTodayDate());
@@ -70,9 +75,10 @@ export default function StockEntry({
   const [showNewItemReqModal, setShowNewItemReqModal] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
   const [reopening, setReopening] = useState(false);
-  // Rows edited since the last save (Save Item / Save Category / Save All)
-  const [dirtyIds, setDirtyIds] = useState(() => new Set());
   const [savingScope, setSavingScope] = useState(null);
+  const [breakdown, setBreakdown] = useState([]); // newly received items of the saved entry
+  const [showAllItems, setShowAllItems] = useState(false);
+  const loadIdRef = useRef(0);
   const { registerUnsavedGuard, requestLeave } = useStore();
 
   const userRole = (user?.role || '').trim().toLowerCase();
@@ -86,15 +92,18 @@ export default function StockEntry({
   // Load sheet data whenever branch, date or shift changes
   const isValidBranch = selectedBranch && selectedBranch !== 'All' && selectedBranch !== 'undefined';
 
-  const fetchSheetData = useCallback(async () => {
+  // keepEdits: refresh the figures in the background; rows being edited stay as typed
+  const fetchSheetData = useCallback(async ({ keepEdits = false } = {}) => {
+    const loadId = ++loadIdRef.current;
     if (!isValidBranch) {
       setItems([]);
       setStoreDetails(null);
       setExistingEntry(null);
+      setBreakdown([]);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!keepEdits) setLoading(true);
     try {
       const res = await axios.get('/api/store/entries/sheet-data', {
         params: {
@@ -103,67 +112,75 @@ export default function StockEntry({
           shift
         }
       });
+      if (loadId !== loadIdRef.current) return; // a newer date / shift / refresh was requested
       setStoreDetails(res.data.store);
       setExistingEntry(res.data.entry);
       setIsSubmitted(res.data.is_submitted);
-      setItems(res.data.items || []);
-      setDirtyIds(new Set());
+      setBreakdown(res.data.received_breakdown || []);
+      const loaded = res.data.items || [];
+      if (keepEdits) {
+        setItems(prev => {
+          const edited = new Map(prev.filter(it => it.is_edited).map(it => [it.item_id, it]));
+          return loaded.map(it => (edited.has(it.item_id)
+            ? { ...edited.get(it.item_id), current_stock: it.current_stock }
+            : it));
+        });
+      } else {
+        setItems(loaded);
+      }
     } catch (err) {
+      if (loadId !== loadIdRef.current) return;
       console.error('Error fetching sheet data:', err);
-      toast.error('Failed to load counting sheet: ' + (err.response?.data?.error || err.message));
+      if (!keepEdits) toast.error('Failed to load counting sheet: ' + (err.response?.data?.error || err.message));
     } finally {
-      setLoading(false);
+      if (loadId === loadIdRef.current) setLoading(false);
     }
   }, [selectedBranch, isValidBranch, entryDate, shift]);
+
+  useStockSync(() => { if (!savingScope) fetchSheetData({ keepEdits: true }); });
 
   useEffect(() => {
     fetchSheetData();
   }, [fetchSheetData]);
 
-  const markDirty = (itemId) => setDirtyIds(prev => {
-    if (prev.has(itemId)) return prev;
-    const next = new Set(prev);
-    next.add(itemId);
-    return next;
-  });
+  // Rows edited since the last save (Save Item / Save Category / Save All)
+  const dirtyIds = useMemo(() => new Set(items.filter(it => it.is_edited).map(it => it.item_id)), [items]);
 
-  const applyRow = (it, patch) => {
-    const next = { ...it, ...patch };
-    const m = rowMath(next);
-    return {
-      ...next,
-      in_hand_stock: m.inHand,
-      calculated_consumption: m.consumed,
-      handover_stock: m.consumed,
-      excess_consumption: 0
-    };
-  };
-
-  // Overhead / In-Hand input: the quantity actually counted in hand
-  const handleInHandChange = (itemId, val) => {
+  const editRow = (itemId, field, val) => {
     if (isSheetLocked) return;
     if (val !== '' && (Number.isNaN(parseFloat(val)) || parseFloat(val) < 0)) return;
-    setItems(prevItems => prevItems.map(it => (it.item_id === itemId ? applyRow(it, { in_hand_count: val }) : it)));
-    markDirty(itemId);
+    setItems(prev => prev.map(it => {
+      if (it.item_id !== itemId) return it;
+      const next = { ...it, [field]: val, is_edited: true };
+      if (field === 'previous_stock') next.previous_manual = true;
+      if (field === 'received_stock') next.received_typed = true;
+      if (field === 'in_hand_count') {
+        // Counting again includes whatever was purchased since the last save of this row
+        next.recounted = true;
+        if (num(it.new_received) > 0) {
+          if (!it.received_typed) next.received_stock = r3(num(it.received_stock) + num(it.new_received));
+          next.new_received = 0;
+        }
+      }
+      return next;
+    }));
   };
 
-  // Update Received Stock manually if goods arrived mid-shift
-  const handleReceivedChange = (itemId, val) => {
-    if (isSheetLocked) return;
-    if (val !== '' && (Number.isNaN(parseFloat(val)) || parseFloat(val) < 0)) return;
-    setItems(prevItems => prevItems.map(it => (it.item_id === itemId ? applyRow(it, { received_stock: val }) : it)));
-    markDirty(itemId);
-  };
+  // Available items: in stock, on this sheet, or being entered. The rest (nothing in stock)
+  // is shown on request, e.g. to enter stock that was never purchased in the system.
+  const listedItems = useMemo(() => (showAllItems ? items : items.filter(it =>
+    it.is_saved || it.is_edited || num(it.current_stock) > 0 || num(it.base_available) > 0)), [items, showAllItems]);
+  const hiddenCount = items.length - listedItems.length;
 
   // Extract categories for tabs
   const categoriesList = useMemo(() => {
-    const cats = new Set(items.map(it => it.category_name).filter(Boolean));
+    const cats = new Set(listedItems.map(it => it.category_name).filter(Boolean));
     return ['All', ...Array.from(cats)];
-  }, [items]);
+  }, [listedItems]);
 
   // Filter items
   const filteredItems = useMemo(() => {
-    return items.filter(it => {
+    return listedItems.filter(it => {
       const matchCat = selectedCategory === 'All' || it.category_name === selectedCategory;
       const matchSearch = !search || 
         it.item_name.toLowerCase().includes(search.toLowerCase()) ||
@@ -171,78 +188,91 @@ export default function StockEntry({
         (it.arabic_name && it.arabic_name.toLowerCase().includes(search.toLowerCase()));
       return matchCat && matchSearch;
     });
-  }, [items, selectedCategory, search]);
+  }, [listedItems, selectedCategory, search]);
 
   // Totals summary
   const summaryTotals = useMemo(() => {
-    let totalItemsCount = items.length;
+    const totalItemsCount = listedItems.length;
+    let countedItems = 0;
     let itemsWithConsumption = 0;
     let totalConsumptionVal = 0;
 
     items.forEach(it => {
-      const c = rowMath(it).consumed;
-      if (c > 0) itemsWithConsumption++;
-      totalConsumptionVal += c * (parseFloat(it.unit_cost) || 0);
+      const m = rowMath(it);
+      if (!m.entered) return;
+      countedItems++;
+      if (m.consumed > 0) itemsWithConsumption++;
+      totalConsumptionVal += m.consumed * num(it.unit_cost);
     });
 
     return {
       totalItemsCount,
+      countedItems,
       itemsWithConsumption,
       totalConsumptionVal: Math.round(totalConsumptionVal * 100) / 100
     };
-  }, [items]);
+  }, [items, listedItems]);
 
   const buildPayloadRow = (it) => {
     const m = rowMath(it);
     return {
       item_id: it.item_id,
+      item_name: it.item_name,
       unit: it.unit,
-      previous_stock: m.prev,
-      received_stock: m.recv,
-      // Empty In-Hand = nothing counted yet = no consumption
-      in_hand_count: m.entered ? m.inHand : m.totalAvailable,
-      in_hand_stock: m.inHand,
-      calculated_consumption: m.consumed,
-      handover_stock: m.consumed,
-      excess_consumption: 0,
-      unit_cost: parseFloat(it.unit_cost) || 0,
-      base_available: it.base_available,
+      previous_stock: m.previous,
+      previous_manual: !!it.previous_manual,
+      received_stock: m.received,
+      in_hand_count: m.inHand,
+      // What the sheet showed when In-Hand was counted: a purchase recorded after that is
+      // kept on top of the count instead of being lost
+      ledger_seq: it.recounted || !it.is_saved ? it.ledger_seq : undefined,
+      unit_cost: num(it.unit_cost),
       notes: it.notes || ''
     };
   };
 
-  // Save only some rows (Save Item / Save Category / Save as Draft from the leave prompt).
-  // Other edited rows stay edited; nothing else on the sheet is touched.
-  const savePartial = async (rows, scope) => {
+  // Save rows. Only counted rows that changed are sent, so an item that was not counted never
+  // moves the stock. Returns false when nothing was saved.
+  const saveRows = async (rows, scope, action = 'DRAFT') => {
     if (isSheetLocked) return false;
-    if (rows.length === 0) {
-      toast('Nothing to save here.');
+    const missing = rows.filter(it => it.is_edited && !isFilled(it.in_hand_count));
+    if (missing.length > 0) {
+      toast.error(`Enter the In-Hand quantity for: ${missing.slice(0, 3).map(it => it.item_name).join(', ')}${missing.length > 3 ? '…' : ''}`);
+      return false;
+    }
+    const toSave = rows.filter(it => isFilled(it.in_hand_count) && (it.is_edited || !it.stock_applied));
+    const submitting = action === 'SUBMIT';
+    if (toSave.length === 0 && !submitting) {
+      toast('Nothing new to save. Enter an In-Hand quantity first.');
       return true;
     }
     setSavingScope(scope);
     try {
-      const res = await axios.post('/api/store/entries/save', {
-        branch: selectedBranch,
-        entry_date: entryDate,
-        shift,
-        action: 'DRAFT',
-        partial: true,
-        items: rows.map(buildPayloadRow)
-      });
-      const savedIds = new Set(res.data.saved_item_ids || rows.map(r => r.item_id));
-      setItems(prev => prev.map(it => (savedIds.has(it.item_id) ? { ...it, is_saved: true } : it)));
-      setDirtyIds(prev => {
-        const next = new Set(prev);
-        savedIds.forEach(id => next.delete(id));
-        return next;
-      });
-      if (res.data.entry_id && !existingEntry) {
-        setExistingEntry({ id: res.data.entry_id, status: 'Draft' });
+      const payload = {
+        branch: selectedBranch, entry_date: entryDate, shift, action,
+        partial: !submitting, items: toSave.map(buildPayloadRow)
+      };
+      let res;
+      try {
+        res = await axios.post('/api/store/entries/save', payload);
+      } catch (err) {
+        if (err.response?.data?.code !== 'SURPLUS_CONFIRM') throw err;
+        const list = err.response.data.items.map(i => `• ${i.item_name}: +${fmtQty(i.surplus)}`).join('\n');
+        const accepted = window.confirm(
+          `In-Hand is more than Previous + Received:\n\n${list}\n\nOK = the count is right, record the extra as a stock adjustment.\nCancel = go back and correct it.`
+        );
+        if (!accepted) return false;
+        res = await axios.post('/api/store/entries/save', { ...payload, accept_surplus: true });
       }
+      // A row typed into while it was being saved stays unsaved
+      const sent = new Set(toSave);
+      setItems(prev => prev.map(it => (sent.has(it) ? { ...it, is_saved: true, stock_applied: true, is_edited: false } : it)));
+      setBreakdown(res.data.received_breakdown || []);
       toast.success(res.data.message || 'Saved');
+      await fetchSheetData({ keepEdits: true });
       return true;
     } catch (err) {
-      console.error('Error saving rows:', err);
+      console.error('Error saving stock entry:', err);
       toast.error(err.response?.data?.error || 'Failed to save');
       return false;
     } finally {
@@ -250,35 +280,41 @@ export default function StockEntry({
     }
   };
 
-  const saveItem = (it) => savePartial([it], `item:${it.item_id}`);
-  const saveCategory = (cat) => savePartial(
+  const saveItem = (it) => {
+    if (!isFilled(it.in_hand_count)) {
+      toast.error(`Enter the In-Hand quantity for ${it.item_name}`);
+      return;
+    }
+    saveRows([it], `item:${it.item_id}`);
+  };
+  const saveCategory = (cat) => saveRows(
     items.filter(it => (cat === 'All' || it.category_name === cat)),
     `cat:${cat}`
   );
 
-  // Save All (full draft) or Submit Shift
+  // Save All (draft) or Submit Shift
   const handleSaveOrSubmit = async (actionType) => {
     setSaving(true);
-    setSavingScope(actionType === 'SUBMIT' ? 'submit' : 'all');
     try {
-      const payload = {
-        branch: selectedBranch,
-        entry_date: entryDate,
-        shift,
-        action: actionType, // 'DRAFT' | 'SUBMIT'
-        items: items.map(buildPayloadRow)
-      };
-
-      const res = await axios.post('/api/store/entries/save', payload);
-      toast.success(res.data.message);
-      setShowConfirmModal(false);
-      await fetchSheetData();
-      if (onEntrySubmitted) onEntrySubmitted();
-    } catch (err) {
-      console.error('Error saving entry:', err);
-      toast.error(err.response?.data?.error || 'Failed to save entry');
+      const done = await saveRows(items, actionType === 'SUBMIT' ? 'submit' : 'all', actionType);
+      if (done) setShowConfirmModal(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const deleteSaved = async (it) => {
+    const what = it ? `the saved count of ${it.item_name}` : `the whole ${shift} stock entry of ${entryDate}`;
+    if (!window.confirm(`Delete ${what}?\n\nStock and history are recalculated as if it was never entered.`)) return;
+    setSavingScope('delete');
+    try {
+      const res = await axios.delete(`/api/store/entries/${existingEntry.id}${it ? `/items/${it.item_id}` : ''}`);
+      toast.success(res.data.message);
+      if (it) setItems(prev => prev.map(x => (x.item_id === it.item_id ? { ...x, is_edited: false } : x)));
+      await fetchSheetData({ keepEdits: !!it });
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Failed to delete');
+    } finally {
       setSavingScope(null);
     }
   };
@@ -286,16 +322,16 @@ export default function StockEntry({
   // Unsaved-changes guard: leaving (tab, branch, sidebar, date, shift) asks
   // "Save as Draft" (saves the edited rows) or "Discard Changes" (reloads the sheet).
   const guardStateRef = useRef({});
-  guardStateRef.current = { dirtyIds, items, isSheetLocked, savePartial, fetchSheetData };
+  guardStateRef.current = { dirtyIds, items, isSheetLocked, saveRows, fetchSheetData };
   useEffect(() => registerUnsavedGuard({
     label: 'Stock Entry',
     hasChanges: () => !guardStateRef.current.isSheetLocked && guardStateRef.current.dirtyIds.size > 0,
     saveDraft: () => {
       const g = guardStateRef.current;
-      return g.savePartial(g.items.filter(it => g.dirtyIds.has(it.item_id)), 'leave');
+      return g.saveRows(g.items.filter(it => g.dirtyIds.has(it.item_id)), 'leave');
     },
     discard: () => {
-      setDirtyIds(new Set());
+      setItems(prev => prev.map(it => ({ ...it, is_edited: false })));
       guardStateRef.current.fetchSheetData();
     }
   }), [registerUnsavedGuard]);
@@ -314,7 +350,7 @@ export default function StockEntry({
 
   const savedByCategory = useMemo(() => {
     const map = {};
-    items.forEach(it => {
+    listedItems.forEach(it => {
       const c = it.category_name || 'General';
       for (const key of [c, 'All']) {
         if (!map[key]) map[key] = { total: 0, saved: 0 };
@@ -323,7 +359,7 @@ export default function StockEntry({
       }
     });
     return map;
-  }, [items, dirtyIds]);
+  }, [listedItems, dirtyIds]);
 
   // Reopen shift
   const handleReopen = async () => {
@@ -341,7 +377,6 @@ export default function StockEntry({
       setShowReopenModal(false);
       setReopenReason('');
       await fetchSheetData();
-      if (onEntrySubmitted) onEntrySubmitted();
     } catch (err) {
       console.error('Error reopening entry:', err);
       toast.error(err.response?.data?.error || 'Failed to reopen entry');
@@ -365,6 +400,40 @@ export default function StockEntry({
       </div>
     );
   }
+
+  const emptyText = hiddenCount > 0 && !search
+    ? 'No items with available stock.'
+    : 'No available items match. Items with no stock can be shown with the link above.';
+
+  const quantityInput = (it, fd, m) => (isSheetLocked ? (
+    <strong>{fd.key === 'in_hand_count' && !m.entered ? '—' : fmtQty(m[fd.math])}</strong>
+  ) : (
+    <input
+      type="number" inputMode="decimal" step="any" min="0"
+      className={`se-qty${fd.key === 'in_hand_count' ? ' is-inhand' : ''}`}
+      value={it[fd.key] ?? ''}
+      placeholder={fd.key === 'in_hand_count' ? `of ${fmtQty(m.totalAvailable)}` : '0'}
+      onChange={e => editRow(it.item_id, fd.key, e.target.value)}
+      aria-label={`${fd.label} ${it.item_name}`}
+    />
+  ));
+
+  const newReceivedNote = (it) => (num(it.new_received) > 0 ? (
+    <div className="se-new-received">+{fmtQty(it.new_received)} {it.unit} purchased since this was saved. Count In-Hand again to include it.</div>
+  ) : null);
+
+  const rowActions = (it) => (!isSheetLocked && (
+    <span className="se-row-actions">
+      <button type="button" className={`se-save${it.is_edited ? ' is-dirty' : ''}`} disabled={!!savingScope || saving} onClick={() => saveItem(it)}>
+        {savingScope === `item:${it.item_id}` ? 'Saving…' : (it.is_saved && !it.is_edited ? '✓ Saved' : 'Save')}
+      </button>
+      {it.is_saved && existingEntry && (
+        <button type="button" className="se-delete" disabled={!!savingScope || saving} onClick={() => deleteSaved(it)} title="Delete this count" aria-label={`Delete count of ${it.item_name}`}>
+          <Trash2 size={14} />
+        </button>
+      )}
+    </span>
+  ));
 
   return (
     <div className="se-page" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -428,6 +497,7 @@ export default function StockEntry({
             <input 
               type="date"
               value={entryDate}
+              max={getSaudiTodayDate()}
               onChange={e => { const v = e.target.value; requestLeave(() => setEntryDate(v)); }}
               style={{
                 border: 'none',
@@ -571,9 +641,21 @@ export default function StockEntry({
             </span>
           )}
 
-          <button 
+          {existingEntry && (isAdminOrDev || !isSheetLocked) && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={!!savingScope}
+              onClick={() => deleteSaved(null)}
+              title="Delete this stock entry"
+              style={{ padding: '8px', color: '#dc2626' }}
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+          <button
             className="btn btn-outline"
-            onClick={fetchSheetData}
+            onClick={() => requestLeave(() => fetchSheetData())}
             title="Reload Sheet"
             style={{ padding: '8px' }}
           >
@@ -599,13 +681,20 @@ export default function StockEntry({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Info size={16} color="var(--secondary)" />
           <span>
-            <strong>Stock Formula:</strong> Consumed = Previous Available + Received − In-Hand &nbsp;|&nbsp; After saving, Available stock = In-Hand
+            <strong>Consumed</strong> = Previous + Received − In-Hand &nbsp;|&nbsp; <strong>Remaining</strong> = In-Hand = Available everywhere
           </span>
         </div>
         <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--text-primary)' }}>
           Est. Shift Consumption: <span style={{ color: '#dc2626', fontWeight: 800 }}>{BRAND_CURRENCY}{summaryTotals.totalConsumptionVal.toFixed(2)}</span> ({summaryTotals.itemsWithConsumption} items consumed)
         </div>
       </div>
+
+      {breakdown.length > 0 && (
+        <details open className="store-card se-breakdown">
+          <summary>Newly received items <span className="store-badge-count">{breakdown.length}</span></summary>
+          <EntryItemsTable rows={breakdown} />
+        </details>
+      )}
 
       {/* Search and Category Filter */}
       <div className="se-filter-row" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -669,7 +758,12 @@ export default function StockEntry({
       {!isSheetLocked && items.length > 0 && (
         <div className="se-savebar" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
           <span>
-            Enter the quantity <strong>counted in hand</strong>. Consumed = Total Available − In-Hand.
+            Counted: <strong>{summaryTotals.countedItems}</strong> of {summaryTotals.totalItemsCount}. Items left empty keep their stock.
+            {(hiddenCount > 0 || showAllItems) && (
+              <button type="button" className="se-link" onClick={() => setShowAllItems(v => !v)}>
+                {showAllItems ? 'Show available items only' : `Show ${hiddenCount} item(s) with no stock`}
+              </button>
+            )}
             {dirtyIds.size > 0 && <strong style={{ color: '#b45309' }}> {dirtyIds.size} unsaved change(s).</strong>}
           </span>
           <button
@@ -685,74 +779,39 @@ export default function StockEntry({
         </div>
       )}
 
-      {/* Mobile: one compact card per item, In-Hand first */}
+      {/* Phones: one compact card per item */}
       <div className="se-cards">
         {loading ? (
           <div className="se-card se-card-empty"><RefreshCw size={20} className="spin" /> Loading counting sheet…</div>
         ) : filteredItems.length === 0 ? (
-          <div className="se-card se-card-empty">No store items found matching search or filter.</div>
+          <div className="se-card se-card-empty">{emptyText}</div>
         ) : filteredItems.map(it => {
           const m = rowMath(it);
-          const isDirty = dirtyIds.has(it.item_id);
           return (
-            <div key={it.item_id} className={`se-card${isDirty ? ' is-dirty' : ''}`}>
+            <div key={it.item_id} className={`se-card${it.is_edited ? ' is-dirty' : ''}`}>
               <div className="se-card-head">
                 <div style={{ minWidth: 0 }}>
                   <div className="se-card-name">{it.item_name}</div>
-                  <div className="se-card-sub">{it.item_code} • {it.category_name || 'General'} • {it.unit}</div>
+                  <div className="se-card-sub">{it.item_code} • Available now: <strong>{fmtQty(it.current_stock)} {it.unit}</strong></div>
                 </div>
-                {isDirty
+                {it.is_edited
                   ? <span className="se-chip se-chip-warn">Unsaved</span>
                   : it.is_saved ? <span className="se-chip se-chip-ok">✓ Saved</span> : null}
               </div>
-
-              <div className="se-card-stats">
-                <div><span>Prev. Available</span><strong>{m.prev}</strong></div>
-                <div>
-                  <span>Received</span>
-                  {isSheetLocked ? <strong>+{m.recv}</strong> : (
-                    <input
-                      type="number" inputMode="decimal" step="any" min="0"
-                      value={it.received_stock}
-                      onChange={e => handleReceivedChange(it.item_id, e.target.value)}
-                      aria-label={`Received ${it.item_name}`}
-                    />
-                  )}
-                </div>
-                <div><span>Total</span><strong>{m.totalAvailable}</strong></div>
+              <div className="se-inputs">
+                {FIELDS.map(fd => (
+                  <label key={fd.key}>
+                    <span>{fd.label}</span>
+                    {quantityInput(it, fd, m)}
+                  </label>
+                ))}
               </div>
-
-              <div className="se-card-entry">
-                <label>
-                  <span>In-Hand ({it.unit})</span>
-                  {isSheetLocked ? (
-                    <strong className="se-inhand-locked">{m.inHand}</strong>
-                  ) : (
-                    <input
-                      type="number" inputMode="decimal" step="any" min="0"
-                      className="se-inhand-input"
-                      value={it.in_hand_count ?? ''}
-                      placeholder={`of ${m.totalAvailable}`}
-                      onChange={e => handleInHandChange(it.item_id, e.target.value)}
-                    />
-                  )}
-                </label>
-                {!isSheetLocked && (
-                  <button
-                    type="button"
-                    className={`se-card-save${isDirty ? ' is-dirty' : ''}`}
-                    disabled={!!savingScope || saving}
-                    onClick={() => saveItem(it)}
-                  >
-                    {savingScope === `item:${it.item_id}` ? 'Saving…' : 'Save'}
-                  </button>
-                )}
-              </div>
-
+              {newReceivedNote(it)}
               <div className="se-card-result">
-                <span className={m.consumed > 0 ? 'is-consumed' : ''}>Consumed: <strong>{m.consumed}</strong></span>
-                <span className="is-remaining">Remaining: <strong>{m.inHand}</strong>{!m.entered && !isSheetLocked ? ' (not counted)' : ''}</span>
-                {m.surplus > 0 && <span className="is-surplus">+{m.surplus} above available</span>}
+                <span className={m.consumed > 0 ? 'is-consumed' : ''}>Consumed: <strong>{m.entered ? fmtQty(m.consumed) : '—'}</strong></span>
+                <span className="is-remaining">Remaining: <strong>{m.entered ? fmtQty(m.remaining) : '—'}</strong></span>
+                {m.surplus > 0 && <span className="is-surplus">+{fmtQty(m.surplus)} above available</span>}
+                {rowActions(it)}
               </div>
             </div>
           );
@@ -773,202 +832,43 @@ export default function StockEntry({
       )}
 
       {/* Stock Counting Table */}
-      <div className="card table-container se-table-desktop" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
+      <div className="card table-container se-table-desktop" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflowX: 'auto' }}>
+        <table className="monthly-table se-table">
           <thead>
-            <tr style={{ background: 'var(--surface)', borderBottom: '1.5px solid var(--surface-2)', color: 'var(--text-secondary)' }}>
-              <th style={{ padding: '12px 16px', fontWeight: 800 }}>Item Name</th>
-              <th style={{ padding: '12px 12px', fontWeight: 800, textAlign: 'right' }}>Previous Available</th>
-              <th style={{ padding: '12px 12px', fontWeight: 800, textAlign: 'right' }}>Received</th>
-              <th style={{ padding: '12px 12px', fontWeight: 800, textAlign: 'right', minWidth: 130 }}>
-                Overhead / In-Hand <span style={{ color: '#ef4444' }}>*</span>
-              </th>
-              <th style={{ padding: '12px 16px', fontWeight: 800, textAlign: 'right', minWidth: 170 }}>In-Hand / Consumed</th>
-              {!isSheetLocked && <th style={{ padding: '12px 12px', fontWeight: 800, textAlign: 'center', width: 90 }}>Save</th>}
+            <tr>
+              <th style={{ textAlign: 'left' }}>Item</th>
+              {FIELDS.map(fd => <th key={fd.key}>{fd.label}</th>)}
+              <th>Consumed</th>
+              <th>Remaining</th>
+              {!isSheetLocked && <th aria-label="Actions"></th>}
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr>
-                <td colSpan={isSheetLocked ? 5 : 6} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
-                  <RefreshCw size={24} className="spin" style={{ margin: '0 auto 8px' }} />
-                  <div>Loading counting sheet...</div>
-                </td>
-              </tr>
+              <tr><td colSpan={7} className="monthly-empty">Loading counting sheet…</td></tr>
             ) : filteredItems.length === 0 ? (
-              <tr>
-                <td colSpan={isSheetLocked ? 5 : 6} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
-                  No store items found matching search or filter.
-                </td>
-              </tr>
-            ) : (
-              filteredItems.map((it, idx) => {
-                const { prev, recv, totalAvailable, entered, inHand, consumed, surplus } = rowMath(it);
-                const isDirty = dirtyIds.has(it.item_id);
-
-                return (
-                  <tr key={it.item_id} style={{ 
-                    borderBottom: '1px solid var(--surface-2)',
-                    background: isDirty ? '#fffbeb' : (idx % 2 === 0 ? 'var(--white)' : 'rgba(248, 248, 246, 0.5)')
-                  }}>
-                    {/* 1. Item Name */}
-                    <td style={{ padding: '12px 16px' }}>
-                      <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
-                        {it.item_name}
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {it.item_code} • {it.category_name || 'General'} • <strong>{it.unit}</strong>
-                        {it.arabic_name ? ` • ${it.arabic_name}` : ''}
-                      </div>
-                    </td>
-
-                    {/* 2. Available Stock (Read-only from inventory) */}
-                    <td style={{ padding: '12px 12px', textAlign: 'right' }}>
-                      <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
-                        {prev} {it.unit}
-                      </div>
-                      <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                        Total Avail: {totalAvailable} {it.unit}
-                      </div>
-                    </td>
-
-                    {/* 3. Received Stock (From Purchases + manual additions) */}
-                    <td style={{ padding: '12px 12px', textAlign: 'right' }}>
-                      {isSheetLocked ? (
-                        <span style={{ fontWeight: 700, color: recv > 0 ? '#10b981' : 'var(--text-muted)' }}>
-                          +{recv} {it.unit}
-                        </span>
-                      ) : (
-                        <div>
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={it.received_stock}
-                            onChange={e => handleReceivedChange(it.item_id, e.target.value)}
-                            placeholder="0"
-                            style={{
-                              width: 85,
-                              padding: '6px 8px',
-                              textAlign: 'right',
-                              borderRadius: 6,
-                              border: '1.5px solid var(--surface-2)',
-                              background: 'var(--surface)',
-                              outline: 'none',
-                              fontWeight: 700,
-                              fontSize: 13,
-                              color: recv > 0 ? '#10b981' : 'var(--text-primary)'
-                            }}
-                          />
-                          {Number(it.purchased_received || 0) > 0 && (
-                            <div style={{ fontSize: 10, color: '#059669', marginTop: 2 }}>
-                              Purchases: +{it.purchased_received}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </td>
-
-                    {/* 4. Overhead / In-Hand input: the quantity counted in hand */}
-                    <td style={{ padding: '12px 12px', textAlign: 'right' }}>
-                      {isSheetLocked ? (
-                        <span style={{ fontWeight: 800, fontSize: 14, color: 'var(--text-primary)' }}>
-                          {inHand} {it.unit}
-                        </span>
-                      ) : (
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={it.in_hand_count ?? ''}
-                          onChange={e => handleInHandChange(it.item_id, e.target.value)}
-                          placeholder={`of ${totalAvailable}`}
-                          style={{
-                            width: 100,
-                            padding: '6px 8px',
-                            textAlign: 'right',
-                            borderRadius: 6,
-                            border: surplus > 0 ? '1.5px solid #f59e0b' : '1.5px solid var(--primary)',
-                            background: '#fffdf5',
-                            outline: 'none',
-                            fontWeight: 800,
-                            fontSize: 14,
-                            color: 'var(--text-primary)'
-                          }}
-                        />
-                      )}
-                    </td>
-
-                    {/* 5. Consumed / Remaining Output */}
-                    <td style={{ padding: '12px 16px', textAlign: 'right' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
-                        <span style={{
-                          display: 'inline-block',
-                          padding: '3px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                          fontSize: 12,
-                          background: '#ecfdf5',
-                          color: '#065f46'
-                        }}>
-                          In-Hand: {inHand} {it.unit}{!entered && !isSheetLocked ? ' (not counted)' : ''}
-                        </span>
-                        <span style={{
-                          display: 'inline-block',
-                          padding: '3px 8px',
-                          borderRadius: 6,
-                          fontWeight: 700,
-                          fontSize: 12,
-                          background: consumed > 0 ? '#fee2e2' : '#f3f4f6',
-                          color: consumed > 0 ? '#dc2626' : '#6b7280'
-                        }}>
-                          Consumed: {consumed} {it.unit}
-                        </span>
-                        {surplus > 0 && (
-                          <span style={{
-                            display: 'inline-block',
-                            padding: '2px 7px',
-                            borderRadius: 6,
-                            fontWeight: 800,
-                            fontSize: 11,
-                            background: '#fef3c7',
-                            color: '#b45309',
-                            border: '1px solid #f59e0b'
-                          }}>
-                            Counted above available: +{surplus} {it.unit}
-                          </span>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* 6. Save Item */}
-                    {!isSheetLocked && (
-                      <td style={{ padding: '12px 12px', textAlign: 'center' }}>
-                        <button
-                          type="button"
-                          disabled={!!savingScope || saving}
-                          onClick={() => saveItem(it)}
-                          title={isDirty ? 'Save this item' : (it.is_saved ? 'Saved' : 'Save this item')}
-                          style={{
-                            padding: '5px 10px',
-                            borderRadius: 6,
-                            border: isDirty ? '1.5px solid #f59e0b' : '1px solid var(--surface-2)',
-                            background: isDirty ? '#fef3c7' : 'var(--white)',
-                            color: isDirty ? '#92400e' : (it.is_saved ? '#059669' : 'var(--text-secondary)'),
-                            fontWeight: 700,
-                            fontSize: 11,
-                            cursor: 'pointer',
-                            whiteSpace: 'nowrap'
-                          }}
-                        >
-                          {savingScope === `item:${it.item_id}` ? 'Saving…' : (isDirty ? 'Save' : (it.is_saved ? '✓ Saved' : 'Save'))}
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                );
-              })
-            )}
+              <tr><td colSpan={7} className="monthly-empty">{emptyText}</td></tr>
+            ) : filteredItems.map(it => {
+              const m = rowMath(it);
+              return (
+                <tr key={it.item_id} className={it.is_edited ? 'is-dirty' : ''}>
+                  <td style={{ textAlign: 'left' }}>
+                    <div style={{ fontWeight: 700 }}>{it.item_name}</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {it.item_code} • Available now: <strong>{fmtQty(it.current_stock)} {it.unit}</strong>
+                    </div>
+                    {newReceivedNote(it)}
+                  </td>
+                  {FIELDS.map(fd => <td key={fd.key}>{quantityInput(it, fd, m)}</td>)}
+                  <td className={m.consumed > 0 ? 'is-out' : ''}>
+                    <strong>{m.entered ? fmtQty(m.consumed) : '—'}</strong>
+                    {m.surplus > 0 && <div style={{ fontSize: 11, color: '#b45309' }}>+{fmtQty(m.surplus)} above available</div>}
+                  </td>
+                  <td className={m.entered ? 'is-in' : ''}><strong>{m.entered ? fmtQty(m.remaining) : '—'}</strong></td>
+                  {!isSheetLocked && <td>{rowActions(it)}</td>}
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -993,7 +893,7 @@ export default function StockEntry({
             <div style={{ background: 'var(--surface)', padding: 14, borderRadius: 8, marginBottom: 18, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Total Items Counted:</span>
-                <strong>{summaryTotals.totalItemsCount} items</strong>
+                <strong>{summaryTotals.countedItems} of {summaryTotals.totalItemsCount}</strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Items Consumed:</span>
@@ -1006,7 +906,7 @@ export default function StockEntry({
             </div>
 
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 20 }}>
-              ⚠️ Once submitted, closing inventory quantities will be updated and ordinary editing will be locked.
+              ⚠️ Items without an In-Hand quantity keep their current stock. Once submitted, editing is locked until the shift is reopened.
             </p>
 
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>

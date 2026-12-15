@@ -281,9 +281,6 @@ export default function StoreManagement({ user: propUser }) {
             key={`entry-${selectedBranch}-${dataRefreshKey}`}
             selectedBranch={selectedBranch}
             user={user}
-            onEntrySubmitted={() => {
-              setDataRefreshKey(prev => prev + 1);
-            }}
           />
         )}
 

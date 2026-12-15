@@ -10,15 +10,17 @@ import {
   Trash2,
   X,
   RefreshCw,
-  Eye
+  Eye,
+  ShieldAlert
 } from 'lucide-react';
 import './storeManagement.css';
 import { useStore } from '../../contexts/StoreContext';
 import { STORE_VIEWS } from './storeView';
 import { subUnitText } from './storeUtils';
+import DeveloperSettings from './DeveloperSettings';
 
 export default function StoreSettings({ user, realIsAdmin = false }) {
-  const [activeTab, setActiveTab] = useState('categories'); // 'categories' | 'units' | 'view'
+  const [activeTab, setActiveTab] = useState('categories'); // 'categories' | 'units' | 'view' | 'developer'
   const { viewAs, setViewAs } = useStore();
 
   const [categories, setCategories] = useState([]);
@@ -55,6 +57,9 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
     const role = (user?.role || '').toLowerCase();
     return realIsAdmin || ['admin', 'developer'].includes(role);
   }, [user, realIsAdmin]);
+
+  // Not shown while an Admin is looking at the app as another role (the server refuses it too)
+  const canUseDeveloper = realIsAdmin && viewAs === 'admin';
 
   const fetchAllSettings = async () => {
     setLoading(true);
@@ -266,6 +271,16 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
               <span>Switch View</span>
             </button>
           )}
+
+          {canUseDeveloper && (
+            <button
+              onClick={() => setActiveTab('developer')}
+              className={`store-tab-btn ${activeTab === 'developer' ? 'active' : ''}`}
+            >
+              <ShieldAlert size={14} />
+              <span>Developer Settings</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -308,6 +323,9 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
           </div>
         </div>
       )}
+
+      {/* TAB: DEVELOPER SETTINGS (real Admin / Developer only) */}
+      {activeTab === 'developer' && canUseDeveloper && <DeveloperSettings onChanged={fetchAllSettings} />}
 
       {/* TAB 1: CATEGORIES */}
       {activeTab === 'categories' && (

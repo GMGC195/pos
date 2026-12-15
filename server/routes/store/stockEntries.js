@@ -2,13 +2,31 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
-const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isTodayOrYesterday, isOperationalStoreRole, getRole } = require('../../middleware/storeAuth');
+const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isTodayOrYesterday, getSaudiTodayAndYesterday, isOperationalStoreRole, getRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
-const { applyStockCount, sheetOpenings } = require('./stockLedger');
+const { num, r3, stockMath } = require('./stockMath');
+const { stockPositions, saveCount, deleteCount, lockItems, withPurchasePrices, refreshEntryTotals } = require('./stockLedger');
+
+// Newly received items of an entry: what came in, at what price, and what became of it.
+async function receivedBreakdown(db, { storeId, entryId, entryDate, shift }) {
+  const res = await db.query(`
+    SELECT sei.*, si.name AS item_name, si.item_code, si.arabic_name, sc.name AS category_name
+    FROM store_stock_entry_items sei
+    JOIN store_items si ON si.id = sei.item_id
+    LEFT JOIN store_categories sc ON sc.id = si.category_id
+    WHERE sei.entry_id = $1 AND sei.received_stock > 0
+    ORDER BY sc.sort_order ASC NULLS LAST, si.name ASC
+  `, [entryId]);
+  return withPurchasePrices(db, { storeId, entryDate, shift, rows: res.rows });
+}
+
+const badQuantity = (v) => v !== undefined && v !== null && v !== '' && !(Number.isFinite(Number(v)) && Number(v) >= 0);
 
 // Helper to generate unique entry number (e.g. ENT-20261117-001)
 async function generateEntryNumber(client) {
   const queryFn = client ? client.query.bind(client) : pool.query.bind(pool);
+  // Two saves at the same moment take turns, so they never get the same number
+  if (client) await queryFn("SELECT pg_advisory_xact_lock(hashtext('store_entry_number'))");
   const now = new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
   const prefix = `ENT-${dateStr}-`;
@@ -103,17 +121,16 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
     `, [parsedStoreId, ['Branch 1', 'Branch 2', 'Branch 3'].includes(store.branch) ? store.branch : null]);
     const entryDateStr = String(entry_date).slice(0, 10);
 
-    // 3. For each item, resolve Previous Stock from last valid closing
-    // If Day shift: previous is yesterday Night shift or last submitted entry
-    // If Night shift: previous is today Day shift
+    // 3. Previous / Received / Available of every item come from the stock ledger
     const sheetItems = [];
-    const openings = await sheetOpenings(pool, {
+    const openings = await stockPositions(pool, {
       storeId: parsedStoreId,
       entryDate: entryDateStr,
       shift,
-      items: allItemsRes.rows
-        .filter(it => !savedItemsMap[it.item_id])
-        .map(it => ({ item_id: it.item_id, current_stock: parseFloat(it.current_inv_stock) || 0 }))
+      items: allItemsRes.rows.map(it => ({
+        item_id: it.item_id,
+        seen: savedItemsMap[it.item_id]?.stock_applied ? savedItemsMap[it.item_id].covered_history_id : null
+      }))
     });
 
     for (const item of allItemsRes.rows) {
@@ -145,6 +162,11 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
           is_saved: true,
           stock_applied: !!saved.stock_applied,
           base_available: totalAvail,
+          previous_manual: !!saved.previous_manual,
+          surplus_stock: num(saved.surplus_stock),
+          // Purchases recorded after this count was saved (on top of it until recounted)
+          new_received: saved.stock_applied ? (openings[item.item_id]?.unseen || 0) : 0,
+          ledger_seq: openings[item.item_id]?.ledger_seq || 0,
           current_stock: parseFloat(item.current_inv_stock) || 0,
           calculated_consumption: handover,
           excess_consumption: excess,
@@ -176,6 +198,10 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
           is_saved: false,
           stock_applied: false,
           base_available: opening.available,
+          previous_manual: false,
+          surplus_stock: 0,
+          new_received: 0,
+          ledger_seq: opening.ledger_seq || 0,
           current_stock: parseFloat(item.current_inv_stock) || 0,
           calculated_consumption: 0,
           excess_consumption: 0,
@@ -189,7 +215,10 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
       store,
       entry: existingEntry,
       is_submitted: existingEntry?.status === 'Submitted',
-      items: sheetItems
+      items: sheetItems,
+      received_breakdown: existingEntry
+        ? await receivedBreakdown(pool, { storeId: parsedStoreId, entryId: existingEntry.id, entryDate: entryDateStr, shift })
+        : []
     });
   } catch (err) {
     console.error('Error fetching sheet data:', err);
@@ -210,8 +239,23 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     return res.status(400).json({ error: 'Branch, entry date, and shift are required' });
   }
 
-  if (!items || !Array.isArray(items) || items.length === 0) {
+  const isSubmit = action?.toString().toUpperCase() === 'SUBMIT';
+  // Submitting may send no rows when everything counted is already saved
+  if (!Array.isArray(items) || (items.length === 0 && !isSubmit)) {
     return res.status(400).json({ error: 'At least one item row is required' });
+  }
+  if (!['Day', 'Night'].includes(shift)) {
+    return res.status(400).json({ error: 'Shift must be Day or Night' });
+  }
+  if (String(entry_date).slice(0, 10) > getSaudiTodayAndYesterday().today) {
+    return res.status(400).json({ error: 'Entry date cannot be in the future' });
+  }
+  if (items.some(it => !Number.isFinite(parseInt(it.item_id, 10))
+      || [it.previous_stock, it.received_stock, it.in_hand_count, it.handover_stock].some(badQuantity))) {
+    return res.status(400).json({ error: 'Quantities must be numbers of 0 or more' });
+  }
+  if (new Set(items.map(it => parseInt(it.item_id, 10))).size !== items.length) {
+    return res.status(400).json({ error: 'The same item was sent twice' });
   }
 
   const store_id = rawStoreId && rawStoreId !== 'All' ? parseInt(rawStoreId, 10) : await resolveBranchStoreId(pool, branch);
@@ -229,7 +273,6 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     });
   }
 
-  const isSubmit = action?.toString().toUpperCase() === 'SUBMIT';
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -247,13 +290,18 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'This shift has already been submitted and finalized.' });
     }
-    if (entry && entry.status === 'Submitted' && partial) {
+    if (entry && entry.status === 'Submitted') {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'This shift has already been submitted. Reopen it before changing quantities.' });
     }
     if (partial && isSubmit) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Submit the whole sheet, not part of it.' });
+    }
+
+    if (!entry && items.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Enter the In-Hand quantity of at least one item before submitting.' });
     }
 
     const userName = req.user?.username || req.user?.name || 'Store Staff';
@@ -307,82 +355,53 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     );
     const oldRows = {};
     oldRowsRes.rows.forEach(r => { oldRows[r.item_id] = r; });
-    if (!partial) {
-      const sentIds = items.map(it => parseInt(it.item_id, 10)).filter(Number.isFinite);
-      await client.query(
-        'DELETE FROM store_stock_entry_items WHERE entry_id = $1 AND stock_applied = FALSE AND NOT (item_id = ANY($2::int[]))',
-        [entry.id, sentIds]
-      );
+
+    // 3. Work out every row first: nothing is written while a surplus is unconfirmed
+    const rows = items.map(it => {
+      const itemId = parseInt(it.item_id, 10);
+      const oldRow = oldRows[itemId] || null;
+      // Previous is what the user typed. Untouched on a saved row, the server's value is kept
+      // (an earlier count edit may have recalculated it since the sheet was loaded).
+      const previousManual = it.previous_manual === true;
+      const previous = oldRow && oldRow.stock_applied && !previousManual ? num(oldRow.previous_stock) : num(it.previous_stock);
+      const received = num(it.received_stock);
+      const counted = it.in_hand_count !== undefined && it.in_hand_count !== null && it.in_hand_count !== '';
+      let inHand;
+      let excess = 0;
+      if (counted) {
+        inHand = num(it.in_hand_count);
+      } else {
+        // Older clients send the consumed (handover) quantity instead of In-Hand
+        const handover = num(it.handover_stock !== undefined && it.handover_stock !== '' ? it.handover_stock : it.calculated_consumption);
+        inHand = Math.max(0, r3(previous + received - handover));
+        excess = Math.max(0, r3(handover - previous - received));
+      }
+      const ledgerSeq = it.ledger_seq === undefined || it.ledger_seq === null ? NaN : Number(it.ledger_seq);
+      return {
+        itemId, oldRow, previous, previousManual, received, inHand, excess, ledgerSeq,
+        unit: it.unit, unitCost: num(it.unit_cost), notes: it.notes,
+        itemName: it.item_name || `Item #${itemId}`,
+        surplus: stockMath({ previous, received, inHand }).surplus
+      };
+    });
+
+    // In-Hand above Previous + Received is either a typing mistake or a real surplus: the user
+    // has to say so, and it is then recorded as a stock adjustment, never as consumption.
+    const surplusRows = rows.filter(r => r.surplus > 0 && !(r.oldRow && num(r.oldRow.surplus_stock) >= r.surplus));
+    if (surplusRows.length > 0 && req.body.accept_surplus !== true) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        code: 'SURPLUS_CONFIRM',
+        error: `In-Hand is more than Previous + Received for: ${surplusRows.map(r => `${r.itemName} (+${r.surplus})`).join(', ')}. Correct it or confirm a stock adjustment.`,
+        items: surplusRows.map(r => ({ item_id: r.itemId, item_name: r.itemName, surplus: r.surplus }))
+      });
     }
 
-    // 3. Insert fresh items and calculate remaining / consumed stock
-    for (const it of items) {
-      const oldRow = oldRows[it.item_id] || null;
-      // A row that already moved the stock keeps the server's Previous Available (an earlier
-      // count edit may have recalculated it since the sheet was loaded).
-      const prev = oldRow && oldRow.stock_applied
-        ? Math.max(0, parseFloat(oldRow.previous_stock) || 0)
-        : Math.max(0, parseFloat(it.previous_stock) || 0);
-      const recv = Math.max(0, parseFloat(it.received_stock) || 0);
-      const totalAvailable = prev + recv;
-      // Overhead / In-Hand: the quantity counted in hand is entered and
-      //   Consumed = Total Available (previous + received) − In-Hand   (e.g. 10 − 9 = 1).
-      // Older clients send the consumed (handover) quantity instead; both are accepted.
-      const hasInHandCount = it.in_hand_count !== undefined && it.in_hand_count !== null && it.in_hand_count !== '';
-      let inHand;
-      let consumption;
-      let excessConsumption;
-      let handover;
-      if (hasInHandCount) {
-        inHand = Math.max(0, parseFloat(it.in_hand_count) || 0);
-        consumption = Math.max(0, Math.round((totalAvailable - inHand) * 1000) / 1000);
-        handover = consumption;
-        excessConsumption = 0;
-      } else {
-        handover = Math.max(0, parseFloat(it.handover_stock !== undefined && it.handover_stock !== '' ? it.handover_stock : it.calculated_consumption) || 0);
-        // Remaining Stock = Total Available - Handover (never negative)
-        inHand = Math.max(0, totalAvailable - handover);
-        consumption = handover;
-        excessConsumption = Math.max(0, handover - totalAvailable);
-      }
-      const unitCost = parseFloat(it.unit_cost) || 0;
-      const totalCost = Math.round(consumption * unitCost * 100) / 100;
-      totalConsumptionVal += totalCost;
-
-      // Move the inventory (first save: stock = In-Hand; edit: by the difference only)
-      await applyStockCount(client, {
-        storeId: store_id,
-        itemId: it.item_id,
-        entryNumber: entry.entry_number,
-        entryDate: entryDateStr,
-        shift,
-        oldRow,
-        inHand,
-        received: recv,
-        consumption,
-        baseAvailable: it.base_available,
-        unitCost,
-        userName
+    await lockItems(client, store_id, rows.map(r => r.itemId));
+    for (const row of rows) {
+      await saveCount(client, {
+        storeId: store_id, entry, entryDate: entryDateStr, shift, row, oldRow: row.oldRow, userName
       });
-
-      await client.query(`
-        INSERT INTO store_stock_entry_items (
-          entry_id, item_id, unit, previous_stock, received_stock,
-          in_hand_stock, calculated_consumption, handover_stock, excess_consumption, unit_cost, total_cost, notes,
-          stock_applied, applied_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, clock_timestamp())
-        ON CONFLICT (entry_id, item_id) DO UPDATE SET
-          stock_applied = TRUE, applied_at = COALESCE(store_stock_entry_items.applied_at, EXCLUDED.applied_at),
-          unit = EXCLUDED.unit, previous_stock = EXCLUDED.previous_stock,
-          received_stock = EXCLUDED.received_stock, in_hand_stock = EXCLUDED.in_hand_stock,
-          calculated_consumption = EXCLUDED.calculated_consumption,
-          handover_stock = EXCLUDED.handover_stock, excess_consumption = EXCLUDED.excess_consumption,
-          unit_cost = EXCLUDED.unit_cost, total_cost = EXCLUDED.total_cost, notes = EXCLUDED.notes
-      `, [
-        entry.id, it.item_id, it.unit || 'KG',
-        prev, recv, inHand, consumption, handover, excessConsumption, unitCost, totalCost, it.notes || null
-      ]);
-
     }
 
     // Update totals on entry (from every saved row, so partial saves add up)
@@ -408,9 +427,11 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
       branch: finalBranch
     });
 
+    const breakdown = await receivedBreakdown(client, { storeId: store_id, entryId: entry.id, entryDate: entryDateStr, shift });
     await client.query('COMMIT');
     res.json({
       success: true,
+      received_breakdown: breakdown,
       message: isSubmit
         ? 'Shift entry submitted. Stock is updated.'
         : (partial ? `${items.length} item(s) saved. Stock is updated.` : 'Saved. Stock is updated.'),
@@ -439,6 +460,7 @@ router.get('/history', authenticateToken, requireStoreRoles(['admin', 'developer
     let query = `
       SELECT 
         se.*,
+        to_char(se.entry_date, 'YYYY-MM-DD') as entry_date,
         sl.name as store_name,
         sl.branch as store_branch
       FROM store_stock_entries se
@@ -498,7 +520,7 @@ router.get('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', '
   const { id } = req.params;
   try {
     const entryRes = await pool.query(`
-      SELECT se.*, sl.name as store_name, sl.branch as store_branch
+      SELECT se.*, to_char(se.entry_date, 'YYYY-MM-DD') as entry_date, sl.name as store_name, sl.branch as store_branch
       FROM store_stock_entries se
       JOIN store_locations sl ON se.store_id = sl.id
       WHERE se.id = $1
@@ -527,7 +549,12 @@ router.get('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', '
 
     res.json({
       entry: entryRes.rows[0],
-      items: itemsRes.rows
+      items: await withPurchasePrices(pool, {
+        storeId: entryRes.rows[0].store_id,
+        entryDate: entryRes.rows[0].entry_date,
+        shift: entryRes.rows[0].shift,
+        rows: itemsRes.rows
+      })
     });
   } catch (err) {
     console.error('Error fetching entry details:', err);
@@ -551,7 +578,7 @@ router.post('/:id/reopen', authenticateToken, requireStoreRoles(['admin', 'devel
 
   try {
     const existingRes = await pool.query(
-      'SELECT se.*, sl.branch as store_branch FROM store_stock_entries se JOIN store_locations sl ON se.store_id = sl.id WHERE se.id = $1',
+      "SELECT se.*, to_char(se.entry_date, 'YYYY-MM-DD') as entry_date, sl.branch as store_branch FROM store_stock_entries se JOIN store_locations sl ON se.store_id = sl.id WHERE se.id = $1",
       [id]
     );
     if (existingRes.rows.length === 0) {
@@ -604,5 +631,89 @@ router.post('/:id/reopen', authenticateToken, requireStoreRoles(['admin', 'devel
     res.status(500).json({ error: 'Failed to reopen entry' });
   }
 });
+
+// -------------------------------------------------------------
+// DELETE /api/store/entries/:id              (whole stock entry)
+// DELETE /api/store/entries/:id/items/:itemId (one counted item)
+// The stock, the next count and the monthly figures return to what they would be without it.
+// Store users: not-submitted entries of today / yesterday only. Admin: any entry.
+// -------------------------------------------------------------
+async function removeCounts(req, res, itemId) {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isFinite(id) || (itemId !== null && !Number.isFinite(itemId))) {
+    return res.status(400).json({ error: 'Invalid stock entry' });
+  }
+  const userName = req.user?.username || req.user?.name || 'Staff';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const entryRes = await client.query(`
+      SELECT se.*, to_char(se.entry_date, 'YYYY-MM-DD') AS entry_date, sl.branch AS store_branch
+      FROM store_stock_entries se JOIN store_locations sl ON sl.id = se.store_id
+      WHERE se.id = $1 FOR UPDATE OF se
+    `, [id]);
+    const entry = entryRes.rows[0];
+    if (!entry) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Entry not found' });
+    }
+    const access = await enforceBranchAccess(req, res, { branch: entry.store_branch, store_id: entry.store_id });
+    if (!access.ok) {
+      await client.query('ROLLBACK');
+      return undefined;
+    }
+    const operational = isOperationalStoreRole(getRole(req));
+    if (operational && !isTodayOrYesterday(entry.entry_date)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Entries older than yesterday are read-only for your role.' });
+    }
+    if (entry.status === 'Submitted' && (operational || itemId !== null)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'This shift has been submitted. Reopen it before deleting.' });
+    }
+
+    const rowsRes = await client.query(
+      'SELECT * FROM store_stock_entry_items WHERE entry_id = $1 AND ($2::int IS NULL OR item_id = $2) ORDER BY item_id FOR UPDATE',
+      [id, itemId]
+    );
+    if (itemId !== null && rowsRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'This item is not saved on the entry' });
+    }
+    await lockItems(client, entry.store_id, rowsRes.rows.map(r => r.item_id));
+    for (const row of rowsRes.rows) {
+      await deleteCount(client, {
+        storeId: entry.store_id, entry, entryDate: entry.entry_date, shift: entry.shift, row, userName
+      });
+    }
+    if (itemId === null) await client.query('DELETE FROM store_stock_entries WHERE id = $1', [id]);
+    else await refreshEntryTotals(client, id);
+
+    await recordActivityLog(client, {
+      module: 'Store',
+      action: itemId === null ? 'STOCK_ENTRY_DELETED' : 'STOCK_ENTRY_ITEM_DELETED',
+      entity_id: id,
+      entity_name: entry.entry_number,
+      description: `Deleted ${itemId === null ? 'stock entry' : `item #${itemId} from stock entry`} ${entry.entry_number} (${entry.entry_date} ${entry.shift})`,
+      old_data: rowsRes.rows.map(r => ({
+        item_id: r.item_id, previous: r.previous_stock, received: r.received_stock, in_hand: r.in_hand_stock, consumed: r.calculated_consumption
+      })),
+      performed_by: userName,
+      branch: entry.store_branch
+    });
+    await client.query('COMMIT');
+    return res.json({ success: true, message: itemId === null ? 'Stock entry deleted. Stock is recalculated.' : 'Item count deleted. Stock is recalculated.' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Error deleting stock entry:', err);
+    return res.status(500).json({ error: 'Failed to delete: ' + err.message });
+  } finally {
+    client.release();
+  }
+}
+router.delete('/:id/items/:itemId', authenticateToken, requireStoreRoles(['admin', 'developer', 'store man', 'data entry']),
+  (req, res) => removeCounts(req, res, parseInt(req.params.itemId, 10)));
+router.delete('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', 'store man', 'data entry']),
+  (req, res) => removeCounts(req, res, null));
 
 module.exports = router;

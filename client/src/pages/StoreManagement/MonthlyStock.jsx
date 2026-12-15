@@ -3,11 +3,8 @@ import axios from '../../api';
 import toast from 'react-hot-toast';
 import { CalendarDays, RefreshCw, Search } from 'lucide-react';
 import { formatBranchLabel } from './storeUtils';
-
-const fmt = (n) => {
-  const v = Number(n) || 0;
-  return Number.isInteger(v) ? String(v) : v.toFixed(3).replace(/\.?0+$/, '');
-};
+import { fmtQty as fmt } from './stockMath';
+import useStockSync from './useStockSync';
 
 const monthLabel = (m) => {
   if (!m) return '';
@@ -16,7 +13,7 @@ const monthLabel = (m) => {
 };
 
 // Stock History → Monthly Stock: per item and month,
-// Opening (= previous month's Remaining) + Purchased = Available; Available − Consumed = Remaining.
+// Opening (= previous month's Remaining) + Received = Available; Available − Consumed = Remaining.
 // The Remaining of a month is carried forward as the next month's Opening.
 export default function MonthlyStock({ branches, defaultBranch }) {
   const [month, setMonth] = useState('');
@@ -58,6 +55,7 @@ export default function MonthlyStock({ branches, defaultBranch }) {
   }, [month, branchFilter, vendorFilter]);
 
   useEffect(() => { fetchRows(); }, [fetchRows]);
+  useStockSync(fetchRows);
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -123,11 +121,11 @@ export default function MonthlyStock({ branches, defaultBranch }) {
             <tr>
               <th style={{ textAlign: 'left' }}>Item</th>
               {branchFilter === 'All' && <th style={{ textAlign: 'left' }}>Branch</th>}
-              <th>Opening</th>
-              <th>Purchased</th>
+              <th title="Remaining of the previous month, carried forward">Opening<br />(Prev. Month Remaining)</th>
+              <th>Received</th>
               <th>Available</th>
               <th>Consumed</th>
-              {showAdjustment && <th title="Count differences and manual adjustments">Adjustment</th>}
+              {showAdjustment && <th title="Surplus counted, corrections of Previous and manual adjustments">Adjustment</th>}
               <th>Remaining</th>
             </tr>
           </thead>
@@ -174,7 +172,7 @@ export default function MonthlyStock({ branches, defaultBranch }) {
             </div>
             <div className="monthly-card-grid">
               <div><span>Opening</span><strong>{fmt(r.opening_stock)}</strong></div>
-              <div><span>Purchased</span><strong className="is-in">+{fmt(r.purchased)}</strong></div>
+              <div><span>Received</span><strong className="is-in">+{fmt(r.purchased)}</strong></div>
               <div><span>Available</span><strong>{fmt(r.available)}</strong></div>
               <div><span>Consumed</span><strong className="is-out">−{fmt(r.consumed)}</strong></div>
             </div>

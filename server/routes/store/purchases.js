@@ -4,10 +4,60 @@ const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
+const { num, r2, priceLine } = require('./stockMath');
+const { lockItems, receivePurchase } = require('./stockLedger');
+
+// Validated lines with their prices. The price the user typed (total or per item) is saved
+// exactly as typed; only the other one is calculated.
+function purchaseLines(items) {
+  return items.map(it => {
+    const p = priceLine({ quantity: it.quantity, total: it.total_price, unit: it.unit_price, source: it.price_source });
+    if (!(p.quantity > 0) || p.unitPrice < 0 || p.totalPrice < 0) {
+      const err = new Error('Every item needs a quantity above 0 and a price of 0 or more.');
+      err.status = 400;
+      throw err;
+    }
+    const taxRate = num(it.tax_rate);
+    const tax = r2(p.totalPrice * taxRate / 100);
+    return { ...it, item_id: parseInt(it.item_id, 10), ...p, taxRate, tax, lineTotal: r2(p.totalPrice + tax) };
+  });
+}
+
+// Save the lines of a received purchase and add them to the stock (in the caller's transaction).
+async function receiveLines(client, { purchase, lines, vendorName, userName }) {
+  await lockItems(client, purchase.store_id, lines.map(l => l.item_id));
+  for (const l of lines) {
+    const previousQuantity = await receivePurchase(client, {
+      storeId: purchase.store_id, itemId: l.item_id, quantity: l.quantity, unitPrice: l.unitPrice, totalPrice: l.lineTotal,
+      reference: purchase.purchase_number, userName, businessDate: purchase.invoice_date_str,
+      reason: `Purchased from ${vendorName} (Inv: ${purchase.invoice_number || 'N/A'})`
+    });
+    await client.query(`
+      INSERT INTO store_purchase_items (
+        purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount,
+        total_price, expiry_date, batch_number, notes, previous_quantity
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    `, [
+      purchase.id, l.item_id, l.quantity, l.unit || 'KG', l.unitPrice, l.taxRate, l.tax, l.lineTotal,
+      l.expiry_date || null, l.batch_number || null, l.notes || null, previousQuantity
+    ]);
+    await client.query(
+      'UPDATE store_items SET last_purchase_price = $1, default_vendor_id = COALESCE(default_vendor_id, $2), updated_at = NOW() WHERE id = $3',
+      [l.unitPrice, purchase.vendor_id, l.item_id]
+    );
+    await client.query(`
+      INSERT INTO store_vendor_items (vendor_id, item_id, last_quoted_price)
+      VALUES ($1, $2, $3)
+      ON CONFLICT (vendor_id, item_id) DO UPDATE SET last_quoted_price = EXCLUDED.last_quoted_price
+    `, [purchase.vendor_id, l.item_id, l.unitPrice]);
+  }
+}
 
 // Helper to generate unique purchase number (e.g. PUR-20261117-001)
 async function generatePurchaseNumber(client) {
   const queryFn = client ? client.query.bind(client) : pool.query.bind(pool);
+  // Two saves at the same moment take turns, so they never get the same number
+  if (client) await queryFn("SELECT pg_advisory_xact_lock(hashtext('store_purchase_number'))");
   const now = new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
   const prefix = `PUR-${dateStr}-`;
@@ -39,11 +89,12 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
     let query = `
       SELECT 
         p.*,
-        v.name as vendor_name,
+        to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_date,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         v.phone as vendor_phone,
         sl.name as store_name
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       JOIN store_locations sl ON p.store_id = sl.id
       WHERE p.status != 'Draft'
     `;
@@ -105,11 +156,12 @@ router.get('/drafts', authenticateToken, requireStoreRoles(['admin', 'developer'
     let query = `
       SELECT 
         p.*,
-        v.name as vendor_name,
+        to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_date,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         v.phone as vendor_phone,
         (SELECT COUNT(*) FROM store_purchase_items pi WHERE pi.purchase_id = p.id) as items_count
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       WHERE p.status = 'Draft'
     `;
     const params = [];
@@ -141,14 +193,14 @@ router.get('/drafts', authenticateToken, requireStoreRoles(['admin', 'developer'
 // -------------------------------------------------------------
 router.get('/drafts/active', authenticateToken, requireStoreRoles(['admin', 'developer', 'store man', 'data entry']), async (req, res) => {
   try {
-    const { vendor_id, branch } = req.query;
+    const { id, vendor_id, branch } = req.query;
     const access = await enforceBranchAccess(req, res, { branch });
     if (!access.ok) return;
 
     let query = `
-      SELECT p.*, v.name as vendor_name
+      SELECT p.*, to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_date, COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       WHERE p.status = 'Draft'
     `;
     const params = [];
@@ -156,6 +208,10 @@ router.get('/drafts/active', authenticateToken, requireStoreRoles(['admin', 'dev
     if (access.allowedBranches) {
       params.push(access.allowedBranches);
       query += ` AND p.branch = ANY($${params.length})`;
+    }
+    if (id) {
+      params.push(parseInt(id, 10));
+      query += ` AND p.id = $${params.length}`;
     }
     if (vendor_id && vendor_id !== 'All') {
       params.push(parseInt(vendor_id, 10));
@@ -174,9 +230,9 @@ router.get('/drafts/active', authenticateToken, requireStoreRoles(['admin', 'dev
 
     const draft = dRes.rows[0];
     const itemsRes = await pool.query(`
-      SELECT pi.*, si.name as item_name, si.item_code, sc.name as category_name
+      SELECT pi.*, COALESCE(si.name, pi.item_name) as item_name, COALESCE(si.item_code, pi.item_code) as item_code, sc.name as category_name
       FROM store_purchase_items pi
-      JOIN store_items si ON pi.item_id = si.id
+      LEFT JOIN store_items si ON pi.item_id = si.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
       WHERE pi.purchase_id = $1
       ORDER BY pi.id ASC
@@ -219,8 +275,7 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
     let subtotal = 0;
     for (const it of safeItems) {
       const qty = parseFloat(it.quantity) || 0;
-      const lineTotal = it.total_price !== undefined ? (parseFloat(it.total_price) || 0) : qty * (parseFloat(it.unit_price) || 0);
-      subtotal += lineTotal;
+      subtotal += priceLine({ quantity: qty, total: it.total_price, unit: it.unit_price, source: it.price_source }).totalPrice;
     }
     subtotal = Math.round(subtotal * 100) / 100;
 
@@ -270,8 +325,7 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
 
     for (const it of safeItems) {
       const qty = parseFloat(it.quantity);
-      const lineTotal = it.total_price !== undefined ? (parseFloat(it.total_price) || 0) : Math.round(qty * (parseFloat(it.unit_price) || 0) * 100) / 100;
-      const unitPrice = qty > 0 ? Math.round((lineTotal / qty) * 10000) / 10000 : 0;
+      const { totalPrice: lineTotal, unitPrice } = priceLine({ quantity: qty, total: it.total_price, unit: it.unit_price, source: it.price_source });
       await client.query(`
         INSERT INTO store_purchase_items (
           purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount, total_price
@@ -320,13 +374,14 @@ router.get('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', '
     const pRes = await pool.query(`
       SELECT 
         p.*,
-        v.name as vendor_name,
+        to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_date,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         v.contact_person,
         v.phone as vendor_phone,
         v.tax_number as vendor_tax_number,
         sl.name as store_name
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       JOIN store_locations sl ON p.store_id = sl.id
       WHERE p.id = $1
     `, [id]);
@@ -341,12 +396,12 @@ router.get('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', '
     const itemsRes = await pool.query(`
       SELECT 
         pi.*,
-        si.name as item_name,
+        COALESCE(si.name, pi.item_name) as item_name,
         si.arabic_name,
-        si.item_code,
+        COALESCE(si.item_code, pi.item_code) as item_code,
         sc.name as category_name
       FROM store_purchase_items pi
-      JOIN store_items si ON pi.item_id = si.id
+      LEFT JOIN store_items si ON pi.item_id = si.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
       WHERE pi.purchase_id = $1
       ORDER BY pi.id ASC
@@ -431,23 +486,10 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
     const userName = req.user?.username || req.user?.name || 'Store Staff';
 
     // 2. Calculate totals
-    let subtotal = 0;
-    let totalTax = 0;
-
-    for (const it of items) {
-      const qty = parseFloat(it.quantity);
-      const price = parseFloat(it.unit_price);
-      if (isNaN(qty) || qty <= 0 || isNaN(price) || price < 0) {
-        throw new Error(`Invalid quantity or price for line item.`);
-      }
-      const lineSub = Math.round(qty * price * 100) / 100;
-      const taxRate = parseFloat(it.tax_rate) || 0;
-      const lineTax = Math.round((lineSub * taxRate / 100) * 100) / 100;
-      subtotal += lineSub;
-      totalTax += lineTax;
-    }
-
-    const totalAmount = subtotal + totalTax;
+    const lines = purchaseLines(items);
+    const subtotal = r2(lines.reduce((s, l) => s + l.totalPrice, 0));
+    const totalTax = r2(lines.reduce((s, l) => s + l.tax, 0));
+    const totalAmount = r2(subtotal + totalTax);
     const purchaseNum = await generatePurchaseNumber(client);
 
     // 3. Create purchase record
@@ -457,7 +499,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
         delivery_date, subtotal, tax_amount, total_amount, payment_method, payment_status,
         status, received_by_user_id, received_by_name, notes
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Received', $13, $14, $15)
-      RETURNING *
+      RETURNING *, to_char(invoice_date, 'YYYY-MM-DD') AS invoice_date_str
     `, [
       purchaseNum, vendor_id, resolvedStoreId, finalBranch, invoice_number?.trim() || null,
       invoice_date, delivery_date || invoice_date, subtotal, totalTax, totalAmount,
@@ -468,76 +510,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
     const createdPurchase = pIns.rows[0];
 
     // 4. Insert line items and update store stock
-    for (const it of items) {
-      const qty = parseFloat(it.quantity);
-      const price = parseFloat(it.unit_price);
-      const taxRate = parseFloat(it.tax_rate) || 0;
-      const lineSub = Math.round(qty * price * 100) / 100;
-      const lineTax = Math.round((lineSub * taxRate / 100) * 100) / 100;
-      const lineTotal = lineSub + lineTax;
-
-      await client.query(`
-        INSERT INTO store_purchase_items (
-          purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount,
-          total_price, expiry_date, batch_number, notes
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-      `, [
-        createdPurchase.id, it.item_id, qty, it.unit || 'KG', price, taxRate, lineTax,
-        lineTotal, it.expiry_date || null, it.batch_number || null, it.notes || null
-      ]);
-
-      // Atomic inventory increment in store_inventory
-      const curInvRes = await client.query(`
-        SELECT current_stock FROM store_inventory WHERE store_id = $1 AND item_id = $2 FOR UPDATE
-      `, [resolvedStoreId, it.item_id]);
-
-      let stockBefore = 0;
-      if (curInvRes.rows.length === 0) {
-        await client.query(`
-          INSERT INTO store_inventory (store_id, item_id, current_stock, last_received_stock, updated_at)
-          VALUES ($1, $2, $3, $3, NOW())
-        `, [resolvedStoreId, it.item_id, qty]);
-        stockBefore = 0;
-      } else {
-        stockBefore = parseFloat(curInvRes.rows[0].current_stock) || 0;
-        await client.query(`
-          UPDATE store_inventory
-          SET current_stock = current_stock + $1,
-              last_received_stock = $1,
-              updated_at = NOW()
-          WHERE store_id = $2 AND item_id = $3
-        `, [qty, resolvedStoreId, it.item_id]);
-      }
-
-      const stockAfter = stockBefore + qty;
-
-      // Update last purchase price on store_items
-      await client.query(`
-        UPDATE store_items 
-        SET last_purchase_price = $1, default_vendor_id = COALESCE(default_vendor_id, $2), updated_at = NOW()
-        WHERE id = $3
-      `, [price, vendor_id, it.item_id]);
-
-      // Update or link store_vendor_items
-      await client.query(`
-        INSERT INTO store_vendor_items (vendor_id, item_id, last_quoted_price)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (vendor_id, item_id) DO UPDATE
-        SET last_quoted_price = EXCLUDED.last_quoted_price
-      `, [vendor_id, it.item_id, price]);
-
-      // Record to store_stock_history
-      await client.query(`
-        INSERT INTO store_stock_history (
-          store_id, item_id, movement_type, reference_id, quantity_change,
-          stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date
-        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10, $11::date)
-      `, [
-        resolvedStoreId, it.item_id, purchaseNum, qty, stockBefore, stockAfter,
-        price, lineTotal, userName, `Purchased from ${vendorName} (Inv: ${invoice_number || 'N/A'})`,
-        String(invoice_date).slice(0, 10)
-      ]);
-    }
+    await receiveLines(client, { purchase: createdPurchase, lines, vendorName, userName });
 
     // 5. Vendor Ledger Entry
     await client.query(`
@@ -588,7 +561,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error creating purchase:', err);
-    res.status(500).json({ error: 'Failed to create purchase: ' + err.message });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to create purchase: ' + err.message });
   } finally {
     client.release();
   }
@@ -646,16 +619,8 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
       return res.status(400).json({ error: 'At least one item with Quantity Received > 0 is required to complete purchase.' });
     }
 
-    let subtotal = 0;
-    for (const it of activeItems) {
-      const qty = parseFloat(it.quantity);
-      const price = parseFloat(it.unit_price) || 0;
-      if (isNaN(qty) || qty <= 0 || isNaN(price) || price < 0) {
-        throw new Error('Invalid quantity or price for line item.');
-      }
-      subtotal += Math.round(qty * price * 100) / 100;
-    }
-    const totalAmount = Math.round(subtotal * 100) / 100;
+    const lines = purchaseLines(activeItems);
+    const totalAmount = r2(lines.reduce((s, l) => s + l.lineTotal, 0));
     const purchaseNum = await generatePurchaseNumber(client);
     const userName = req.user?.username || req.user?.name || 'Store Staff';
     const finalMethod = payment_method || existingDraft.payment_method || 'Cash';
@@ -670,7 +635,7 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
           payment_method = $8, payment_status = $9, status = 'Received',
           received_by_user_id = $10, received_by_name = $11, notes = $12, updated_at = NOW()
       WHERE id = $13
-      RETURNING *
+      RETURNING *, to_char(invoice_date, 'YYYY-MM-DD') AS invoice_date_str
     `, [
       purchaseNum, finalVendorId, resolvedStoreId, finalBranch,
       invoice_number?.trim() || existingDraft.invoice_number || null, finalInvDate,
@@ -681,58 +646,7 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
 
     await client.query('DELETE FROM store_purchase_items WHERE purchase_id = $1', [id]);
 
-    for (const it of activeItems) {
-      const qty = parseFloat(it.quantity);
-      const price = parseFloat(it.unit_price) || 0;
-      const lineTotal = Math.round(qty * price * 100) / 100;
-
-      await client.query(`
-        INSERT INTO store_purchase_items (
-          purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount, total_price
-        ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6)
-      `, [id, it.item_id, qty, it.unit || 'KG', price, lineTotal]);
-
-      const curInvRes = await client.query(
-        'SELECT current_stock FROM store_inventory WHERE store_id = $1 AND item_id = $2 FOR UPDATE',
-        [resolvedStoreId, it.item_id]
-      );
-      let stockBefore = 0;
-      if (curInvRes.rows.length === 0) {
-        await client.query(
-          'INSERT INTO store_inventory (store_id, item_id, current_stock, last_received_stock, updated_at) VALUES ($1, $2, $3, $3, NOW())',
-          [resolvedStoreId, it.item_id, qty]
-        );
-      } else {
-        stockBefore = parseFloat(curInvRes.rows[0].current_stock) || 0;
-        await client.query(
-          'UPDATE store_inventory SET current_stock = current_stock + $1, last_received_stock = $1, updated_at = NOW() WHERE store_id = $2 AND item_id = $3',
-          [qty, resolvedStoreId, it.item_id]
-        );
-      }
-      const stockAfter = stockBefore + qty;
-
-      await client.query(
-        'UPDATE store_items SET last_purchase_price = $1, default_vendor_id = COALESCE(default_vendor_id, $2), updated_at = NOW() WHERE id = $3',
-        [price, finalVendorId, it.item_id]
-      );
-      await client.query(
-        `INSERT INTO store_vendor_items (vendor_id, item_id, last_quoted_price)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (vendor_id, item_id) DO UPDATE SET last_quoted_price = EXCLUDED.last_quoted_price`,
-        [finalVendorId, it.item_id, price]
-      );
-      await client.query(`
-        INSERT INTO store_stock_history (
-          store_id, item_id, movement_type, reference_id, quantity_change,
-          stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date
-        ) VALUES ($1, $2, 'PURCHASE_RECEIPT', $3, $4, $5, $6, $7, $8, $9, $10,
-                  (SELECT invoice_date FROM store_purchases WHERE id = $11))
-      `, [
-        resolvedStoreId, it.item_id, purchaseNum, qty, stockBefore, stockAfter,
-        price, lineTotal, userName, `Completed Draft Purchase from ${vendorName}`,
-        completedPurchase.id
-      ]);
-    }
+    await receiveLines(client, { purchase: completedPurchase, lines, vendorName, userName });
 
     await client.query(`
       INSERT INTO store_vendor_transactions (
@@ -775,7 +689,7 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error completing draft purchase:', err);
-    res.status(500).json({ error: 'Failed to complete draft purchase: ' + err.message });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to complete draft purchase: ' + err.message });
   } finally {
     client.release();
   }

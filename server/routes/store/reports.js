@@ -15,7 +15,7 @@ router.get('/consumption', authenticateToken, requireStoreRoles(['admin', 'devel
 
     let query = `
       SELECT 
-        se.entry_date,
+        to_char(se.entry_date, 'YYYY-MM-DD') as entry_date,
         se.shift,
         se.branch,
         sl.name as store_name,
@@ -104,7 +104,7 @@ router.get('/purchases', authenticateToken, requireStoreRoles(['admin', 'develop
     let query = `
       SELECT 
         v.id as vendor_id,
-        v.name as vendor_name,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         COUNT(DISTINCT p.id) as total_invoices,
         SUM(p.subtotal) as subtotal_amount,
         SUM(p.tax_amount) as total_tax,
@@ -112,7 +112,7 @@ router.get('/purchases', authenticateToken, requireStoreRoles(['admin', 'develop
         SUM(CASE WHEN p.payment_status = 'Paid' THEN p.total_amount ELSE 0 END) as total_paid,
         SUM(CASE WHEN p.payment_status != 'Paid' THEN p.total_amount ELSE 0 END) as total_pending
       FROM store_purchases p
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       WHERE p.status = 'Received'
     `;
     const params = [];
@@ -142,7 +142,7 @@ router.get('/purchases', authenticateToken, requireStoreRoles(['admin', 'develop
       query += ` AND p.invoice_date <= $${params.length}`;
     }
 
-    query += ' GROUP BY v.id, v.name ORDER BY total_amount DESC';
+    query += ' GROUP BY v.id, COALESCE(v.name, p.vendor_name, \'Deleted supplier\') ORDER BY total_amount DESC';
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
@@ -174,14 +174,14 @@ router.get('/price-comparison', authenticateToken, requireStoreRoles(['admin', '
         si.item_code,
         pi.unit,
         v.id as vendor_id,
-        v.name as vendor_name,
+        COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         p.invoice_date,
         pi.unit_price,
         p.purchase_number
       FROM store_purchase_items pi
       JOIN store_purchases p ON pi.purchase_id = p.id
       JOIN store_items si ON pi.item_id = si.id
-      JOIN store_vendors v ON p.vendor_id = v.id
+      LEFT JOIN store_vendors v ON p.vendor_id = v.id
       WHERE p.status = 'Received'
         AND p.invoice_date >= CURRENT_DATE - INTERVAL '90 days'
         ${itemFilterClause}

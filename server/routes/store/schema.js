@@ -66,8 +66,88 @@ const STORE_UPDATE_2026_12_SQL = `
   CREATE INDEX IF NOT EXISTS idx_store_stock_history_store_item ON store_stock_history(store_id, item_id);
 `;
 
-async function ensureStoreManagementSchema() {
-  if (schemaEnsured) return;
+// Stock engine: what each count included (covered_history_id), surplus / manual figures, the
+// quantity before each purchase line, and 4-decimal prices. Adds and widens only.
+const STORE_STOCK_ENGINE_SQL = `
+  ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS covered_history_id BIGINT;
+  ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS surplus_stock NUMERIC(12,3) NOT NULL DEFAULT 0;
+  ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS manual_received NUMERIC(12,3) NOT NULL DEFAULT 0;
+  ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS previous_manual BOOLEAN NOT NULL DEFAULT FALSE;
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS previous_quantity NUMERIC(12,3);
+
+  -- Existing counts included everything recorded up to the moment they were saved.
+  UPDATE store_stock_entry_items sei
+  SET covered_history_id = COALESCE((
+    SELECT MAX(sh.id) FROM store_stock_history sh
+    WHERE sh.store_id = se.store_id AND sh.item_id = sei.item_id AND sh.created_at <= sei.applied_at), 0)
+  FROM store_stock_entries se
+  WHERE se.id = sei.entry_id AND sei.stock_applied = TRUE AND sei.applied_at IS NOT NULL
+    AND sei.covered_history_id IS NULL;
+
+  -- Existing purchases: the quantity before each line is in its history row.
+  UPDATE store_purchase_items pi
+  SET previous_quantity = h.stock_before
+  FROM store_purchases p, (
+    SELECT store_id, item_id, reference_id, MIN(stock_before) AS stock_before
+    FROM store_stock_history WHERE movement_type = 'PURCHASE_RECEIPT'
+    GROUP BY store_id, item_id, reference_id
+  ) h
+  WHERE p.id = pi.purchase_id AND p.status = 'Received' AND pi.previous_quantity IS NULL
+    AND h.store_id = p.store_id AND h.item_id = pi.item_id AND h.reference_id = p.purchase_number;
+
+  -- Per-item prices keep 4 decimals (100 / 3 = 33.3333), so totals are not distorted.
+  DO $prices$
+  DECLARE c RECORD;
+  BEGIN
+    FOR c IN
+      SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = current_schema() AND numeric_scale = 2
+        AND (table_name::text, column_name::text) IN (
+          ('store_purchase_items', 'unit_price'), ('store_stock_history', 'unit_price'),
+          ('store_stock_entry_items', 'unit_cost'), ('store_items', 'last_purchase_price'),
+          ('store_vendor_items', 'last_quoted_price'))
+    LOOP
+      EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE NUMERIC(14,4)', c.table_name, c.column_name);
+    END LOOP;
+  END
+  $prices$;
+`;
+
+// The store of each branch, as created on a new install.
+const DEFAULT_STORES_SQL = `
+  INSERT INTO store_locations (name, branch, code, store_type, description) VALUES
+    ('Branch 1 Main Store', 'Branch 1', 'STR-B1-MAIN', 'Branch Store', 'Primary store for Branch 1'),
+    ('Branch 2 Main Store', 'Branch 2', 'STR-B2-MAIN', 'Branch Store', 'Primary store for Branch 2'),
+    ('Branch 3 Main Store', 'Branch 3', 'STR-B3-MAIN', 'Branch Store', 'Primary store for Branch 3'),
+    ('Central Kitchen Main Store', 'Central Kitchen', 'STR-CK-MAIN', 'Central Store', 'Central Kitchen primary bulk store')
+  ON CONFLICT (code) DO NOTHING;
+`;
+
+// Set by a full reset (developer.js): the default categories and units are not added again.
+const DEFAULTS_CLEARED_KEY = 'defaults_cleared';
+
+// Developer Settings: suppliers and items can be deleted while received purchases keep their
+// names. Adds columns and allows an empty link only.
+const STORE_DEVELOPER_SQL = `
+  ALTER TABLE store_purchases ADD COLUMN IF NOT EXISTS vendor_name VARCHAR(200);
+  ALTER TABLE store_vendor_transactions ADD COLUMN IF NOT EXISTS vendor_name VARCHAR(200);
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS item_name VARCHAR(200);
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS item_code VARCHAR(50);
+  ALTER TABLE store_purchases ALTER COLUMN vendor_id DROP NOT NULL;
+  ALTER TABLE store_vendor_transactions ALTER COLUMN vendor_id DROP NOT NULL;
+  ALTER TABLE store_purchase_items ALTER COLUMN item_id DROP NOT NULL;
+`;
+
+// One check at a time: the start-up call and the first requests share it, so two runs can
+// never deadlock each other. A failed check is tried again on the next request.
+let running = null;
+function ensureStoreManagementSchema() {
+  if (schemaEnsured) return Promise.resolve();
+  if (!running) running = verifySchema().finally(() => { running = null; });
+  return running;
+}
+
+async function verifySchema() {
   try {
     // 1. Core Tables
     await pool.query(`
@@ -330,8 +410,10 @@ async function ensureStoreManagementSchema() {
       ALTER TABLE store_purchases ADD COLUMN IF NOT EXISTS last_active_category VARCHAR(150) DEFAULT 'All';
     `);
 
-    // 2. Default categories seed
-    await pool.query(`
+    // 2. Default categories seed (not after a full reset from Developer Settings)
+    const cleared = await pool.query('SELECT 1 FROM store_settings WHERE key = $1', [DEFAULTS_CLEARED_KEY]);
+    const addDefaults = cleared.rows.length === 0;
+    if (addDefaults) await pool.query(`
       INSERT INTO store_categories (name, description, icon, sort_order) VALUES
         ('Dairy', 'Milk, butter, cheeses, yogurts', 'Milk', 1),
         ('Dry Goods', 'Flour, rice, sugar, pulses, grains', 'Boxes', 2),
@@ -347,7 +429,7 @@ async function ensureStoreManagementSchema() {
     `);
 
     // 3. Default units seed
-    await pool.query(`
+    if (addDefaults) await pool.query(`
       INSERT INTO store_units (name, short_code, conversion_factor) VALUES
         ('Kilogram', 'KG', 1.0),
         ('Gram', 'G', 0.001),
@@ -365,14 +447,7 @@ async function ensureStoreManagementSchema() {
     // 4. Default Store Locations per known branch if empty
     const locCheck = await pool.query('SELECT COUNT(*) FROM store_locations');
     if (parseInt(locCheck.rows[0].count) === 0) {
-      await pool.query(`
-        INSERT INTO store_locations (name, branch, code, store_type, description) VALUES
-          ('Branch 1 Main Store', 'Branch 1', 'STR-B1-MAIN', 'Branch Store', 'Primary store for Branch 1'),
-          ('Branch 2 Main Store', 'Branch 2', 'STR-B2-MAIN', 'Branch Store', 'Primary store for Branch 2'),
-          ('Branch 3 Main Store', 'Branch 3', 'STR-B3-MAIN', 'Branch Store', 'Primary store for Branch 3'),
-          ('Central Kitchen Main Store', 'Central Kitchen', 'STR-CK-MAIN', 'Central Store', 'Central Kitchen primary bulk store')
-        ON CONFLICT (code) DO NOTHING;
-      `);
+      await pool.query(DEFAULT_STORES_SQL);
     }
 
     // 5. Idempotent column additions for Requisitions vendor integration & User multi-branch RBAC
@@ -386,6 +461,8 @@ async function ensureStoreManagementSchema() {
     // 6. Store Management update (Dec 2026) — additive only; same as
     //    migrations/20261215_store_management_updates.js
     await pool.query(STORE_UPDATE_2026_12_SQL);
+    await pool.query(STORE_STOCK_ENGINE_SQL);
+    await pool.query(STORE_DEVELOPER_SQL);
 
     schemaEnsured = true;
     console.log('✅ Store Management independent schema verified and ready.');
@@ -394,4 +471,11 @@ async function ensureStoreManagementSchema() {
   }
 }
 
-module.exports = { ensureStoreManagementSchema, STORE_UPDATE_2026_12_SQL };
+module.exports = {
+  ensureStoreManagementSchema,
+  STORE_UPDATE_2026_12_SQL,
+  STORE_STOCK_ENGINE_SQL,
+  STORE_DEVELOPER_SQL,
+  DEFAULT_STORES_SQL,
+  DEFAULTS_CLEARED_KEY
+};

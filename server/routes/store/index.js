@@ -33,5 +33,6 @@ router.use('/vendors', require('./vendors'));
 router.use('/requests', require('./requests'));
 router.use('/reports', require('./reports'));
 router.use('/translate', require('./translate'));
+router.use('/developer', require('./developer'));
 
 module.exports = router;

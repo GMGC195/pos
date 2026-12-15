@@ -27,6 +27,8 @@ import { useStore } from '../../contexts/StoreContext';
 import { formatBranchLabel, SHIFT_OPTIONS } from './storeUtils';
 import ItemStockList from './ItemStockList';
 import MonthlyStock from './MonthlyStock';
+import EntryItemsTable from './EntryItemsTable';
+import useStockSync from './useStockSync';
 
 export default function StockHistory({ 
   selectedBranch: propBranch, 
@@ -127,6 +129,8 @@ export default function StockHistory({
     fetchEntries();
   }, [branchFilter, shiftFilter, statusFilter, fromDate, toDate]);
 
+  useStockSync(() => { if (historyView === 'sheets') fetchEntries(); });
+
   // View Details
   const handleViewDetails = async (entry) => {
     setSelectedEntry(entry);
@@ -187,9 +191,12 @@ export default function StockHistory({
       'Unit': it.unit,
       'Previous Stock': Number(it.previous_stock || 0),
       'Received Stock': Number(it.received_stock || 0),
-      'Total Available': Number(it.total_stock || 0),
+      'Total Available': Number(it.total_available || 0),
       'In Hand Count': Number(it.in_hand_stock || 0),
-      'Consumption Qty': Number(it.consumption_quantity || 0),
+      'Consumption Qty': Number(it.calculated_consumption || 0),
+      'Remaining': Number(it.in_hand_stock || 0),
+      [`Received Total (${BRAND_CURRENCY.trim()})`]: Number(it.purchase_total || 0),
+      [`Received Per Item (${BRAND_CURRENCY.trim()})`]: Number(it.per_item_price || 0),
       [`Unit Cost (${BRAND_CURRENCY})`]: Number(it.unit_cost || 0),
       [`Total Cost (${BRAND_CURRENCY})`]: Number(it.total_cost || 0)
     }));
@@ -247,7 +254,7 @@ export default function StockHistory({
               <div className="store-header-info">
                 <h2 className="store-header-title">Monthly Stock</h2>
                 <p className="store-header-desc">
-                  Opening (last month's Remaining) + Purchased = Available; Available − Consumed = Remaining, carried into the next month.
+                  Opening (last month's Remaining) + Received − Consumed = Remaining, carried into the next month.
                 </p>
               </div>
             </div>
@@ -269,7 +276,7 @@ export default function StockHistory({
               <div className="store-header-info">
                 <h2 className="store-header-title">Stock History — Items</h2>
                 <p className="store-header-desc">
-                  Every item with its purchased total, remaining stock and minimum level. Rows at or below the minimum are highlighted.
+                  Purchased, consumed and remaining stock of every item. Open History for each movement with its running balance.
                 </p>
               </div>
             </div>
@@ -576,33 +583,33 @@ export default function StockHistory({
             </div>
 
             {/* Modal Content */}
-            <div className="p-6 overflow-y-auto space-y-5 flex-1">
+            <div className="store-modal-body">
               {/* Summary metadata cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-3 bg-slate-800/80 rounded-lg border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">Date & Shift</div>
-                  <div className="text-xs font-semibold text-slate-200 mt-0.5">
+              <div className="store-sheet-meta">
+                <div>
+                  <div className="store-sheet-meta-label">Date & Shift</div>
+                  <div className="store-sheet-meta-value">
                     {selectedEntry.entry_date} ({selectedEntry.shift})
                   </div>
                 </div>
 
-                <div className="p-3 bg-slate-800/80 rounded-lg border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">Submitted By</div>
-                  <div className="text-xs font-semibold text-slate-200 mt-0.5">
+                <div>
+                  <div className="store-sheet-meta-label">Submitted By</div>
+                  <div className="store-sheet-meta-value">
                     {selectedEntry.submitted_by_name || 'Draft (Pending)'}
                   </div>
                 </div>
 
-                <div className="p-3 bg-slate-800/80 rounded-lg border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">Total Items</div>
-                  <div className="text-xs font-semibold text-slate-200 mt-0.5 font-mono">
+                <div>
+                  <div className="store-sheet-meta-label">Total Items</div>
+                  <div className="store-sheet-meta-value">
                     {detailData?.items?.length || selectedEntry.total_items}
                   </div>
                 </div>
 
-                <div className="p-3 bg-amber-500/10 rounded-lg border border-amber-500/20">
-                  <div className="text-[11px] text-amber-300">Total Consumption Value</div>
-                  <div className="text-xs font-bold text-amber-400 mt-0.5 font-mono">
+                <div>
+                  <div className="store-sheet-meta-label">Total Consumption Value</div>
+                  <div className="store-sheet-meta-value">
                     {Number(selectedEntry.total_consumption_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })} {BRAND_CURRENCY}
                   </div>
                 </div>
@@ -610,93 +617,31 @@ export default function StockHistory({
 
               {/* Reopen Info Banner if present */}
               {selectedEntry.status === 'Reopened' && (
-                <div className="p-3.5 rounded-lg bg-purple-500/10 border border-purple-500/30 flex items-start gap-3">
-                  <AlertCircle size={18} className="text-purple-400 shrink-0 mt-0.5" />
-                  <div className="text-xs space-y-0.5">
-                    <span className="font-semibold text-purple-300">Reopened by {selectedEntry.reopened_by_name}:</span>
-                    <p className="text-purple-200 italic">"{selectedEntry.reopen_reason}"</p>
+                <div className="store-sheet-reopened">
+                  <AlertCircle size={18} />
+                  <div>
+                    <strong>Reopened by {selectedEntry.reopened_by_name}:</strong>
+                    <p>"{selectedEntry.reopen_reason}"</p>
                   </div>
                 </div>
               )}
 
               {/* Items Breakdown Table */}
-              <div className="border border-slate-700/60 rounded-xl overflow-hidden">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-900/90 text-[10px] font-semibold text-slate-400 tracking-wider uppercase border-b border-slate-700">
-                      <th className="py-2.5 px-3">Code</th>
-                      <th className="py-2.5 px-3">Item Name</th>
-                      <th className="py-2.5 px-2 text-center">Unit</th>
-                      <th className="py-2.5 px-3 text-right">Prev Stock</th>
-                      <th className="py-2.5 px-3 text-right">Received</th>
-                      <th className="py-2.5 px-3 text-right">Total Avail</th>
-                      <th className="py-2.5 px-3 text-right font-bold text-amber-300">In Hand</th>
-                      <th className="py-2.5 px-3 text-right font-bold text-rose-300">Consumed</th>
-                      <th className="py-2.5 px-3 text-right">Cost Value</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800 text-xs">
-                    {detailLoading ? (
-                      <tr>
-                        <td colSpan="9" className="py-8 text-center text-slate-400">
-                          <RefreshCw size={20} className="animate-spin text-amber-400 mx-auto mb-2" />
-                          Loading sheet details...
-                        </td>
-                      </tr>
-                    ) : (!detailData || !detailData.items || detailData.items.length === 0) ? (
-                      <tr>
-                        <td colSpan="9" className="py-8 text-center text-slate-400">
-                          No items recorded on this sheet.
-                        </td>
-                      </tr>
-                    ) : (
-                      detailData.items.map(it => (
-                        <tr key={it.id} className="hover:bg-slate-800/40">
-                          <td className="py-2.5 px-3 font-mono text-amber-400 text-[11px]">
-                            {it.item_code}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <div className="font-medium text-slate-200">{it.item_name}</div>
-                            {it.arabic_name && (
-                              <div className="text-[10px] text-slate-400 font-arabic">{it.arabic_name}</div>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-2 text-center text-slate-400 text-[11px]">
-                            {it.unit}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-slate-300">
-                            {Number(it.previous_stock || 0).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-emerald-400">
-                            +{Number(it.received_stock || 0).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-slate-300">
-                            {Number(it.total_stock || 0).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-300">
-                            {Number(it.in_hand_stock || 0).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-bold text-rose-300">
-                            {Number(it.consumption_quantity || 0).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-200">
-                            {Number(it.total_cost || 0).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+              <div className="store-card" style={{ padding: 0, overflow: 'hidden' }}>
+                <EntryItemsTable
+                  rows={detailLoading ? [] : detailData?.items}
+                  emptyText={detailLoading ? 'Loading sheet details…' : 'No items recorded on this sheet.'}
+                />
               </div>
             </div>
 
             {/* Modal Footer with Reopen action */}
-            <div className="p-4 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between">
+            <div className="store-modal-footer" style={{ justifyContent: 'space-between' }}>
               <div>
                 {canReopenEntry(selectedEntry) ? (
                   <button
                     onClick={() => setShowReopenModal(true)}
-                    className="px-3.5 py-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    className="store-btn store-btn-secondary"
                   >
                     <RotateCcw size={14} />
                     Reopen Shift for Corrections
@@ -710,7 +655,7 @@ export default function StockHistory({
 
               <button
                 onClick={() => setSelectedEntry(null)}
-                className="px-5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium"
+                className="store-btn store-btn-secondary"
               >
                 Close
               </button>

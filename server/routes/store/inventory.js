@@ -2,9 +2,10 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
-const { requireStoreRoles, enforceBranchAccess } = require('../../middleware/storeAuth');
+const { requireStoreRoles, enforceBranchAccess, getSaudiTodayAndYesterday } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
-const { PRIMARY_STORES_SQL, monthlyStock } = require('./stockLedger');
+const { r3 } = require('./stockMath');
+const { PRIMARY_STORES_SQL, monthlyStock, itemStatement, lockInventory, setStock, writeHistory } = require('./stockLedger');
 
 // Branch 1/2/3 rows come only from each branch's own store (the one Stock Entry and
 // Purchases post to); other locations labelled with the same branch are left out.
@@ -52,7 +53,12 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
           JOIN store_purchases p ON p.id = pi.purchase_id
           WHERE pi.item_id = si.id AND p.store_id = inv.store_id AND p.status = 'Received'
             AND ($VENDOR::int IS NULL OR p.vendor_id = $VENDOR::int)
-        ), 0) as vendor_purchased
+        ), 0) as vendor_purchased,
+        COALESCE((
+          SELECT SUM(sei.calculated_consumption) FROM store_stock_entry_items sei
+          JOIN store_stock_entries se ON se.id = sei.entry_id
+          WHERE sei.item_id = si.id AND se.store_id = inv.store_id AND sei.stock_applied = TRUE
+        ), 0) as total_consumed
       FROM store_inventory inv
       JOIN store_items si ON inv.item_id = si.id
       JOIN store_locations sl ON inv.store_id = sl.id
@@ -253,44 +259,23 @@ router.post('/adjust', authenticateToken, requireStoreRoles(['admin', 'developer
     return res.status(400).json({ error: 'A mandatory reason is required for manual stock adjustments (e.g. Spoilage, Damage, Physical Audit).' });
   }
 
-  const targetQty = Math.max(0, parseFloat(adjusted_quantity) || 0);
+  const targetQty = Math.max(0, r3(adjusted_quantity));
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    const invRes = await client.query(`
-      SELECT current_stock FROM store_inventory WHERE store_id = $1 AND item_id = $2 FOR UPDATE
-    `, [store_id, item_id]);
-
-    let stockBefore = 0;
-    if (invRes.rows.length === 0) {
-      await client.query(`
-        INSERT INTO store_inventory (store_id, item_id, current_stock, updated_at)
-        VALUES ($1, $2, $3, NOW())
-      `, [store_id, item_id, targetQty]);
-      stockBefore = 0;
-    } else {
-      stockBefore = parseFloat(invRes.rows[0].current_stock) || 0;
-      await client.query(`
-        UPDATE store_inventory
-        SET current_stock = $1, updated_at = NOW()
-        WHERE store_id = $2 AND item_id = $3
-      `, [targetQty, store_id, item_id]);
-    }
-
-    const qtyDiff = targetQty - stockBefore;
+    const stockBefore = await lockInventory(client, store_id, item_id);
+    await setStock(client, store_id, item_id, targetQty);
+    const qtyDiff = r3(targetQty - stockBefore);
     const userName = req.user?.username || req.user?.name || 'Store Manager';
 
     // Record audit movement
-    await client.query(`
-      INSERT INTO store_stock_history (
-        store_id, item_id, movement_type, reference_id, quantity_change,
-        stock_before, stock_after, performed_by_name, reason, business_date
-      ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, $5, $6, $7, $8, (NOW() AT TIME ZONE 'Asia/Riyadh')::date)
-    `, [
-      store_id, item_id, `ADJ-${Date.now().toString().slice(-6)}`,
-      qtyDiff, stockBefore, targetQty, userName, `${reason.trim()} ${notes ? '(' + notes.trim() + ')' : ''}`
-    ]);
+    await writeHistory(client, {
+      storeId: store_id, itemId: item_id, type: 'MANUAL_ADJUSTMENT', reference: `ADJ-${Date.now().toString().slice(-6)}`,
+      change: qtyDiff, before: stockBefore, after: targetQty, userName,
+      reason: `${reason.trim()} ${notes ? '(' + notes.trim() + ')' : ''}`.trim(),
+      businessDate: getSaudiTodayAndYesterday().today
+    });
 
     await recordActivityLog(client, {
       module: 'Store',
@@ -319,6 +304,42 @@ router.post('/adjust', authenticateToken, requireStoreRoles(['admin', 'developer
     res.status(500).json({ error: 'Failed to adjust inventory: ' + err.message });
   } finally {
     client.release();
+  }
+});
+
+// -------------------------------------------------------------
+// GET /api/store/inventory/version (changes whenever any stock changes)
+// Open screens poll this small value and reload their quantities when it moves.
+// -------------------------------------------------------------
+router.get('/version', async (req, res) => {
+  try {
+    const r = await pool.query(`
+      SELECT (SELECT COALESCE(MAX(id), 0) FROM store_stock_history) || '-' ||
+             (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0) FROM store_stock_entries) AS version
+    `);
+    res.json({ version: r.rows[0].version });
+  } catch (err) {
+    console.error('Error fetching stock version:', err);
+    res.status(500).json({ error: 'Failed to fetch stock version' });
+  }
+});
+
+// -------------------------------------------------------------
+// GET /api/store/inventory/:itemId/statement?store_id= (Item history with running balance)
+// -------------------------------------------------------------
+router.get('/:itemId/statement', requireStoreRoles(['admin', 'developer', 'management', 'management store', 'store man', 'data entry']), async (req, res) => {
+  const itemId = parseInt(req.params.itemId, 10);
+  const storeId = parseInt(req.query.store_id, 10);
+  if (!Number.isFinite(itemId) || !Number.isFinite(storeId)) {
+    return res.status(400).json({ error: 'Item and store are required' });
+  }
+  try {
+    const access = await enforceBranchAccess(req, res, { store_id: storeId });
+    if (!access.ok) return;
+    res.json(await itemStatement(pool, { storeId, itemId }));
+  } catch (err) {
+    console.error('Error fetching item statement:', err);
+    res.status(500).json({ error: 'Failed to fetch item history' });
   }
 });
 

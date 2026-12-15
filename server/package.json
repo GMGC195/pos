@@ -12,7 +12,9 @@
     "migrate:hostinger": "node run_hostinger_migration.js",
     "migrate:internal-branch": "node migrate_internal_branch_schema.js",
     "migrate:2026-12": "node migrations/20261214_expense_rules_smtp_khata_link.js",
-    "migrate:store-2026-12": "node migrations/20261215_store_management_updates.js"
+    "migrate:store-2026-12": "node migrations/20261215_store_management_updates.js",
+    "migrate:store-stock": "node migrations/20261215_store_stock_engine.js",
+    "test:store": "node --test \"tests/*.test.js\""
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
