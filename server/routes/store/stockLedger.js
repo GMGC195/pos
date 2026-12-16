@@ -21,7 +21,7 @@
 // Editing or deleting a receipt writes a correction row (…_EDIT / …_DELETED) whose origin_id is
 // the receipt: it belongs to the same date and to the same count as the receipt itself.
 
-const { num, r2, r3, r4, stockMath } = require('./stockMath');
+const { num, r2, r3, r4, stockMath, confirmedPrice } = require('./stockMath');
 
 const SHIFT_ORDER_SQL = "(CASE WHEN se.shift = 'Night' THEN 2 ELSE 1 END)";
 const shiftOrder = (shift) => (String(shift) === 'Night' ? 2 : 1);
@@ -77,12 +77,54 @@ async function writeHistory(client, h) {
   await client.query(`
     INSERT INTO store_stock_history (
       store_id, item_id, movement_type, reference_id, quantity_change,
-      stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date, origin_id, request_key
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      stock_before, stock_after, unit_price, total_value, performed_by_name, reason, business_date, origin_id, request_key, price_confirmed
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
   `, [
     h.storeId, h.itemId, h.type, h.reference || null, r3(h.change),
-    r3(h.before), r3(h.after), h.unitPrice || 0, r2(h.value || 0), h.userName || 'System', h.reason || null, h.businessDate, h.originId || null, h.requestKey || null
+    r3(h.before), r3(h.after), h.unitPrice || 0, r2(h.value || 0), h.userName || 'System', h.reason || null, h.businessDate, h.originId || null, h.requestKey || null, h.priceConfirmed === true
   ]);
+}
+
+/**
+ * Purchase prices per stock unit (a select): every delivery that still exists and whose price is
+ * known: a purchase line, or a delivery priced by the user. Corrections change the price and
+ * quantity of their delivery. Columns: id, store_id, item_id, bdate, unit_price.
+ * `where` limits the deliveries (alias sh).
+ */
+const priceEventsSql = (where = 'TRUE') => `
+  SELECT sh.id, sh.store_id, sh.item_id, ${BUSINESS_DATE_SQL} AS bdate, COALESCE(c.price, sh.unit_price) AS unit_price
+  FROM store_stock_history sh
+  LEFT JOIN LATERAL (
+    SELECT SUM(x.quantity_change) AS quantity, BOOL_OR(x.price_confirmed) AS confirmed,
+           (ARRAY_AGG(x.unit_price ORDER BY x.id DESC) FILTER (WHERE x.unit_price > 0 AND x.movement_type LIKE '%EDIT'))[1] AS price
+    FROM store_stock_history x WHERE x.origin_id = sh.id
+  ) c ON TRUE
+  WHERE ${where} AND sh.origin_id IS NULL
+    AND (sh.movement_type = 'PURCHASE_RECEIPT'
+      OR (sh.movement_type IN ('STOCK_RECEIPT', 'MANUAL_RECEIPT') AND (sh.price_confirmed OR c.confirmed)))
+    AND sh.quantity_change + COALESCE(c.quantity, 0) > 0 AND COALESCE(c.price, sh.unit_price) > 0
+    AND (sh.movement_type <> 'MANUAL_RECEIPT' OR EXISTS (
+      SELECT 1 FROM store_stock_entry_items sei JOIN store_stock_entries se ON se.id = sei.entry_id
+      WHERE se.entry_number = sh.reference_id AND sei.item_id = sh.item_id AND sei.manual_received > 0))`;
+
+/** The latest price of every item in every store: store_id, item_id, unit_price (a select). */
+const latestPricesSql = (where) => `
+  SELECT DISTINCT ON (pe.store_id, pe.item_id) pe.store_id, pe.item_id, pe.unit_price
+  FROM (${priceEventsSql(where)}) pe ORDER BY pe.store_id, pe.item_id, pe.bdate DESC, pe.id DESC`;
+
+/** { [item_id]: latest purchase price per stock unit in this store } */
+async function latestPrices(db, storeId, itemId = null) {
+  const res = await db.query(latestPricesSql('sh.store_id = $1 AND ($2::int IS NULL OR sh.item_id = $2)'), [storeId, itemId]);
+  return Object.fromEntries(res.rows.map(r => [r.item_id, num(r.unit_price)]));
+}
+
+/** The item's own cost price = its newest recorded price that still exists (any branch). */
+async function refreshLastPrice(client, itemId) {
+  await client.query(`
+    UPDATE store_items si SET last_purchase_price = l.unit_price, updated_at = NOW()
+    FROM (SELECT pe.unit_price FROM (${priceEventsSql('sh.item_id = $1')}) pe ORDER BY pe.id DESC LIMIT 1) l
+    WHERE si.id = $1
+  `, [itemId]);
 }
 
 /**
@@ -334,6 +376,22 @@ async function saveCount(client, { storeId, entry, entryDate, shift, row, oldRow
   const inPrevious = Math.min(m.previous, Math.max(0, r3(pos.purchased_any - pos.purchased)));
   const manualReceived = Math.max(0, r3(m.received - Math.max(0, pos.purchased_any - inPrevious)));
   const receipt = r3(manualReceived - (oldInHand !== null ? num(oldRow.manual_received) : 0));
+  // A new delivery needs the price the user confirmed for it. It was typed for price.quantity; the
+  // part that is really new keeps the same price per unit.
+  const isNewReceipt = receipt > 0 && !row.receivedCorrection;
+  let { unitCost, receiptRow } = row;
+  if (isNewReceipt && row.priceRequired) {
+    const typedFor = num(row.receivePrice?.quantity) > 0 ? r3(row.receivePrice.quantity) : receipt;
+    const price = confirmedPrice(row.receivePrice, typedFor);
+    if (!price) {
+      const err = new Error(`Enter the purchase price of ${receipt} ${row.unit || ''} ${row.itemName || `item #${itemId}`} received.`);
+      err.status = 400;
+      err.code = 'PRICE_REQUIRED';
+      throw err;
+    }
+    unitCost = price.unitPrice;
+    receiptRow = { priceConfirmed: true, unitPrice: price.unitPrice, value: typedFor === receipt ? price.totalPrice : r2(receipt * price.unitPrice) };
+  }
 
   let change;
   let stockAfter = stockNow;
@@ -348,11 +406,11 @@ async function saveCount(client, { storeId, entry, entryDate, shift, row, oldRow
   if (change !== 0 || receipt !== 0 || oldInHand === null) {
     await writeCountMoves(client, {
       base: { storeId, itemId, reference: entry.entry_number, userName, businessDate: entryDate },
-      change, receipt, isNewReceipt: receipt > 0 && !row.receivedCorrection, receiptRow: row.receiptRow, stockNow, moved: !later,
+      change, receipt, isNewReceipt, receiptRow, stockNow, moved: !later,
       alwaysCount: oldInHand === null,
       count: {
-        type: oldInHand === null ? 'STOCK_COUNT' : 'STOCK_COUNT_EDIT', unitPrice: row.unitCost,
-        value: m.consumed * num(row.unitCost),
+        type: oldInHand === null ? 'STOCK_COUNT' : 'STOCK_COUNT_EDIT', unitPrice: unitCost,
+        value: m.consumed * num(unitCost),
         reason: oldInHand === null
           ? `Stock entry ${entryDate} ${shift}: In-Hand ${m.inHand}, consumed ${m.consumed}${m.surplus ? `, surplus ${m.surplus}` : ''}`
           : `Stock entry ${entryDate} ${shift} edited: In-Hand ${oldInHand} → ${m.inHand}, consumed ${num(oldRow.calculated_consumption)} → ${m.consumed}`
@@ -382,8 +440,9 @@ async function saveCount(client, { storeId, entry, entryDate, shift, row, oldRow
   `, [
     entry.id, itemId, row.unit || 'KG', m.previous, m.received, m.inHand, m.consumed, row.excess || 0, m.surplus,
     manualReceived, !!row.previousManual, covered,
-    num(row.unitCost), r2(m.consumed * num(row.unitCost)), row.notes || null
+    num(unitCost), r2(m.consumed * num(unitCost)), row.notes || null
   ]);
+  if (receiptRow?.priceConfirmed) await refreshLastPrice(client, itemId);
 
   if (later) {
     if (oldInHand === null) {
@@ -431,10 +490,11 @@ async function deleteCount(client, { storeId, entry, entryDate, shift, row, user
     await relinkLaterRow(client, storeId, later);
   }
   await refreshLastCount(client, storeId, itemId);
+  if (num(row.manual_received) > 0) await refreshLastPrice(client, itemId);
 }
 
 /** Add one receipt (purchase line, or stock added by hand) to the stock. Returns the quantity before it. */
-async function receivePurchase(client, { type = 'PURCHASE_RECEIPT', storeId, itemId, quantity, unitPrice, totalPrice, reference, userName, reason, businessDate, requestKey }) {
+async function receivePurchase(client, { type = 'PURCHASE_RECEIPT', storeId, itemId, quantity, unitPrice, totalPrice, reference, userName, reason, businessDate, requestKey, priceConfirmed }) {
   const before = await lockInventory(client, storeId, itemId);
   const after = r3(before + quantity);
   await client.query(
@@ -443,7 +503,7 @@ async function receivePurchase(client, { type = 'PURCHASE_RECEIPT', storeId, ite
   );
   await writeHistory(client, {
     storeId, itemId, type, reference, change: quantity, before, after,
-    unitPrice, value: totalPrice, userName, reason, businessDate, requestKey
+    unitPrice, value: totalPrice, userName, reason, businessDate, requestKey, priceConfirmed
   });
   return before;
 }
@@ -468,13 +528,13 @@ async function countIncluding(db, { storeId, itemId, receipt }, lock = '') {
  * counted In-Hand is still the truth, so the stock stays and that count's Received and Consumed
  * are worked out again.
  */
-async function adjustReceipt(client, { storeId, itemId, receipt, delta, valueDelta, unitPrice, deleted, userName, reason }) {
+async function adjustReceipt(client, { storeId, itemId, receipt, delta, valueDelta, unitPrice, priceConfirmed, deleted, userName, reason }) {
   const stockNow = await lockInventory(client, storeId, itemId);
   const count = await countIncluding(client, { storeId, itemId, receipt }, 'FOR UPDATE OF sei');
   const family = receipt.source === 'PURCHASE' ? 'PURCHASE' : 'STOCK_RECEIPT';
   const correction = {
     storeId, itemId, type: `${family}_${deleted ? 'DELETED' : 'EDIT'}`, reference: receipt.reference, change: delta,
-    unitPrice, value: valueDelta, userName, reason, businessDate: receipt.date, originId: receipt.id
+    unitPrice, value: valueDelta, userName, reason, businessDate: receipt.date, originId: receipt.id, priceConfirmed
   };
   if (!count) {
     const after = r3(stockNow + delta);
@@ -515,24 +575,37 @@ async function adjustReceipt(client, { storeId, itemId, receipt, delta, valueDel
 }
 
 /** Change or delete one delivery that was typed inside a count (the In-Hand stays as counted). */
-async function adjustTypedReceipt(client, { storeId, itemId, receipt, delta, deleted, userName, reason }) {
+async function adjustTypedReceipt(client, { storeId, itemId, receipt, delta, price, deleted, userName, reason }) {
   const res = await client.query(`
     SELECT sei.*, se.entry_number, to_char(se.entry_date, 'YYYY-MM-DD') AS entry_date_str, se.shift AS entry_shift
     FROM store_stock_entry_items sei JOIN store_stock_entries se ON se.id = sei.entry_id
     WHERE se.store_id = $1 AND sei.item_id = $2 AND se.entry_number = $3 FOR UPDATE OF sei
   `, [storeId, itemId, receipt.reference]);
   const old = res.rows[0];
+  const unitCost = price && num(old.unit_cost) === receipt.unit_price ? price.unitPrice : num(old.unit_cost);
+  const priced = price
+    ? { priceConfirmed: true, unitPrice: price.unitPrice, value: r2(price.totalPrice - receipt.value) }
+    : { unitPrice: receipt.unit_price, value: r2(delta * receipt.unit_price) };
+  if (price && delta === 0) {
+    // Only the price changed: a correction row of its own, the stock stays
+    const stock = await lockInventory(client, storeId, itemId);
+    await writeHistory(client, {
+      storeId, itemId, type: 'MANUAL_RECEIPT_EDIT', reference: old.entry_number, change: 0, before: stock, after: stock,
+      userName, businessDate: old.entry_date_str, originId: receipt.id, reason, ...priced
+    });
+  }
   const saved = await saveCount(client, {
     storeId, entry: { id: old.entry_id, entry_number: old.entry_number }, entryDate: old.entry_date_str, shift: old.entry_shift,
     userName, oldRow: old,
     row: {
       itemId, unit: old.unit, previous: num(old.previous_stock), previousManual: old.previous_manual,
       received: r3(num(old.received_stock) + delta), receivedCorrection: true, inHand: num(old.in_hand_stock), ledgerSeq: NaN,
-      unitCost: num(old.unit_cost), notes: old.notes,
-      receiptRow: { type: deleted ? 'MANUAL_RECEIPT_DELETED' : 'MANUAL_RECEIPT_EDIT', originId: receipt.id, reason }
+      unitCost, notes: old.notes,
+      receiptRow: { type: deleted ? 'MANUAL_RECEIPT_DELETED' : 'MANUAL_RECEIPT_EDIT', originId: receipt.id, reason, ...priced }
     }
   });
   await refreshEntryTotals(client, old.entry_id);
+  await refreshLastPrice(client, itemId);
   return { stockAfter: saved.stockAfter, count: old };
 }
 
@@ -545,12 +618,27 @@ async function withPurchasePrices(db, { storeId, entryDate, shift, rows }) {
   const positions = await stockPositions(db, {
     storeId, entryDate, shift, items: rows.map(r => ({ item_id: r.item_id, seen: r.covered_history_id }))
   });
+  // Deliveries typed in this count, each at its own confirmed price
+  const entries = (await db.query('SELECT id, entry_number FROM store_stock_entries WHERE id = ANY($1::int[])', [rows.map(r => r.entry_id)])).rows;
+  const numbers = new Map(entries.map(e => [e.id, e.entry_number]));
+  const typedRows = rows.filter(r => num(r.manual_received) > 0);
+  const events = typedRows.length > 0 ? await receivingEvents(db, { storeId, itemIds: typedRows.map(r => r.item_id) }) : {};
+  const typedValue = (r) => {
+    const own = (events[r.item_id] || []).filter(e => e.source === 'STOCK_ENTRY' && e.reference === numbers.get(r.entry_id));
+    const typed = num(r.manual_received);
+    return r3(own.reduce((s, e) => s + e.quantity, 0)) === typed
+      ? r2(own.reduce((s, e) => s + e.value, 0)) : r2(typed * num(r.unit_cost));
+  };
   return rows.map(r => {
     const received = num(r.received_stock);
     const p = positions[r.item_id];
     const hasPurchase = !!p && p.purchased > 0;
     const unit = hasPurchase ? p.purchased_value / p.purchased : num(r.unit_cost);
-    const total = hasPurchase && p.purchased === received ? p.purchased_value : r2(received * unit);
+    const typed = num(r.manual_received);
+    let total = r2(received * unit);
+    if (hasPurchase && p.purchased === received) total = p.purchased_value;
+    else if (hasPurchase && typed > 0 && r3(p.purchased + typed) === received) total = r2(p.purchased_value + typedValue(r));
+    else if (!hasPurchase && typed > 0 && typed === received) total = typedValue(r);
     return {
       ...r,
       total_available: r3(num(r.previous_stock) + received),
@@ -571,7 +659,7 @@ async function withPurchasePrices(db, { storeId, entryDate, shift, rows }) {
 async function receivingEvents(db, { storeId, itemIds = null, from = null, to = null }) {
   const movesRes = await db.query(`
     SELECT sh.id, sh.origin_id, sh.item_id, sh.movement_type, sh.reference_id, sh.quantity_change, sh.created_at, sh.performed_by_name,
-           sh.unit_price, sh.total_value, sh.reason, ${IS_RECEIPT_SQL} AS is_receipt,
+           sh.unit_price, sh.total_value, sh.reason, sh.price_confirmed, ${IS_RECEIPT_SQL} AS is_receipt,
            to_char(${BUSINESS_DATE_SQL}, 'YYYY-MM-DD') AS date
     FROM store_stock_history sh
     WHERE sh.store_id = $1 AND ($2::int[] IS NULL OR sh.item_id = ANY($2::int[]))
@@ -602,13 +690,14 @@ async function receivingEvents(db, { storeId, itemIds = null, from = null, to = 
     const e = {
       id: num(mv.id), quantity: r3(mv.quantity_change), date: mv.date, at: mv.created_at,
       user: mv.performed_by_name, reference: mv.reference_id,
-      unit_price: num(mv.unit_price), value: r2(mv.total_value), note: mv.reason, edited: false
+      unit_price: num(mv.unit_price), value: r2(mv.total_value), note: mv.reason, edited: false,
+      priced: mv.price_confirmed || mv.movement_type.startsWith('PURCHASE')
     };
     if (mv.is_receipt) {
       const receipt = mv.origin_id === null ? null : byId.get(num(mv.origin_id));
       if (receipt) {
         Object.assign(receipt, {
-          quantity: r3(receipt.quantity + e.quantity), value: r2(receipt.value + e.value), unit_price: e.unit_price, edited: true
+          quantity: r3(receipt.quantity + e.quantity), value: r2(receipt.value + e.value), unit_price: e.unit_price, edited: true, priced: receipt.priced || e.priced
         });
       } else {
         const row = { ...e, source: mv.movement_type.startsWith('PURCHASE') ? 'PURCHASE' : 'STOCK_ADD' };
@@ -625,11 +714,14 @@ async function receivingEvents(db, { storeId, itemIds = null, from = null, to = 
     const before = r3(num(row.manual_received) - moves.reduce((s, m) => s + m.quantity, 0));
     const receipts = before > 0 ? [{
       id: num(row.first_id), quantity: before, date: row.date, at: row.created_at, user: row.performed_by_name, reference: row.entry_number,
-      unit_price: num(row.unit_cost), value: 0, note: null, edited: false
+      unit_price: num(row.unit_cost), value: 0, note: null, edited: false, priced: false
     }] : [];
     for (const { isEdit, originId, ...m } of moves) {
       const target = isEdit && originId ? receipts.find(e => e.id === originId) : null;
-      if (target) Object.assign(target, { quantity: r3(target.quantity + m.quantity), edited: true });
+      if (target) {
+        Object.assign(target, { quantity: r3(target.quantity + m.quantity), value: r2(target.value + m.value), edited: true });
+        if (m.priced) Object.assign(target, { unit_price: m.unit_price, priced: true });
+      }
       else if (!isEdit) receipts.push(m);
       else if (m.quantity > 0 && receipts.length > 0) receipts.at(-1).quantity = r3(receipts.at(-1).quantity + m.quantity);
       else if (m.quantity > 0) receipts.push(m);
@@ -644,7 +736,12 @@ async function receivingEvents(db, { storeId, itemIds = null, from = null, to = 
         }
       }
     }
-    receipts.forEach(e => add(row.item_id, { ...e, value: r2(e.quantity * num(e.unit_price)), source: 'STOCK_ENTRY' }));
+    receipts.forEach(e => {
+      // The typed total is kept while it belongs to this quantity
+      const byUnit = r2(e.quantity * num(e.unit_price));
+      const exact = e.priced && Math.abs(e.value - byUnit) <= Math.max(0.02, e.quantity * 0.0001);
+      add(row.item_id, { ...e, value: exact ? e.value : byUnit, source: 'STOCK_ENTRY' });
+    });
   }
   for (const itemId of Object.keys(result)) {
     result[itemId] = result[itemId].filter(e => e.quantity > 0)
@@ -817,6 +914,7 @@ async function monthlyStock(db, { storeId, month, itemIds = null }) {
 }
 
 module.exports = {
+  priceEventsSql, latestPricesSql, latestPrices, refreshLastPrice,
   PRIMARY_STORES_SQL,
   BUSINESS_DATE_SQL,
   NET_CHANGE_SQL,

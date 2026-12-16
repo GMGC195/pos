@@ -1,84 +1,99 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import axios from '../../api';
-import { 
-  Package, 
-  DollarSign, 
-  AlertTriangle, 
-  TrendingDown, 
-  ShoppingCart, 
-  Clock, 
-  ClipboardList, 
-  ArrowUpRight, 
+import toast from 'react-hot-toast';
+import {
+  Package,
+  DollarSign,
+  AlertTriangle,
+  TrendingDown,
+  ShoppingCart,
+  Clock,
+  ClipboardList,
+  ArrowUpRight,
   ArrowDownRight,
-  ShieldCheck,
-  Building2,
   RefreshCw,
-  PlusCircle,
   Truck
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
 import { formatBranchLabel } from './storeUtils';
+import PriceChanges from './PriceChanges';
+import StockItems from './StockItems';
+import { dateText } from './stockPeriodText';
+import useStockSync from './useStockSync';
+import { fmtMoney, fmtQty, num } from './stockMath';
 
-export default function StoreDashboard({ 
-  metrics: propMetrics, 
-  recentMovements: propRecentMovements, 
-  recentPurchases: propRecentPurchases, 
-  onNavigateTab, 
-  loading: propLoading, 
-  onRefresh,
-  selectedBranch,
-  selectedStore,
-  selectedStoreId,
-  user
-}) {
+const STOCK_ITEMS_SHOWN = 10;
+const NO_METRICS = {
+  total_items: 0,
+  total_stock_value: 0,
+  low_stock_count: 0,
+  today_purchases_count: 0,
+  today_purchases_value: 0,
+  today_shifts_submitted: 0,
+  today_consumption_value: 0,
+  pending_requests_count: 0
+};
+
+/**
+ * Store overview of one branch or all branches.
+ * onNavigateTab(id, options) opens another tab; canOpen(id) = the user has that tab.
+ */
+export default function StoreDashboard({ onNavigateTab, canOpen, onRefresh, selectedBranch, user }) {
   const userRole = (user?.role || '').trim().toLowerCase();
   const canOperateShiftOrPurchase = userRole === 'admin' || userRole === 'developer';
-  const [internalMetrics, setInternalMetrics] = useState(propMetrics || null);
-  const [internalMovements, setInternalMovements] = useState(propRecentMovements || []);
-  const [internalPurchases, setInternalPurchases] = useState(propRecentPurchases || []);
-  const [internalLoading, setInternalLoading] = useState(false);
+  const [data, setData] = useState(null);
+  const [prices, setPrices] = useState(null);
+  const [stock, setStock] = useState(null);
+  const [allItems, setAllItems] = useState(false); // Stock Items: all rows, or the first ten
+  const [loading, setLoading] = useState(false);
+  const isAll = !selectedBranch || selectedBranch === 'All';
 
   const fetchDashboardData = useCallback(async () => {
-    setInternalLoading(true);
+    setLoading(true);
+    const config = { params: selectedBranch && selectedBranch !== 'All' ? { branch: selectedBranch } : {} };
     try {
-      const params = {};
-      if (selectedBranch && selectedBranch !== 'All') params.branch = selectedBranch;
-      const res = await axios.get('/api/store/dashboard/metrics', { params });
-      if (res.data) {
-        setInternalMetrics(res.data.metrics);
-        setInternalMovements(res.data.recent_movements || []);
-        setInternalPurchases(res.data.recent_purchases || []);
-      }
+      const [metricsRes, pricesRes] = await Promise.all([
+        axios.get('/api/store/dashboard/metrics', config), axios.get('/api/store/dashboard/price-changes', config)
+      ]);
+      setData(metricsRes.data);
+      setPrices(pricesRes.data);
     } catch (err) {
       console.error('Failed to load store dashboard data:', err);
+      toast.error('Failed to load the dashboard', { id: 'store-dashboard' });
     } finally {
-      setInternalLoading(false);
+      setLoading(false);
     }
   }, [selectedBranch]);
 
-  useEffect(() => {
-    fetchDashboardData();
-  }, [fetchDashboardData]);
+  const stockLoadRef = useRef(0);
+  const fetchStock = useCallback(async () => {
+    const loadId = ++stockLoadRef.current;
+    const params = { ...(selectedBranch && selectedBranch !== 'All' ? { branch: selectedBranch } : {}), ...(allItems ? {} : { limit: STOCK_ITEMS_SHOWN }) };
+    try {
+      const { data: next } = await axios.get('/api/store/dashboard/stock-items', { params });
+      if (loadId === stockLoadRef.current) setStock(next);
+    } catch (err) {
+      console.error('Failed to load the stock items:', err);
+      toast.error('Failed to load the stock items', { id: 'store-stock-items' });
+    }
+  }, [selectedBranch, allItems]);
+
+  useEffect(() => { fetchDashboardData(); }, [fetchDashboardData]);
+  useEffect(() => { fetchStock(); }, [fetchStock]);
+  useStockSync(() => { fetchDashboardData(); fetchStock(); });
 
   const handleRefreshClick = () => {
     fetchDashboardData();
+    fetchStock();
     if (typeof onRefresh === 'function') onRefresh();
   };
 
-  const m = internalMetrics || propMetrics || {
-    total_items: 0,
-    total_stock_value: 0,
-    low_stock_count: 0,
-    today_purchases_count: 0,
-    today_purchases_value: 0,
-    today_shifts_submitted: 0,
-    today_consumption_value: 0,
-    pending_requests_count: 0
-  };
-
-  const recentMovements = internalMovements.length > 0 ? internalMovements : (propRecentMovements || []);
-  const recentPurchases = internalPurchases.length > 0 ? internalPurchases : (propRecentPurchases || []);
-  const loading = internalLoading || propLoading;
+  const m = data?.metrics || NO_METRICS;
+  const recentMovements = data?.recent_movements || [];
+  const recentPurchases = data?.recent_purchases || [];
+  const lowCount = stock?.low_count ?? m.low_stock_count;
+  const openLowStock = () => onNavigateTab('history', { state: 'reorder' });
+  const emptyText = (text) => <div className="sd-empty">{data ? text : 'Loading…'}</div>;
 
   return (
     <div className="store-dashboard" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -112,7 +127,7 @@ export default function StoreDashboard({
         </div>
 
         {/* Quick Action Buttons */}
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div className="sd-actions">
           {canOperateShiftOrPurchase && (
             <>
               <button 
@@ -184,7 +199,7 @@ export default function StoreDashboard({
             <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Store Items</span>
             <Package size={18} color="var(--primary-dark)" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--text-primary)' }}>
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: 'var(--text-primary)' }}>
             {m.total_items}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -198,7 +213,7 @@ export default function StoreDashboard({
             <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Total Stock Value</span>
             <DollarSign size={18} color="var(--secondary)" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--text-primary)' }}>
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: 'var(--text-primary)' }}>
             {BRAND_CURRENCY}{m.total_stock_value?.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -208,25 +223,25 @@ export default function StoreDashboard({
 
         {/* Card 3: Low Stock Warnings */}
         <div className="card" 
-          onClick={() => onNavigateTab('inventory', { low_stock_only: true })}
+          onClick={openLowStock}
           style={{ 
             padding: '12px 14px', 
             borderRadius: 10, 
-            border: m.low_stock_count > 0 ? '1.5px solid #ef4444' : '1px solid var(--surface-2)', 
-            background: m.low_stock_count > 0 ? '#fff8f8' : 'var(--white)',
+            border: lowCount > 0 ? '1.5px solid #ef4444' : '1px solid var(--surface-2)', 
+            background: lowCount > 0 ? '#fff8f8' : 'var(--white)',
             cursor: 'pointer'
           }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 700, color: m.low_stock_count > 0 ? '#b91c1c' : 'var(--text-secondary)' }}>
+            <span style={{ fontSize: 12, fontWeight: 700, color: lowCount > 0 ? '#b91c1c' : 'var(--text-secondary)' }}>
               Low Stock Alerts
             </span>
             <AlertTriangle size={18} color="#ef4444" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: m.low_stock_count > 0 ? '#dc2626' : 'var(--text-primary)' }}>
-            {m.low_stock_count}
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: lowCount > 0 ? '#dc2626' : 'var(--text-primary)' }}>
+            {lowCount}
           </div>
-          <div style={{ fontSize: 11, color: m.low_stock_count > 0 ? '#dc2626' : 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {m.low_stock_count > 0 ? '⚠️ Reorder required' : 'All items optimal'}
+          <div style={{ fontSize: 11, color: lowCount > 0 ? '#dc2626' : 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {lowCount > 0 ? '⚠️ Reorder required' : 'All items optimal'}
           </div>
         </div>
 
@@ -236,8 +251,8 @@ export default function StoreDashboard({
             <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Today's Purchases</span>
             <Truck size={18} color="#10b981" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--text-primary)' }}>
-            {BRAND_CURRENCY}{m.today_purchases_value?.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: 'var(--text-primary)' }}>
+            {BRAND_CURRENCY}{m.today_purchases_value?.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {m.today_purchases_count} vendor invoices
@@ -250,8 +265,8 @@ export default function StoreDashboard({
             <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Today's Consumption</span>
             <TrendingDown size={18} color="#ef4444" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--text-primary)' }}>
-            {BRAND_CURRENCY}{m.today_consumption_value?.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: 'var(--text-primary)' }}>
+            {BRAND_CURRENCY}{m.today_consumption_value?.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {m.today_shifts_submitted} shift submissions
@@ -260,13 +275,13 @@ export default function StoreDashboard({
 
         {/* Card 6: Pending Requisitions */}
         <div className="card" 
-          onClick={() => onNavigateTab('requests')}
-          style={{ padding: '12px 14px', borderRadius: 10, border: '1px solid var(--surface-2)', background: 'var(--white)', cursor: 'pointer' }}>
+          onClick={canOpen('requests') ? () => onNavigateTab('requests') : undefined}
+          style={{ padding: '12px 14px', borderRadius: 10, border: '1px solid var(--surface-2)', background: 'var(--white)', cursor: canOpen('requests') ? 'pointer' : undefined }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
             <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Pending Requests</span>
             <ClipboardList size={18} color="var(--secondary)" />
           </div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--text-primary)' }}>
+          <div style={{ fontSize: 'clamp(15px, 4.4vw, 20px)', overflowWrap: 'anywhere', fontWeight: 800, color: 'var(--text-primary)' }}>
             {m.pending_requests_count}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -275,144 +290,62 @@ export default function StoreDashboard({
         </div>
       </div>
 
-      {/* Two-Column Activity & Low Stock Panels */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 20 }}>
-        {/* Recent Stock Movements */}
-        <div className="card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-            <h3 style={{ fontSize: 16, fontWeight: 800, color: 'var(--text-primary)', margin: 0 }}>
-              Recent Stock Movements
-            </h3>
-            <button 
-              className="btn btn-outline" 
-              onClick={() => onNavigateTab('items')}
-              style={{ fontSize: 12, padding: '4px 10px' }}
-            >
-              View Inventory
-            </button>
+      <StockItems data={stock} shown={STOCK_ITEMS_SHOWN} expanded={allItems} onToggle={() => setAllItems(v => !v)} />
+
+      {/* Two columns, one on a phone */}
+      <div className="sd-columns">
+        <PriceChanges data={prices} showBranch={isAll} />
+
+        <section className="card sd-panel" aria-label="Recent Purchases / Invoices">
+          <div className="sd-head">
+            <h3>Recent Purchases / Invoices</h3>
+            {canOpen('purchases') && <button type="button" className="btn btn-outline sd-more" onClick={() => onNavigateTab('purchases')}>All Purchases</button>}
           </div>
-
-          {recentMovements && recentMovements.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {recentMovements.map(item => {
-                const isPositive = parseFloat(item.quantity_change) > 0;
-                return (
-                  <div key={item.id} style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    background: 'var(--surface)',
-                    border: '1px solid var(--surface-2)'
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <div style={{
-                        width: 32,
-                        height: 32,
-                        borderRadius: 8,
-                        background: isPositive ? '#ecfdf5' : '#fef2f2',
-                        color: isPositive ? '#10b981' : '#ef4444',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center'
-                      }}>
-                        {isPositive ? <ArrowUpRight size={18} /> : <ArrowDownRight size={18} />}
-                      </div>
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)' }}>
-                          {item.item_name} <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>({item.item_code})</span>
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                          {item.movement_type.replace(/_/g, ' ')} • {formatBranchLabel(item.branch)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ textAlign: 'right' }}>
-                      <div style={{ 
-                        fontSize: 13, 
-                        fontWeight: 800, 
-                        color: isPositive ? '#10b981' : '#ef4444' 
-                      }}>
-                        {isPositive ? '+' : ''}{item.quantity_change}
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Bal: {item.stock_after}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div style={{ textAlign: 'center', padding: '30px 10px', color: 'var(--text-muted)', fontSize: 13 }}>
-              No recent stock movements recorded yet.
-            </div>
-          )}
-        </div>
-
-        {/* Recent Vendor Purchases */}
-        <div className="card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-            <h3 style={{ fontSize: 16, fontWeight: 800, color: 'var(--text-primary)', margin: 0 }}>
-              Recent Purchase Invoices
-            </h3>
-            <button 
-              className="btn btn-outline" 
-              onClick={() => onNavigateTab('purchases')}
-              style={{ fontSize: 12, padding: '4px 10px' }}
-            >
-              All Purchases
-            </button>
-          </div>
-
-          {recentPurchases && recentPurchases.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {recentPurchases.length === 0 ? emptyText('No purchases recorded yet.') : (
+            <ul className="sd-list">
               {recentPurchases.map(p => (
-                <div key={p.id} style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--surface)',
-                  border: '1px solid var(--surface-2)'
-                }}>
-                  <div>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)' }}>
-                      {p.vendor_name}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      Inv: {p.invoice_number || p.purchase_number} • {new Date(p.invoice_date).toLocaleDateString()}
-                    </div>
+                <li key={p.id}>
+                  <div className="sd-main">
+                    <strong>{p.vendor_name}</strong>
+                    <small>Inv: {p.invoice_number || p.purchase_number} • {dateText(p.invoice_day)}{isAll ? ` • ${formatBranchLabel(p.branch)}` : ''}</small>
                   </div>
-
-                  <div style={{ textAlign: 'right' }}>
-                    <div style={{ fontSize: 14, fontWeight: 800, color: 'var(--secondary)' }}>
-                      {BRAND_CURRENCY}{parseFloat(p.total_amount).toFixed(2)}
-                    </div>
-                    <span style={{
-                      fontSize: 10,
-                      fontWeight: 700,
-                      padding: '2px 6px',
-                      borderRadius: 4,
-                      background: p.payment_status === 'Paid' ? '#dcfce7' : '#fee2e2',
-                      color: p.payment_status === 'Paid' ? '#166534' : '#991b1b'
-                    }}>
-                      {p.payment_status}
-                    </span>
+                  <div className="sd-side">
+                    <strong>{BRAND_CURRENCY}{fmtMoney(p.total_amount)}</strong>
+                    <span className={`sd-paid${p.payment_status === 'Paid' ? ' is-paid' : ''}`}>{p.payment_status}</span>
                   </div>
-                </div>
+                </li>
               ))}
-            </div>
-          ) : (
-            <div style={{ textAlign: 'center', padding: '30px 10px', color: 'var(--text-muted)', fontSize: 13 }}>
-              No purchase orders recorded yet. Click 'Add Purchase' to receive goods.
-            </div>
+            </ul>
           )}
-        </div>
+        </section>
       </div>
+
+      <section className="card sd-panel" aria-label="Recent Stock Movements">
+        <div className="sd-head">
+          <h3>Recent Stock Movements</h3>
+          <button type="button" className="btn btn-outline sd-more" onClick={() => onNavigateTab('history')}>View Inventory</button>
+        </div>
+        {recentMovements.length === 0 ? emptyText('No stock movements recorded yet.') : (
+          <ul className="sd-list sd-moves">
+            {recentMovements.map(item => {
+              const isPositive = num(item.quantity_change) > 0;
+              return (
+                <li key={item.id}>
+                  <span className={`sd-icon${isPositive ? ' is-up' : ''}`} aria-hidden="true">{isPositive ? <ArrowUpRight size={18} /> : <ArrowDownRight size={18} />}</span>
+                  <div className="sd-main">
+                    <strong>{item.item_name}</strong>
+                    <small>{item.movement_type.replace(/_/g, ' ')} • {formatBranchLabel(item.branch)}</small>
+                  </div>
+                  <div className="sd-side">
+                    <strong className={isPositive ? 'is-in' : 'is-out'}>{isPositive ? '+' : ''}{fmtQty(item.quantity_change)} {item.unit}</strong>
+                    <small>Balance {fmtQty(item.stock_after)}</small>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }

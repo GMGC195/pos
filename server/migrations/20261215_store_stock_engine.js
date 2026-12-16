@@ -5,6 +5,8 @@
 //   purchases, purchase lines, supplier transactions: saved supplier / item name, link may be empty
 //   store_purchase_attachments: invoice pictures and PDFs of a purchase (new table)
 //   store_stock_entry_drafts: unsaved rows of a counting sheet, per user (new table)
+//   store_stock_history.price_confirmed: the price of a delivery was entered by the user
+//   store_items, store_inventory: max_stock_level (maximum stock, also per branch)
 //   purchases and stock history: request_key (the same save is never recorded twice)
 //   items and purchase lines: purchase / pack / consumption units (off for existing items)
 // Current stock, entries, purchases and history quantities are not changed.
@@ -12,7 +14,7 @@
 // The server also applies this on start-up (routes/store/schema.js). To apply it up front:
 //   cd server && npm run migrate:store-stock
 const pool = require('../db');
-const { STORE_UPDATE_2026_12_SQL, STORE_STOCK_ENGINE_SQL, STORE_DEVELOPER_SQL, STORE_UNIT_CONVERSION_SQL, STORE_PURCHASE_FILES_SQL, STORE_COUNT_DRAFTS_SQL } = require('../routes/store/schema');
+const { STORE_UPDATE_2026_12_SQL, STORE_STOCK_ENGINE_SQL, STORE_DEVELOPER_SQL, STORE_UNIT_CONVERSION_SQL, STORE_PURCHASE_FILES_SQL, STORE_COUNT_DRAFTS_SQL, STORE_RECEIPT_PRICES_SQL, STORE_STOCK_LEVELS_SQL } = require('../routes/store/schema');
 
 async function run() {
   const client = await pool.connect();
@@ -24,6 +26,8 @@ async function run() {
     await client.query(STORE_UNIT_CONVERSION_SQL);
     await client.query(STORE_PURCHASE_FILES_SQL);
     await client.query(STORE_COUNT_DRAFTS_SQL);
+    await client.query(STORE_RECEIPT_PRICES_SQL);
+    await client.query(STORE_STOCK_LEVELS_SQL);
     await client.query('COMMIT');
     console.log('Store stock engine migration completed.');
   } catch (err) {

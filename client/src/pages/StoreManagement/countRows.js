@@ -70,6 +70,9 @@ export function problemOf(row) {
   return null;
 }
 
+/** The delivery that is new in this row: it needs a purchase price before it is saved. */
+export const addedOf = (row) => Math.max(0, r3(num(row.receive) - num(row.orig.receive)));
+
 /** What is sent to the server for one row. */
 export function payloadOf(row) {
   const previous = num(row.previous);

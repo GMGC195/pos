@@ -6,8 +6,8 @@ const router = express.Router();
 const pool = require('../../db');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isTodayOrYesterday, getSaudiTodayAndYesterday, isOperationalStoreRole, getRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
-const { num, r2, r3, priceLine, convertLine } = require('./stockMath');
-const { receivingEvents, receivePurchase, adjustReceipt, adjustTypedReceipt, countIncluding, lockItems } = require('./stockLedger');
+const { num, r2, r3, priceLine, convertLine, confirmedPrice } = require('./stockMath');
+const { receivingEvents, receivePurchase, adjustReceipt, adjustTypedReceipt, countIncluding, lockItems, refreshLastPrice } = require('./stockLedger');
 
 const VIEW = requireStoreRoles(['admin', 'developer', 'management', 'management store', 'store man', 'data entry']);
 const EDIT = requireStoreRoles(['admin', 'developer', 'store man', 'data entry']);
@@ -99,7 +99,7 @@ router.get('/', VIEW, async (req, res) => {
         purchase_unit: line?.purchase_unit || null,
         purchase_quantity: line?.purchase_quantity ? num(line.purchase_quantity) : null,
         purchase_factor: line?.purchase_factor ? num(line.purchase_factor) : null,
-        total_price: line ? r2(num(line.total_price) - num(line.tax_amount)) : null,
+        total_price: line ? r2(num(line.total_price) - num(line.tax_amount)) : (e.priced ? e.value : null),
         can_edit: canEditRole && (!operational || isTodayOrYesterday(e.date)) && (e.source !== 'PURCHASE' || !!line)
       };
     });
@@ -111,7 +111,7 @@ router.get('/', VIEW, async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// POST /api/store/receipts { branch, item_id, quantity, date, note } (add stock)
+// POST /api/store/receipts { branch, item_id, quantity, total_price | unit_price, price_source, date, note } (add stock)
 // -------------------------------------------------------------
 async function nextReference(client, date) {
   // Two saves at the same moment take turns, so they never get the same number
@@ -125,21 +125,21 @@ async function nextReference(client, date) {
 }
 
 // One delivery of one item, as a stock movement of its own.
-async function addStock(client, { storeId, branch, itemId, quantity, date, note, requestKey, userName }) {
+async function addStock(client, { storeId, branch, itemId, quantity, price, date, note, userName }) {
   const item = (await client.query(
-    "SELECT id, name, primary_unit, last_purchase_price FROM store_items WHERE id = $1 AND status = 'Active' AND branches ? $2",
+    "SELECT id, name, primary_unit FROM store_items WHERE id = $1 AND status = 'Active' AND branches ? $2",
     [itemId, branch])).rows[0];
   if (!storeId || !item) throw fail(404, 'This item is not available in this branch');
-  const price = num(item.last_purchase_price);
   const reference = await nextReference(client, date);
   const before = await receivePurchase(client, {
-    type: 'STOCK_RECEIPT', storeId, itemId: item.id, quantity, unitPrice: price, totalPrice: r2(quantity * price),
-    reference, userName, businessDate: date, reason: note || null, requestKey
+    type: 'STOCK_RECEIPT', storeId, itemId: item.id, quantity, unitPrice: price.unitPrice, totalPrice: price.totalPrice, priceConfirmed: true,
+    reference, userName, businessDate: date, reason: note || null
   });
+  await refreshLastPrice(client, item.id);
   await recordActivityLog(client, {
     module: 'Store', action: 'STOCK_ADDED', entity_id: item.id, entity_name: item.name,
     description: `Added ${quantity} ${item.primary_unit} of ${item.name} (${reference})`,
-    new_data: { quantity, date, reference }, performed_by: userName, branch
+    new_data: { quantity, total_price: price.totalPrice, unit_price: price.unitPrice, date, reference }, performed_by: userName, branch
   });
   return { item, reference, currentStock: r3(before + quantity) };
 }
@@ -152,6 +152,8 @@ router.post('/', EDIT, async (req, res) => {
   const date = req.body.date || today;
   if (!branch || branch === 'All' || !Number.isFinite(parseInt(item_id, 10))) return res.status(400).json({ error: 'Choose a branch and an item' });
   if (!validQuantity(quantity)) return res.status(400).json({ error: 'Enter a quantity above 0' });
+  const price = confirmedPrice(req.body, r3(quantity));
+  if (!price) return res.status(400).json({ code: 'PRICE_REQUIRED', error: 'Enter the purchase price of this delivery (above 0)' });
   if (!isDate(date)) return res.status(400).json({ error: 'Invalid date' });
   if (date > today) return res.status(400).json({ error: 'The date cannot be in the future' });
   const access = await enforceBranchAccess(req, res, { branch });
@@ -162,57 +164,10 @@ router.post('/', EDIT, async (req, res) => {
   return inTransaction(res, 'add stock', async (client) => {
     const qty = r3(quantity);
     const { item, reference, currentStock } = await addStock(client, {
-      storeId: await resolveBranchStoreId(client, branch), branch, itemId: parseInt(item_id, 10), quantity: qty, date,
+      storeId: await resolveBranchStoreId(client, branch), branch, itemId: parseInt(item_id, 10), quantity: qty, price, date,
       note: String(note || '').trim().slice(0, 500), userName: userOf(req)
     });
     return { success: true, message: `${qty} ${item.primary_unit} of ${item.name} added.`, reference, current_stock: currentStock };
-  });
-});
-
-// -------------------------------------------------------------
-// POST /api/store/receipts/batch { branch, date, items: [{ item_id, quantity, request_key }] }
-// Receive typed on the Stock Entry sheet without an In Hand count. All or nothing; a row whose
-// request_key is already recorded is skipped, so a repeated save never adds it twice.
-// -------------------------------------------------------------
-router.post('/batch', EDIT, async (req, res) => {
-  const { branch } = req.body;
-  const { today } = getSaudiTodayAndYesterday();
-  const date = req.body.date || today;
-  const items = (Array.isArray(req.body.items) ? req.body.items : []).map(it => ({
-    itemId: parseInt(it.item_id, 10), quantity: it.quantity, requestKey: String(it.request_key || '').trim()
-  }));
-  if (!branch || branch === 'All' || items.length === 0) return res.status(400).json({ error: 'Choose a branch and at least one item' });
-  if (items.some(it => !Number.isFinite(it.itemId) || !validQuantity(it.quantity))) return res.status(400).json({ error: 'Enter a Receive quantity above 0' });
-  if (items.some(it => !it.requestKey || it.requestKey.length > 80)) return res.status(400).json({ error: 'Reload the page and try again' });
-  if (!isDate(date)) return res.status(400).json({ error: 'Invalid date' });
-  if (date > today) return res.status(400).json({ error: 'The date cannot be in the future' });
-  const access = await enforceBranchAccess(req, res, { branch });
-  if (!access.ok) return undefined;
-  if (isOperationalStoreRole(getRole(req)) && !isTodayOrYesterday(date)) {
-    return res.status(403).json({ error: 'You can only add stock for today and yesterday.' });
-  }
-  return inTransaction(res, 'save the received stock', async (client) => {
-    const storeId = await resolveBranchStoreId(client, branch);
-    if (!storeId) throw fail(400, 'Choose a branch');
-    const ids = [...new Set(items.map(it => it.itemId))];
-    const known = await client.query('SELECT COUNT(*)::int AS n FROM store_items WHERE id = ANY($1::int[])', [ids]);
-    if (known.rows[0].n < ids.length) throw fail(404, 'An item on this sheet no longer exists. Reload the page.');
-    await lockItems(client, storeId, ids);
-    let added = 0;
-    for (const it of items) {
-      const saved = await client.query(
-        'SELECT 1 FROM store_stock_history WHERE request_key = $1 AND store_id = $2 AND item_id = $3', [it.requestKey, storeId, it.itemId]);
-      if (saved.rows.length > 0) continue;
-      await addStock(client, {
-        storeId, branch, itemId: it.itemId, quantity: r3(it.quantity), date, note: 'Received in Stock Entry',
-        requestKey: it.requestKey, userName: userOf(req)
-      });
-      added += 1;
-    }
-    return {
-      success: true, added,
-      message: added > 0 ? `${added} received item(s) added to the stock.` : 'Already saved. Nothing was added twice.'
-    };
   });
 });
 
@@ -289,12 +244,6 @@ async function settlePurchase(client, { line, next, userName }) {
       WHERE vi.item_id = $1 AND vi.vendor_id = $2
     `, [line.item_id, line.vendor_id]);
   }
-  await client.query(`
-    UPDATE store_items si SET last_purchase_price = l.unit_price, updated_at = NOW() FROM (
-      SELECT pi.unit_price FROM store_purchase_items pi JOIN store_purchases p ON p.id = pi.purchase_id
-      WHERE pi.item_id = $1 AND p.status = 'Received' ORDER BY pi.id DESC LIMIT 1) l
-    WHERE si.id = $1
-  `, [line.item_id]);
 }
 
 // next = null deletes the receipt.
@@ -303,23 +252,25 @@ async function changeReceipt(client, req, found, next) {
   const userName = userOf(req);
   const deleted = !next;
   const delta = r3((next ? next.quantity : 0) - receipt.quantity);
+  const price = !line && next ? next.price : null; // a new price of a delivery without a purchase
   const priceChanged = line && next && next.lineTotal !== num(line.total_price);
   const what = deleted
     ? `Deleted: ${receipt.quantity} ${unit} received on ${receipt.date}`
-    : `Edited: received ${receipt.quantity} → ${next.quantity} ${unit}${priceChanged ? `, price ${num(line.total_price)} → ${next.lineTotal}` : ''}`;
+    : `Edited: received ${receipt.quantity} → ${next.quantity} ${unit}${priceChanged ? `, price ${num(line.total_price)} → ${next.lineTotal}` : ''}${price ? `, price ${receipt.value} → ${price.totalPrice}` : ''}`;
   const reason = [what, String(req.body?.reason || '').trim().slice(0, 300)].filter(Boolean).join('. ');
 
   let result;
   if (receipt.source === 'STOCK_ENTRY') {
-    result = await adjustTypedReceipt(client, { storeId, itemId, receipt, delta, deleted, userName, reason });
+    result = await adjustTypedReceipt(client, { storeId, itemId, receipt, delta, price, deleted, userName, reason });
   } else {
-    const unitPrice = line && next ? next.unitPrice : receipt.unit_price;
+    const unitPrice = (line && next ? next.unitPrice : price?.unitPrice) ?? receipt.unit_price;
     let value = 0;
-    if (next) value = line ? next.lineTotal : r2(next.quantity * unitPrice);
+    if (next) value = line ? next.lineTotal : (price?.totalPrice ?? r2(next.quantity * unitPrice));
     result = await adjustReceipt(client, {
-      storeId, itemId, receipt, delta, valueDelta: r2(value - receipt.value), unitPrice, deleted, userName, reason
+      storeId, itemId, receipt, delta, valueDelta: r2(value - receipt.value), unitPrice, priceConfirmed: !!price, deleted, userName, reason
     });
     if (line) await settlePurchase(client, { line, next, userName });
+    await refreshLastPrice(client, itemId);
   }
   await recordActivityLog(client, {
     module: 'Store', action: deleted ? 'STOCK_RECEIPT_DELETED' : 'STOCK_RECEIPT_EDITED', entity_id: itemId, entity_name: name,
@@ -360,7 +311,13 @@ router.put('/:id', EDIT, (req, res) => inTransaction(res, 'update the entry', as
     const tax = r2(p.totalPrice * num(line.tax_rate) / 100);
     next = { ...p, tax, lineTotal: r2(p.totalPrice + tax) };
   }
-  if (next.quantity === receipt.quantity && (!line || next.lineTotal === num(line.total_price))) {
+  if (!line && total_price !== undefined && total_price !== null && total_price !== '') {
+    const price = confirmedPrice({ total_price, price_source: 'total' }, next.quantity);
+    if (!price) throw fail(400, 'Enter a total price above 0');
+    // A confirmed price that did not change needs no correction
+    if (!receipt.priced || price.totalPrice !== receipt.value) next.price = price;
+  }
+  if (next.quantity === receipt.quantity && !next.price && (!line || next.lineTotal === num(line.total_price))) {
     return { success: true, message: 'Nothing changed.' };
   }
   return changeReceipt(client, req, found, next);

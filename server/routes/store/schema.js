@@ -187,6 +187,19 @@ const STORE_COUNT_DRAFTS_SQL = `
   );
 `;
 
+// A delivery without a purchase invoice whose price was entered and confirmed by the user. Older
+// ones only carry a copied price, so they are never used as price history.
+const STORE_RECEIPT_PRICES_SQL = `
+  ALTER TABLE store_stock_history ADD COLUMN IF NOT EXISTS price_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
+  CREATE INDEX IF NOT EXISTS idx_store_sh_origin ON store_stock_history(origin_id) WHERE origin_id IS NOT NULL;
+`;
+
+// Maximum stock next to the minimum: per branch on store_inventory, the default on store_items.
+const STORE_STOCK_LEVELS_SQL = `
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS max_stock_level NUMERIC(12,3);
+  ALTER TABLE store_inventory ADD COLUMN IF NOT EXISTS max_stock_level NUMERIC(12,3);
+`;
+
 const STORE_UNIT_CONVERSION_SQL = `
   ALTER TABLE store_units ADD COLUMN IF NOT EXISTS sub_unit VARCHAR(50);
   ALTER TABLE store_units ADD COLUMN IF NOT EXISTS sub_unit_factor NUMERIC(14,4);
@@ -555,6 +568,8 @@ async function verifySchema({ addLists = true } = {}) {
     await pool.query(STORE_DEVELOPER_SQL);
     await pool.query(STORE_PURCHASE_FILES_SQL);
     await pool.query(STORE_COUNT_DRAFTS_SQL);
+    await pool.query(STORE_RECEIPT_PRICES_SQL);
+    await pool.query(STORE_STOCK_LEVELS_SQL);
 
     schemaEnsured = true;
     console.log('✅ Store Management independent schema verified and ready.');
@@ -574,6 +589,8 @@ module.exports = {
   STORE_UNIT_CONVERSION_SQL,
   STORE_PURCHASE_FILES_SQL,
   STORE_COUNT_DRAFTS_SQL,
+  STORE_RECEIPT_PRICES_SQL,
+  STORE_STOCK_LEVELS_SQL,
   DEFAULT_STORES_SQL,
   DEFAULTS_CLEARED_KEY
 };

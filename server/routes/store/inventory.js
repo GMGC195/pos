@@ -6,7 +6,7 @@ const { requireStoreRoles, enforceBranchAccess, getSaudiTodayAndYesterday, getRo
 const { recordActivityLog } = require('../activityLogs');
 const { num, r3 } = require('./stockMath');
 const { attachmentsOf } = require('./purchaseFiles');
-const { PRIMARY_STORES_SQL, BUSINESS_DATE_SQL, NET_CHANGE_SQL, IS_STOCK_ADD_SQL, monthlyStock, periodStock, receivingEvents, itemStatement, lockInventory, setStock, writeHistory } = require('./stockLedger');
+const { PRIMARY_STORES_SQL, BUSINESS_DATE_SQL, NET_CHANGE_SQL, IS_STOCK_ADD_SQL, latestPricesSql, latestPrices, monthlyStock, periodStock, receivingEvents, itemStatement, lockInventory, setStock, writeHistory } = require('./stockLedger');
 
 // Branch 1/2/3 rows come only from each branch's own store (the one Stock Entry and
 // Purchases post to); other locations labelled with the same branch are left out.
@@ -31,6 +31,12 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
         si.consumption_unit,
         si.consumption_factor,
         si.last_purchase_price,
+        -- the latest purchase price in this branch (no purchase here yet: the item's cost price)
+        COALESCE(pr.unit_price, si.last_purchase_price, 0) as purchase_price,
+        ROUND(GREATEST(inv.current_stock, 0) * COALESCE(pr.unit_price, si.last_purchase_price, 0), 2) as stock_value,
+        -- the stock before the last day on which it changed
+        inv.current_stock - COALESCE(lm.net, 0) as previous_stock,
+        to_char(lm.day, 'YYYY-MM-DD') as last_movement_date,
         sc.name as category_name,
         sc.icon as category_icon,
         sl.name as store_name,
@@ -76,6 +82,12 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
       JOIN store_locations sl ON inv.store_id = sl.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
       LEFT JOIN store_vendors dv ON dv.id = si.default_vendor_id
+      LEFT JOIN (${latestPricesSql()}) pr ON pr.store_id = inv.store_id AND pr.item_id = inv.item_id
+      LEFT JOIN LATERAL (
+        SELECT ${BUSINESS_DATE_SQL} AS day, SUM(${NET_CHANGE_SQL}) AS net FROM store_stock_history sh
+        WHERE sh.store_id = inv.store_id AND sh.item_id = inv.item_id
+        GROUP BY 1 HAVING SUM(${NET_CHANGE_SQL}) <> 0 ORDER BY 1 DESC LIMIT 1
+      ) lm ON TRUE
       WHERE si.status = 'Active'
         -- an item is listed only in the branches it is assigned to
         AND (sl.branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3') OR si.branches ? sl.branch)
@@ -499,7 +511,7 @@ router.post('/adjust', authenticateToken, requireStoreRoles(['admin', 'developer
 });
 
 // -------------------------------------------------------------
-// GET /api/store/inventory/version (changes whenever any stock changes)
+// GET /api/store/inventory/version (changes whenever any stock or item changes)
 // Open screens poll this small value and reload their quantities when it moves.
 // -------------------------------------------------------------
 router.get('/version', async (req, res) => {
@@ -507,8 +519,9 @@ router.get('/version', async (req, res) => {
     const r = await pool.query(`
       SELECT (SELECT COALESCE(MAX(id), 0) FROM store_stock_history) || '-' ||
              (SELECT COUNT(*) || '.' || COALESCE(MAX(id), 0) FROM store_items WHERE status = 'Active') || '-' ||
-             (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0) FROM store_stock_entries) AS version
-    `);
+             (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0) FROM store_stock_entries) || '-' ||
+             (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0) FROM store_items) || '-' || $1::text AS version
+    `, [getSaudiTodayAndYesterday().today]); // item settings such as stock levels, and a new day, count too
     res.json({ version: r.rows[0].version });
   } catch (err) {
     console.error('Error fetching stock version:', err);
@@ -561,6 +574,7 @@ router.get('/:itemId/ledger', requireStoreRoles(['admin', 'developer', 'manageme
       WHERE si.id = $1
     `, [itemId, storeId])).rows[0];
     if (!item) return res.status(404).json({ error: 'Item not found' });
+    item.last_purchase_price = (await latestPrices(pool, storeId, itemId))[itemId] ?? item.last_purchase_price;
     const rows = (await pool.query(`
       ${TRANSACTION_SQL}
       WHERE sh.item_id = $1 AND sh.store_id = $2 AND ${BUSINESS_DATE_SQL} BETWEEN $3::date AND $4::date

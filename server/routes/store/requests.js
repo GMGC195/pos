@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { nextItemCode, lockItemCreation } = require('./itemRecords');
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId } = require('../../middleware/storeAuth');
@@ -214,19 +215,10 @@ router.post('/:id/approve', authenticateToken, requireStoreRoles(['admin', 'deve
     const reviewerName = req.user?.username || req.user?.name || 'Manager';
 
     // Auto-generate code if not passed
+    await lockItemCreation(client);
     let finalCode = item_code?.trim();
     if (!finalCode) {
-      const lastCodeRes = await client.query(`
-        SELECT item_code FROM store_items 
-        WHERE item_code ~ '^STR-[0-9]+$'
-        ORDER BY CAST(SUBSTRING(item_code FROM 5) AS INTEGER) DESC 
-        LIMIT 1
-      `);
-      let seq = 1001;
-      if (lastCodeRes.rows.length > 0) {
-        seq = parseInt(lastCodeRes.rows[0].item_code.split('-')[1], 10) + 1;
-      }
-      finalCode = `STR-${seq}`;
+      finalCode = await nextItemCode(client);
     }
 
     const finalVendorId = vendor_id !== undefined && vendor_id !== '' && vendor_id !== null

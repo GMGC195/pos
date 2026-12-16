@@ -5,7 +5,7 @@ const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isTodayOrYesterday, getSaudiTodayAndYesterday, isOperationalStoreRole, getRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
 const { num, r3, stockMath } = require('./stockMath');
-const { stockPositions, countBasis, saveCount, deleteCount, lockItems, withPurchasePrices, receivingEvents, refreshEntryTotals } = require('./stockLedger');
+const { stockPositions, countBasis, saveCount, deleteCount, lockItems, latestPrices, withPurchasePrices, receivingEvents, refreshEntryTotals } = require('./stockLedger');
 
 // Newly received items of an entry: what came in, at what price, and what became of it.
 async function receivedBreakdown(db, { storeId, entryId, entryDate, shift }) {
@@ -254,6 +254,13 @@ router.get('/sheet-data', authenticateToken, requireStoreRoles(['admin', 'develo
       }
     }
 
+    // Prices of this branch only
+    const prices = await latestPrices(pool, parsedStoreId);
+    sheetItems.forEach(it => {
+      it.last_price = prices[it.item_id] || null;
+      if (!it.is_saved && it.last_price) it.unit_cost = it.last_price;
+    });
+
     const vendorsRes = await pool.query(
       'SELECT id, name FROM store_vendors WHERE id = ANY($1::int[]) ORDER BY name ASC', [[...new Set(allItemsRes.rows.flatMap(r => r.vendor_ids))]]);
 
@@ -488,6 +495,8 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
         itemId, auto: fromReceipts(it), oldRow, previous, previousManual, received, receivedCorrection: it.received_correction === true, inHand, excess, ledgerSeq,
         unit: it.unit, unitCost: num(it.unit_cost), notes: it.notes,
         itemName: it.item_name || `Item #${itemId}`,
+        // Every new delivery is saved with the price the user confirmed for it
+        priceRequired: true, receivePrice: it.receive_price,
         surplus: stockMath({ previous, received, inHand }).surplus
       };
     });
@@ -562,7 +571,7 @@ router.post('/save', authenticateToken, requireStoreRoles(['admin', 'developer',
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    if (err.status === 400) return res.status(400).json({ error: err.message });
+    if (err.status === 400) return res.status(400).json({ error: err.message, code: err.code });
     console.error('Error saving shift entry:', err);
     res.status(500).json({ error: 'Failed to save shift entry: ' + err.message });
   } finally {

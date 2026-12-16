@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import axios from '../../api';
 import CardTable from './CardTable';
 import toast from 'react-hot-toast';
@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
 import SupplierFormModal from './SupplierFormModal';
+import Pager from './Pager';
+import usePagedList, { useDebounced } from './usePagedList';
 import { BRANCH_CHOICES, CANONICAL_BRANCHES, branchesOf } from './storeUtils';
 
 export default function VendorManagement({ user }) {
@@ -28,8 +30,6 @@ export default function VendorManagement({ user }) {
     const role = (user?.role || '').trim().toLowerCase();
     return role === 'admin' || role === 'developer';
   }, [user]);
-  const [vendors, setVendors] = useState([]);
-  const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
 
@@ -46,24 +46,15 @@ export default function VendorManagement({ user }) {
   const [paymentNotes, setPaymentNotes] = useState('');
   const [submittingPayment, setSubmittingPayment] = useState(false);
 
-  const fetchVendors = async () => {
-    setLoading(true);
-    try {
-      const res = await axios.get('/api/store/vendors', {
-        params: { status: statusFilter, search }
-      });
-      setVendors(res.data);
-    } catch (err) {
-      console.error('Error fetching vendors:', err);
-      toast.error('Failed to load vendors');
-    } finally {
-      setLoading(false);
-    }
+  // Pages of 20: search and status filter run on the server
+  const settledSearch = useDebounced(search.trim());
+  const { list, loading, setPage, reload: fetchVendors } = usePagedList('/api/store/vendors', { status: statusFilter, search: settledSearch });
+  const vendors = list?.rows || [];
+  const topRef = useRef(null);
+  const openPage = (page) => {
+    setPage(page);
+    if ((topRef.current?.getBoundingClientRect().top ?? 0) < 0) topRef.current.scrollIntoView({ block: 'start' });
   };
-
-  useEffect(() => {
-    fetchVendors();
-  }, [statusFilter]);
 
   const handleDeleteVendor = async (vendor) => {
     if (!window.confirm(`Delete or deactivate supplier "${vendor.name}"?`)) return;
@@ -121,16 +112,6 @@ export default function VendorManagement({ user }) {
     }
   };
 
-  const filteredVendors = useMemo(() => {
-    return vendors.filter(v => {
-      const matchSearch = !search ||
-        v.name.toLowerCase().includes(search.toLowerCase()) ||
-        (v.contact_person && v.contact_person.toLowerCase().includes(search.toLowerCase())) ||
-        (v.phone && v.phone.includes(search));
-      return matchSearch;
-    });
-  }, [vendors, search]);
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       {/* Top Header & Search Bar */}
@@ -146,7 +127,7 @@ export default function VendorManagement({ user }) {
         gap: 16
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', flex: 1 }}>
-          <div style={{ position: 'relative', minWidth: 240, flex: 1 }}>
+          <div style={{ position: 'relative', minWidth: 'min(240px, 100%)', flex: 1 }}>
             <Search size={16} style={{ position: 'absolute', left: 12, top: 12, color: 'var(--text-muted)' }} />
             <input
               type="text"
@@ -204,7 +185,7 @@ export default function VendorManagement({ user }) {
       </div>
 
       {/* Vendors Table */}
-      <div className="card table-container" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
+      <div ref={topRef} className={`card table-container${loading ? ' is-loading' : ''}`} style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
         <CardTable style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
           <thead>
             <tr style={{ background: 'var(--surface)', borderBottom: '1.5px solid var(--surface-2)', color: 'var(--text-secondary)' }}>
@@ -217,20 +198,20 @@ export default function VendorManagement({ user }) {
             </tr>
           </thead>
           <tbody>
-            {loading ? (
+            {!list ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
                   Loading vendors...
                 </td>
               </tr>
-            ) : filteredVendors.length === 0 ? (
+            ) : vendors.length === 0 ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
                   No vendors found. Click 'Add Vendor' to register a supplier.
                 </td>
               </tr>
             ) : (
-              filteredVendors.map((v, idx) => (
+              vendors.map((v, idx) => (
                 <tr key={v.id} style={{ 
                   borderBottom: '1px solid var(--surface-2)',
                   background: idx % 2 === 0 ? 'var(--white)' : 'rgba(248, 248, 246, 0.5)'
@@ -322,6 +303,8 @@ export default function VendorManagement({ user }) {
           </tbody>
         </CardTable>
       </div>
+
+      <Pager list={list} loading={loading} noun="vendors" onPage={openPage} />
 
       {editing && (
         <SupplierFormModal

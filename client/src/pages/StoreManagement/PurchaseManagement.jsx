@@ -17,6 +17,7 @@ import {
   Check,
   ChevronDown,
   Paperclip,
+  ScanLine,
   UserPlus
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
@@ -25,6 +26,7 @@ import { useStore } from '../../contexts/StoreContext';
 import { formatBranchLabel, newRequestKey } from './storeUtils';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
 import InvoiceFiles, { uploadInvoiceFiles } from './InvoiceFiles';
+import ScanPurchaseModal from './ScanPurchaseModal';
 import SupplierFormModal from './SupplierFormModal';
 import { dateText, dateTimeText } from './stockPeriodText';
 import useStockSync from './useStockSync';
@@ -67,7 +69,8 @@ export default function PurchaseManagement({
     const role = (user?.role || '').trim().toLowerCase();
     return ['admin', 'developer', 'store man', 'data entry'].includes(role);
   }, [user, readOnly]);
-  // Suppliers are created by Admin / Developer (the server has the same rule)
+  // Suppliers, and items that a supplier did not deliver before: only Admin / Developer (the server
+  // has the same rule)
   const canAddSupplier = canCreatePurchase && ['admin', 'developer'].includes((user?.role || '').trim().toLowerCase());
 
   // Tabs: 'add' (Add New Purchases - default) | 'list' (See Purchases) | 'drafts' (Saved Drafts)
@@ -104,6 +107,8 @@ export default function PurchaseManagement({
   const [formNotes, setFormNotes] = useState('');
   const [showDetails, setShowDetails] = useState(false); // invoice number, date and payment
   const [showAddSupplier, setShowAddSupplier] = useState(false);
+  const [showScan, setShowScan] = useState(false);
+  const [scanned, setScanned] = useState(null); // { count, approved, skipped } of the scan in this form
   // Invoice pictures / PDFs: chosen but not uploaded yet, and those already saved with the draft
   const [pendingFiles, setPendingFiles] = useState([]);
   const [draftFiles, setDraftFiles] = useState([]);
@@ -199,9 +204,11 @@ export default function PurchaseManagement({
     setActiveCategory(draft.last_active_category || 'All');
   };
 
+  const reloadItems = () => axios.get('/api/store/items?status=Active').then(r => setStoreItems(r.data || [])).catch(console.error);
+
   useEffect(() => {
     axios.get('/api/store/vendors?status=Active').then(r => setVendors(r.data || [])).catch(console.error);
-    axios.get('/api/store/items?status=Active').then(r => setStoreItems(r.data || [])).catch(console.error);
+    reloadItems();
     restoreActiveDraft();
   }, []);
 
@@ -337,7 +344,9 @@ export default function PurchaseManagement({
             });
           }
         });
-        return mapped;
+        // The lines of a scanned invoice come first
+        const fromScan = (m) => (draftItemsMap[m.item_id]?.from_scan ? 0 : 1);
+        return mapped.sort((a, b) => fromScan(a) - fromScan(b));
       });
     } catch (err) {
       if (loadId !== itemsLoadRef.current) return;
@@ -545,6 +554,7 @@ export default function PurchaseManagement({
     setFormPaymentStatus('Paid');
     setFormNotes('');
     setShowDetails(false);
+    setScanned(null);
     setPendingFiles([]);
     setDraftFiles([]);
     requestKeyRef.current = newRequestKey();
@@ -593,6 +603,21 @@ export default function PurchaseManagement({
     }
   };
 
+  // The checked rows of a scanned invoice fill the form; it is saved with Confirm Purchase like
+  // any other purchase
+  const applyScan = ({ vendorId, files, number, date, lines, approved, skipped }) => {
+    setShowScan(false);
+    setScanned({ count: lines.length, approved, skipped });
+    setPendingFiles(files);
+    setFormInvoiceNumber(number);
+    if (date) setFormInvoiceDate(date);
+    setShowDetails(true);
+    setActiveCategory('All');
+    touchedRef.current = true;
+    pendingDraftItemsRef.current = lines;
+    if (String(vendorId) === String(formVendorId)) loadVendorItems(vendorId, formBranch); else setFormVendorId(String(vendorId));
+  };
+
   const handleSupplierAdded = (vendor) => {
     setShowAddSupplier(false);
     setVendors(prev => [...prev, vendor]);
@@ -621,6 +646,11 @@ export default function PurchaseManagement({
         return toast.error(`Please enter the Total or Per Item Price for ${it.item_name || `row #${idx + 1}`}`);
       }
     }
+
+    // Buying an item that the supplier did not have adds it to the supplier's items
+    const added = activeLines.filter(it => !it.isFromVendor).map(it => it.item_name);
+    const vendorName = formVendors.find(v => String(v.id) === String(formVendorId))?.name || draftVendorName || 'this vendor';
+    if (added.length > 0 && !window.confirm(`These items are not allowed for ${vendorName} yet:\n\n${added.join('\n')}\n\nAllow them for this vendor and save the purchase?`)) return undefined;
 
     const formattedItems = purchasedLines();
 
@@ -823,13 +853,21 @@ export default function PurchaseManagement({
           </select>
         )}
           <div className="purchase-bar-actions">
+            {canCreatePurchase && purchaseTab === 'add' && (
+              <button
+                type="button" className="store-btn store-btn-outline purchase-scan-btn" disabled={!formBranch} onClick={() => setShowScan(true)}
+                title={formBranch ? 'Read the items, quantities and prices from a picture or PDF of the invoice' : 'Choose the branch first'}
+              >
+                <ScanLine size={15} /> <span>Add Stock Using OCR</span>
+              </button>
+            )}
             {canCreatePurchase && canAddSupplier && (
-              <button type="button" className="store-btn store-btn-outline" title="Add Supplier" onClick={() => setShowAddSupplier(true)}>
+              <button type="button" className="store-btn store-btn-outline" title="Add Supplier" aria-label="Add Supplier" onClick={() => setShowAddSupplier(true)}>
                 <UserPlus size={15} /> <span>Add Supplier</span>
               </button>
             )}
             {canCreatePurchase && purchaseTab === 'add' && (
-              <button type="button" className="store-btn store-btn-outline" aria-expanded={showDetails} aria-controls="purchase-details" onClick={() => setShowDetails(v => !v)}>
+              <button type="button" className="store-btn store-btn-outline" aria-label={showDetails ? 'Hide Details' : 'Add More Details'} aria-expanded={showDetails} aria-controls="purchase-details" onClick={() => setShowDetails(v => !v)}>
                 <ChevronDown size={15} style={{ transform: showDetails ? 'rotate(180deg)' : 'none' }} /> <span>{showDetails ? 'Hide Details' : 'Add More Details'}</span>
               </button>
             )}
@@ -943,6 +981,14 @@ export default function PurchaseManagement({
           </div>
           )}
 
+          {scanned && (
+            <div className="store-card scan-summary" role="status">
+              <p><strong>From the scanned invoice: {scanned.count} {scanned.count === 1 ? 'item' : 'items'}.</strong> Check them, then press Confirm Purchase.</p>
+              {scanned.approved.length > 0 && <p>New for this vendor: {scanned.approved.join(', ')}</p>}
+              {scanned.skipped.length > 0 && <p>Skipped: {scanned.skipped.join(', ')}</p>}
+            </div>
+          )}
+
           {/* Category-Wise Switchable Filter Pills */}
           {formVendorId && vendorCategories.length > 0 && (
             <div className="store-card purchase-cat-card">
@@ -1033,7 +1079,7 @@ export default function PurchaseManagement({
                 >
                   <Plus size={14} /> Add New Item
                 </button>
-                <button
+                {canAddSupplier && <button
                   type="button"
                   onClick={addLine}
                   style={{
@@ -1051,7 +1097,7 @@ export default function PurchaseManagement({
                   }}
                 >
                   <Plus size={14} /> Add Row
-                </button>
+                </button>}
               </div>
             </div>
 
@@ -1077,7 +1123,7 @@ export default function PurchaseManagement({
                 </div>
               ) : displayedLineItems.length === 0 ? (
                 <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 13 }}>
-                  This vendor has no items here. Use <strong>Add New Item</strong>, <strong>Add Row</strong>, or another category.
+                  This vendor has no items here. Use <strong>Add New Item</strong>{canAddSupplier && <>, <strong>Add Row</strong></>}, or another category.
                 </div>
               ) : (
                 displayedLineItems.map((line, idx) => {
@@ -1203,6 +1249,9 @@ export default function PurchaseManagement({
                   onRemovePending={f => setPendingFiles(prev => prev.filter(x => x !== f))}
                   onRemoveSaved={removeDraftFile} busy={saving || savingDraft}
                 />
+                {pendingFiles.length + draftFiles.length > 0 && (
+                  <button type="button" className="se-link" onClick={() => setShowScan(true)}><ScanLine size={14} /> Add Stock Using OCR</button>
+                )}
               </div>
             )}
 
@@ -1272,7 +1321,7 @@ export default function PurchaseManagement({
                   style={{ padding: '10px 22px', fontWeight: 800 }}
                 >
                   {saving ? <RefreshCw size={15} className="spin" /> : <CheckCircle2 size={15} />}
-                  <span>{saving ? 'Saving...' : 'Save Purchase'}</span>
+                  <span>{saving ? 'Saving...' : 'Confirm Purchase'}</span>
                 </button>
               </div>
             </div>
@@ -1658,6 +1707,14 @@ export default function PurchaseManagement({
       {showAddSupplier && <SupplierFormModal onClose={() => setShowAddSupplier(false)} onSaved={handleSupplierAdded} />}
 
       {/* Add New Item Requisition Modal (auto-attaches selected vendor) */}
+      {showScan && (
+        <ScanPurchaseModal
+          branch={formBranch} vendors={formVendors} vendorId={formVendorId} items={storeItems} canAllow={canAddSupplier}
+          savedFiles={draftFiles} pendingFiles={pendingFiles} invoice={{ number: formInvoiceNumber, date: formInvoiceDate }}
+          onClose={() => setShowScan(false)} onApply={applyScan} reloadItems={reloadItems}
+          onVendorCreated={v => { setVendors(prev => [...prev, v]); if (!Array.isArray(v.branches) || v.branches.includes(formBranch)) setFormVendors(prev => [...prev, v].sort((a, b) => a.name.localeCompare(b.name))); }}
+        />
+      )}
       <AddNewItemRequestModal
         isOpen={showNewItemReqModal}
         onClose={() => setShowNewItemReqModal(false)}

@@ -1,33 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
-import { Camera, FileText, Image as ImageIcon, X } from 'lucide-react';
+import { FileText, X } from 'lucide-react';
 import axios from '../../api';
+import ScanButtons from './ScanButtons';
+import { isPdf, prepareFile } from './invoiceImage';
 
 const MAX_MB = 10;
-const MAX_SIDE = 2000; // pixels: an invoice stays readable and uploads quickly on mobile data
-const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
-
-// Phone pictures are 4–12 MB: they are made smaller before the upload. When the browser cannot
-// read the picture it is sent as it is, and the server decides.
-async function prepare(file) {
-  if (isPdf(file)) return file;
-  try {
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-    if (scale === 1 && file.size < 500 * 1024 && /jpeg|png/.test(file.type)) return file;
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise(resolve => { canvas.toBlob(resolve, 'image/jpeg', 0.82); });
-    return new File([blob], `${(file.name || 'invoice').replace(/\.\w+$/, '')}.jpg`, { type: 'image/jpeg' });
-  } catch {
-    return file;
-  }
-}
 
 /** Upload files to a saved purchase or draft; returns its attachments. */
 export async function uploadInvoiceFiles(purchaseId, files) {
@@ -84,16 +62,10 @@ function SavedTile({ file, onOpen, onRemove }) {
 export default function InvoiceFiles({ saved = [], pending = [], onAdd, onRemovePending, onRemoveSaved, busy = false }) {
   const [open, setOpen] = useState(null);
   const [preparing, setPreparing] = useState(false);
-  const camera = useRef(null);
-  const gallery = useRef(null);
-  const pdf = useRef(null);
 
-  const choose = async (e) => {
-    const picked = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (picked.length === 0) return;
+  const choose = async (picked) => {
     setPreparing(true);
-    const files = await Promise.all(picked.map(prepare));
+    const files = await Promise.all(picked.map(prepareFile));
     setPreparing(false);
     const fine = files.filter(f => f.size <= MAX_MB * 1024 * 1024);
     if (fine.length < files.length) toast.error(`A file can be at most ${MAX_MB} MB`);
@@ -103,16 +75,7 @@ export default function InvoiceFiles({ saved = [], pending = [], onAdd, onRemove
 
   return (
     <div className="inv">
-      {onAdd && (
-        <div className="inv-buttons">
-          <button type="button" disabled={disabled} onClick={() => camera.current.click()}><Camera size={18} /> Camera</button>
-          <button type="button" disabled={disabled} onClick={() => gallery.current.click()}><ImageIcon size={18} /> Gallery</button>
-          <button type="button" disabled={disabled} onClick={() => pdf.current.click()}><FileText size={18} /> PDF</button>
-          <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={choose} data-testid="inv-camera" />
-          <input ref={gallery} type="file" accept="image/*" multiple hidden onChange={choose} data-testid="inv-gallery" />
-          <input ref={pdf} type="file" accept="application/pdf,.pdf" multiple hidden onChange={choose} data-testid="inv-pdf" />
-        </div>
-      )}
+      {onAdd && <ScanButtons disabled={disabled} onFiles={choose} />}
       {disabled && <div className="pit-sub">{preparing ? 'Preparing…' : 'Uploading…'}</div>}
       {(saved.length > 0 || pending.length > 0) && (
         <div className="inv-files">

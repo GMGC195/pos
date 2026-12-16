@@ -4,62 +4,12 @@ const pool = require('../../db');
 const { authenticateToken, isAdmin } = require('../../middleware/auth');
 const { requireStoreRoles, parseBranchList, branchListCondition } = require('../../middleware/storeAuth');
 
-const { num, r4, sameUnit, fixedFactor } = require('./stockMath');
 const { sameMeaningUnit } = require('./masterLists');
+const { pageOf, queryPage } = require('./paging');
+const { PRIMARY_STORES_SQL } = require('./stockLedger');
+const { optionalNumber, parseLevels, updateLevels } = require('./stockLevels');
+const { checkItemUnits, unitList, codeKey, nextItemCode, lockItemCreation, createItems } = require('./itemRecords');
 
-// Purchase, pack and consumption units of an item, checked against the central unit list.
-// Returns null when the request does not send them (they stay as they are), { error } or the
-// values to save.
-async function parseItemUnits(db, body, stockUnit) {
-  if (body.convert_purchases === undefined && body.consumption_unit === undefined) return null;
-  const units = (await db.query('SELECT short_code, sub_unit, sub_unit_factor FROM store_units')).rows;
-  const codeOf = (v) => units.find(u => sameUnit(u.short_code, v))?.short_code;
-  const text = (v) => (typeof v === 'string' ? v.trim() : '');
-  const out = {
-    convert: false, none: body.purchase_unit_none === true, secondary: null, ratio: 1, packUnit: null, packQuantity: null, packSize: null,
-    useUnit: null, useFactor: null
-  };
-  const bad = (error) => ({ error });
-
-  if (body.convert_purchases === true) {
-    out.convert = true;
-    out.none = false;
-    out.secondary = codeOf(text(body.secondary_unit));
-    if (!out.secondary) return bad('Choose the purchase unit from the unit list.');
-    if (sameUnit(out.secondary, stockUnit)) return bad('The purchase unit is the same as the stock unit: choose "Same as stock unit".');
-    const fixed = fixedFactor(units, out.secondary, stockUnit);
-    if (fixed) {
-      out.ratio = r4(fixed);
-    } else if (text(body.pack_unit)) {
-      out.packUnit = codeOf(text(body.pack_unit));
-      if (!out.packUnit) return bad('Choose the pack unit from the unit list.');
-      if (sameUnit(out.packUnit, out.secondary)) return bad('The pack unit must be different from the purchase unit.');
-      out.packQuantity = r4(body.pack_quantity);
-      out.packSize = r4(sameUnit(out.packUnit, stockUnit) ? 1 : (fixedFactor(units, out.packUnit, stockUnit) || body.pack_size));
-      if (!(out.packQuantity > 0)) return bad(`Enter how many ${out.packUnit} are in one ${out.secondary}.`);
-      if (!(out.packSize > 0)) return bad(`Enter how many ${stockUnit} are in one ${out.packUnit}.`);
-      out.ratio = r4(out.packQuantity * out.packSize);
-    } else {
-      out.ratio = r4(body.unit_conversion_ratio);
-    }
-    if (!(out.ratio > 0)) return bad(`Enter how many ${stockUnit} are in one ${out.secondary} (at least 0.0001).`);
-  }
-
-  if (text(body.consumption_unit) && !sameUnit(body.consumption_unit, stockUnit)) {
-    out.useUnit = codeOf(text(body.consumption_unit));
-    if (!out.useUnit) return bad('Choose the consumption unit from the unit list.');
-    out.useFactor = r4(fixedFactor(units, stockUnit, out.useUnit) || num(body.consumption_factor));
-    if (!(out.useFactor > 0)) return bad(`Enter how many ${out.useUnit} are in one ${stockUnit}.`);
-  }
-  return out;
-}
-
-// An optional number of an item: empty is null (not entered), never 0. { value } or { error }.
-const optionalNumber = (raw, label) => {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return { value: null };
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? { value } : { error: `${label} must be a number of 0 or more, or left empty.` };
-};
 const optionalVendor = (raw) => {
   if (raw === undefined || raw === null || String(raw).trim() === '') return { value: null };
   const value = Number(raw);
@@ -112,29 +62,13 @@ router.get('/menu-items', authenticateToken, async (req, res) => {
   }
 });
 
-// Helper to generate next item code (e.g. STR-1001, STR-1002...)
-async function generateItemCode(client) {
-  const queryFn = client ? client.query.bind(client) : pool.query.bind(pool);
-  const res = await queryFn(`
-    SELECT item_code FROM store_items 
-    WHERE item_code ~ '^STR-[0-9]+$'
-    ORDER BY CAST(SUBSTRING(item_code FROM 5) AS INTEGER) DESC 
-    LIMIT 1
-  `);
-  if (res.rows.length === 0) {
-    return 'STR-1001';
-  }
-  const lastNum = parseInt(res.rows[0].item_code.split('-')[1], 10);
-  return `STR-${lastNum + 1}`;
-}
-
 // -------------------------------------------------------------
 // GET /api/store/items (List with search, category & vendor info)
 // -------------------------------------------------------------
 router.get('/', authenticateToken, async (req, res) => {
   try {
     const { category_id, search, status, vendor_id, branch } = req.query;
-    let query = `
+    const select = `
       SELECT 
         si.*,
         sc.name as category_name,
@@ -152,20 +86,20 @@ router.get('/', authenticateToken, async (req, res) => {
         COALESCE(
           (SELECT json_agg(mi.menu_item_id ORDER BY mi.menu_item_id) FROM store_item_menu_items mi WHERE mi.store_item_id = si.id),
           '[]'::json
-        ) as menu_item_ids
+        ) as menu_item_ids,
+        COALESCE(
+          (SELECT json_object_agg(ps.branch, json_build_object('min', inv.min_stock_level, 'max', inv.max_stock_level))
+             FROM (${PRIMARY_STORES_SQL}) ps JOIN store_inventory inv ON inv.store_id = ps.id AND inv.item_id = si.id),
+          '{}'::json
+        ) as branch_levels`;
+    const from = `
       FROM store_items si
       LEFT JOIN store_categories sc ON si.category_id = sc.id
-      LEFT JOIN store_vendors sv ON si.default_vendor_id = sv.id
-      WHERE 1=1
-    `;
+      LEFT JOIN store_vendors sv ON si.default_vendor_id = sv.id`;
+    let query = 'WHERE 1=1';
     const params = [];
     // Only items assigned to the user's branches (and to ?branch= when given)
     query += branchListCondition('si.branches', req.user, branch, params);
-
-    if (category_id && category_id !== 'All') {
-      params.push(parseInt(category_id, 10));
-      query += ` AND si.category_id = $${params.length}`;
-    }
 
     if (vendor_id && vendor_id !== 'All') {
       params.push(parseInt(vendor_id, 10));
@@ -181,11 +115,28 @@ router.get('/', authenticateToken, async (req, res) => {
 
     if (search && search.trim()) {
       params.push(`%${search.trim().toLowerCase()}%`);
-      query += ` AND (LOWER(si.name) LIKE $${params.length} OR LOWER(si.item_code) LIKE $${params.length} OR LOWER(COALESCE(si.arabic_name, '')) LIKE $${params.length} OR LOWER(COALESCE(si.urdu_name, '')) LIKE $${params.length})`;
+      query += ` AND (LOWER(si.name) LIKE $${params.length} OR LOWER(si.item_code) LIKE $${params.length} OR LOWER(COALESCE(si.arabic_name, '')) LIKE $${params.length} OR LOWER(COALESCE(si.urdu_name, '')) LIKE $${params.length} OR LOWER(COALESCE(sc.name, '')) LIKE $${params.length})`;
     }
 
-    query += ' ORDER BY sc.sort_order ASC, si.name ASC';
-    const result = await pool.query(query, params);
+    // Per category: how many items match every other filter
+    const paging = pageOf(req.query);
+    const counts = paging
+      ? (await pool.query(`SELECT si.category_id, COUNT(*)::int AS n ${from} ${query} GROUP BY si.category_id`, params)).rows : [];
+
+    if (category_id && category_id !== 'All') {
+      params.push(parseInt(category_id, 10));
+      query += ` AND si.category_id = $${params.length}`;
+    }
+
+    const order = 'ORDER BY sc.sort_order ASC NULLS LAST, si.name ASC, si.id ASC';
+    if (paging) {
+      const page = await queryPage(pool, { select, from, where: query, order, params, paging });
+      return res.json({
+        ...page, all_count: counts.reduce((s, c) => s + c.n, 0),
+        category_counts: Object.fromEntries(counts.filter(c => c.category_id !== null).map(c => [c.category_id, c.n]))
+      });
+    }
+    const result = await pool.query(`${select} ${from} ${query} ${order}`, params);
     res.json(result.rows);
   } catch (err) {
     console.error('Error fetching store items:', err);
@@ -196,7 +147,7 @@ router.get('/', authenticateToken, async (req, res) => {
 // GET /api/store/items/next-code (Preview auto-generated code)
 router.get('/next-code', authenticateToken, async (req, res) => {
   try {
-    const nextCode = await generateItemCode();
+    const nextCode = await nextItemCode(pool);
     res.json({ nextCode });
   } catch (err) {
     res.status(500).json({ error: 'Failed to generate code' });
@@ -212,17 +163,17 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), a
     secondary_unit, unit_conversion_ratio, vendor_ids, reorder_quantity, notes
   } = req.body;
 
-  if (!name || !name.trim()) {
+  if (typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'Item name is required' });
   }
   if (!primary_unit) {
     return res.status(400).json({ error: 'Primary measurement unit is required' });
   }
-  // Vendor, minimum stock and cost price are optional; empty stays empty.
+  // Vendor, stock levels and cost price are optional; empty stays empty.
   const vendor = optionalVendor(req.body.default_vendor_id);
-  const minStock = optionalNumber(req.body.min_stock_level, 'Minimum stock');
+  const levels = parseLevels(req.body);
   const costPrice = optionalNumber(req.body.last_purchase_price, 'Cost price');
-  const invalid = vendor.error || minStock.error || costPrice.error;
+  const invalid = vendor.error || levels.error || costPrice.error;
   if (invalid) return res.status(400).json({ error: invalid });
   const branchList = parseBranchList(req.body.branches);
   if (branchList.error) return res.status(400).json({ error: branchList.error });
@@ -238,55 +189,20 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), a
       return res.status(400).json({ error: vendorError });
     }
 
-    const itemUnits = await parseItemUnits(client, req.body, primary_unit.trim());
-    if (itemUnits?.error) {
+    const units = checkItemUnits(await unitList(client), req.body, primary_unit.trim());
+    if (units?.error) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ error: itemUnits.error });
+      return res.status(400).json({ error: units.error });
     }
 
-    let finalCode = item_code?.trim();
-    if (!finalCode) {
-      finalCode = await generateItemCode(client);
-    }
-
-    // Check duplicate code
-    const codeCheck = await client.query('SELECT id FROM store_items WHERE LOWER(item_code) = LOWER($1)', [finalCode]);
-    if (codeCheck.rows.length > 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: `Item code '${finalCode}' is already in use.` });
-    }
-
-    const insertRes = await client.query(`
-      INSERT INTO store_items (
-        item_code, name, arabic_name, category_id, primary_unit,
-        secondary_unit, unit_conversion_ratio, default_vendor_id,
-        min_stock_level, reorder_quantity, last_purchase_price, notes, status,
-        urdu_name, branches, convert_purchases, pack_unit, pack_quantity, pack_size,
-        consumption_unit, consumption_factor, purchase_unit_none
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Active', $13, $14::jsonb,
-        $15, $16, $17, $18, $19, $20, $21)
-      RETURNING *
-    `, [
-      finalCode,
-      name.trim(),
-      arabic_name?.trim() || null,
-      category_id ? parseInt(category_id, 10) : null,
-      primary_unit.trim(),
-      itemUnits ? itemUnits.secondary : (secondary_unit?.trim() || null),
-      itemUnits ? itemUnits.ratio : (parseFloat(unit_conversion_ratio) || 1.0),
-      vendor.value,
-      minStock.value,
-      parseFloat(reorder_quantity) || 10.0,
-      costPrice.value,
-      notes || null,
-      cleanName(req.body.urdu_name),
-      JSON.stringify(branchList.branches),
-      itemUnits?.convert || false, itemUnits?.packUnit || null, itemUnits?.packQuantity || null,
-      itemUnits?.packSize || null, itemUnits?.useUnit || null, itemUnits?.useFactor || null,
-      itemUnits?.none || false
-    ]);
-
-    const newItem = insertRes.rows[0];
+    await lockItemCreation(client);
+    const [newItem] = await createItems(client, [{
+      item_code, name: name.trim(), arabic_name: cleanName(arabic_name), urdu_name: cleanName(req.body.urdu_name),
+      category_id: category_id ? parseInt(category_id, 10) : null, primary_unit: primary_unit.trim(),
+      secondary_unit: cleanName(secondary_unit), unit_conversion_ratio, units, levels, branches: branchList.branches,
+      status: req.body.status === 'Inactive' ? 'Inactive' : 'Active',
+      default_vendor_id: vendor.value, last_purchase_price: costPrice.value, reorder_quantity, notes
+    }]);
     await saveMenuItemLinks(client, newItem.id, menuItemIds);
 
     // Link multiple vendors if vendor_ids or default_vendor_id provided
@@ -300,26 +216,12 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), a
       );
     }
 
-    // Auto-initialize inventory rows (0 stock) in the active store locations of its branches
-    const storesRes = await client.query(
-      `SELECT id FROM store_locations WHERE is_active = true
-         AND (branch = ANY($1::text[]) OR branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3'))`,
-      [branchList.branches]
-    );
-    for (const store of storesRes.rows) {
-      await client.query(`
-        INSERT INTO store_inventory (store_id, item_id, current_stock, min_stock_level)
-        VALUES ($1, $2, 0, $3)
-        ON CONFLICT (store_id, item_id) DO NOTHING
-      `, [store.id, newItem.id, newItem.min_stock_level]);
-    }
-
     await client.query('COMMIT');
     res.status(201).json({ ...newItem, menu_item_ids: menuItemIds });
   } catch (err) {
     await client.query('ROLLBACK');
-    console.error('Error creating store item:', err);
-    res.status(500).json({ error: 'Failed to create store item: ' + err.message });
+    if (!err.status) console.error('Error creating store item:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to create store item: ' + err.message });
   } finally {
     client.release();
   }
@@ -344,46 +246,51 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
     branches = branchList.branches;
     branchJson = JSON.stringify(branches);
   }
-  // Vendor, minimum stock and cost price: not sent = unchanged, sent empty = cleared.
+  // Vendor, stock levels and cost price: not sent = unchanged, sent empty = cleared.
   const sendsVendor = req.body.default_vendor_id !== undefined;
-  const sendsMin = req.body.min_stock_level !== undefined;
   const sendsCost = req.body.last_purchase_price !== undefined;
   const vendor = optionalVendor(req.body.default_vendor_id);
-  const minStock = optionalNumber(req.body.min_stock_level, 'Minimum stock');
+  const levels = parseLevels(req.body);
   const costPrice = optionalNumber(req.body.last_purchase_price, 'Cost price');
-  const invalid = vendor.error || minStock.error || costPrice.error;
+  const invalid = vendor.error || levels.error || costPrice.error;
   if (invalid) return res.status(400).json({ error: invalid });
   const menuItemIds = cleanIdList(req.body.menu_item_ids);
   const sendsUrdu = Object.prototype.hasOwnProperty.call(req.body, 'urdu_name');
 
+  const client = await pool.connect();
   try {
+    await client.query('BEGIN');
+    const stop = async (status, error) => { await client.query('ROLLBACK'); return res.status(status).json({ error }); };
     if (vendor.value || branches) {
-      const cur = (await pool.query('SELECT default_vendor_id, branches FROM store_items WHERE id = $1', [id])).rows[0];
-      if (!cur) return res.status(404).json({ error: 'Store item not found' });
+      const cur = (await client.query('SELECT default_vendor_id, branches FROM store_items WHERE id = $1', [id])).rows[0];
+      if (!cur) return stop(404, 'Store item not found');
       const vid = sendsVendor ? vendor.value : cur.default_vendor_id;
       if (vid) {
-        const vendorError = await checkVendorForBranches(pool, vid, branches || cur.branches || []);
-        if (vendorError) return res.status(400).json({ error: vendorError });
+        const vendorError = await checkVendorForBranches(client, vid, branches || cur.branches || []);
+        if (vendorError) return stop(400, vendorError);
       }
     }
-    const current = (await pool.query('SELECT primary_unit FROM store_items WHERE id = $1', [id])).rows[0];
-    if (!current) return res.status(404).json({ error: 'Store item not found' });
+    const current = (await client.query('SELECT primary_unit FROM store_items WHERE id = $1', [id])).rows[0];
+    if (!current) return stop(404, 'Store item not found');
     // The stock unit of an item with stock movements cannot become another measure: every saved
     // quantity would change its meaning. A new spelling of the same unit (L → LTR) is fine.
     if (primary_unit && !sameMeaningUnit(primary_unit, current.primary_unit)) {
-      const used = await pool.query(`SELECT
+      const used = await client.query(`SELECT
         EXISTS (SELECT 1 FROM store_stock_history WHERE item_id = $1)
         OR EXISTS (SELECT 1 FROM store_inventory WHERE item_id = $1 AND current_stock <> 0) AS used`, [id]);
       if (used.rows[0].used) {
-        return res.status(400).json({
-          error: `The stock unit cannot change from ${current.primary_unit} to ${primary_unit}: this item already has stock records in ${current.primary_unit}. Use the purchase or consumption unit instead.`
-        });
+        return stop(400, `The stock unit cannot change from ${current.primary_unit} to ${primary_unit}: this item already has stock records in ${current.primary_unit}. Use the purchase or consumption unit instead.`);
       }
     }
-    const itemUnits = await parseItemUnits(pool, req.body, primary_unit || current.primary_unit);
-    if (itemUnits?.error) return res.status(400).json({ error: itemUnits.error });
+    const itemUnits = checkItemUnits(await unitList(client), req.body, primary_unit || current.primary_unit);
+    if (itemUnits?.error) return stop(400, itemUnits.error);
+    if (item_code !== undefined && item_code !== null) {
+      if (!String(item_code).trim()) return stop(400, 'Item code is required.');
+      const same = (await client.query('SELECT item_code FROM store_items WHERE LOWER(item_code) = $1 AND id <> $2', [codeKey(item_code), id])).rows[0];
+      if (same) return stop(400, `Item code '${same.item_code}' is already in use.`);
+    }
 
-    const updateRes = await pool.query(`
+    const updateRes = await client.query(`
       UPDATE store_items
       SET name = COALESCE($1, name),
           arabic_name = COALESCE($2, arabic_name),
@@ -404,6 +311,7 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
           purchase_unit_none = CASE WHEN $19 THEN $28 ELSE purchase_unit_none END,
           default_vendor_id = CASE WHEN $25 THEN $8::int ELSE default_vendor_id END,
           min_stock_level = CASE WHEN $26 THEN $9::numeric ELSE min_stock_level END,
+          max_stock_level = CASE WHEN $29 THEN $30::numeric ELSE max_stock_level END,
           reorder_quantity = COALESCE($10, reorder_quantity),
           last_purchase_price = CASE WHEN $27 THEN $11::numeric ELSE last_purchase_price END,
           notes = COALESCE($12, notes),
@@ -413,36 +321,34 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
           updated_at = NOW()
       WHERE id = $14 RETURNING *
     `, [
-      name, arabic_name, item_code, category_id ? parseInt(category_id, 10) : null,
+      name, arabic_name, item_code?.trim(), category_id ? parseInt(category_id, 10) : null,
       primary_unit, itemUnits?.convert ? itemUnits.secondary : secondary_unit,
       itemUnits?.convert ? itemUnits.ratio : unit_conversion_ratio,
       vendor.value,
-      minStock.value, reorder_quantity, costPrice.value, notes, status, id,
+      levels.item.min ?? null, reorder_quantity, costPrice.value, notes, status, id,
       branchJson, sendsUrdu, cleanName(req.body.urdu_name),
       itemUnits?.convert || false, !!itemUnits, itemUnits?.packUnit || null, itemUnits?.packQuantity || null,
       itemUnits?.packSize || null, itemUnits?.useUnit || null, itemUnits?.useFactor || null,
-      sendsVendor, sendsMin, sendsCost, itemUnits?.none || false
+      sendsVendor, levels.item.min !== undefined, sendsCost, itemUnits?.none || false,
+      levels.item.max !== undefined, levels.item.max ?? null
     ]);
 
     if (updateRes.rows.length === 0) {
-      return res.status(404).json({ error: 'Store item not found' });
+      return stop(404, 'Store item not found');
     }
 
-    if (menuItemIds) await saveMenuItemLinks(pool, id, menuItemIds);
+    if (menuItemIds) await saveMenuItemLinks(client, id, menuItemIds);
 
-    // Update min_stock_level on store_inventory
-    if (sendsMin) {
-      await pool.query('UPDATE store_inventory SET min_stock_level = $1 WHERE item_id = $2', [minStock.value, id]);
-    }
+    await updateLevels(client, id, levels);
 
     // Sync multiple vendors if vendor_ids provided
     if (Array.isArray(vendor_ids)) {
       const cleanIds = vendor_ids.map(v => parseInt(v, 10)).filter(v => !isNaN(v));
       if (vendor.value && !cleanIds.includes(vendor.value)) cleanIds.push(vendor.value);
       // Suppliers that stay keep their last price
-      await pool.query('DELETE FROM store_vendor_items WHERE item_id = $1 AND NOT (vendor_id = ANY($2::int[]))', [id, cleanIds]);
+      await client.query('DELETE FROM store_vendor_items WHERE item_id = $1 AND NOT (vendor_id = ANY($2::int[]))', [id, cleanIds]);
       for (const vid of cleanIds) {
-        await pool.query(
+        await client.query(
           `INSERT INTO store_vendor_items (vendor_id, item_id, last_quoted_price)
            VALUES ($1, $2, $3) ON CONFLICT (vendor_id, item_id) DO NOTHING`,
           [vid, id, costPrice.value]
@@ -450,10 +356,14 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
       }
     }
 
+    await client.query('COMMIT');
     res.json(updateRes.rows[0]);
   } catch (err) {
-    console.error('Error updating store item:', err);
-    res.status(500).json({ error: 'Failed to update store item' });
+    await client.query('ROLLBACK').catch(() => {});
+    if (!err.status) console.error('Error updating store item:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to update store item' });
+  } finally {
+    client.release();
   }
 });
 
@@ -484,77 +394,6 @@ router.delete('/:id', authenticateToken, isAdmin, async (req, res) => {
   } catch (err) {
     console.error('Error deleting store item:', err);
     res.status(500).json({ error: 'Failed to delete store item' });
-  }
-});
-
-// -------------------------------------------------------------
-// POST /api/store/items/bulk (Excel / Batch import)
-// -------------------------------------------------------------
-router.post('/bulk', authenticateToken, requireStoreRoles(['admin', 'developer']), async (req, res) => {
-  const { items } = req.body;
-  if (!items || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Valid items array required' });
-  }
-
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const created = [];
-
-    // Pre-load categories for name lookup
-    const catRes = await client.query('SELECT id, LOWER(name) as name_lower FROM store_categories');
-    const catMap = {};
-    catRes.rows.forEach(r => { catMap[r.name_lower] = r.id; });
-
-    for (const raw of items) {
-      if (!raw.name || !raw.name.trim()) continue;
-
-      let code = raw.item_code?.trim();
-      if (!code) {
-        code = await generateItemCode(client);
-      }
-
-      let categoryId = null;
-      if (raw.category_name) {
-        categoryId = catMap[raw.category_name.trim().toLowerCase()] || null;
-      }
-
-      const resInsert = await client.query(`
-        INSERT INTO store_items (
-          item_code, name, arabic_name, category_id, primary_unit,
-          secondary_unit, unit_conversion_ratio, min_stock_level, reorder_quantity,
-          last_purchase_price, notes, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Active')
-        ON CONFLICT (item_code) DO UPDATE
-        SET name = EXCLUDED.name,
-            min_stock_level = COALESCE(EXCLUDED.min_stock_level, store_items.min_stock_level),
-            updated_at = NOW()
-        RETURNING *
-      `, [
-        code,
-        raw.name.trim(),
-        raw.arabic_name?.trim() || null,
-        categoryId,
-        raw.primary_unit?.trim() || 'KG',
-        raw.secondary_unit?.trim() || null,
-        parseFloat(raw.unit_conversion_ratio) || 1.0,
-        optionalNumber(raw.min_stock_level).value ?? null,
-        parseFloat(raw.reorder_quantity) || 10.0,
-        optionalNumber(raw.last_purchase_price).value ?? null,
-        raw.notes || null
-      ]);
-
-      created.push(resInsert.rows[0]);
-    }
-
-    await client.query('COMMIT');
-    res.status(201).json({ success: true, count: created.length, items: created });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Error bulk importing store items:', err);
-    res.status(500).json({ error: 'Failed to bulk import store items: ' + err.message });
-  } finally {
-    client.release();
   }
 });
 

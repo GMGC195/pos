@@ -6,6 +6,7 @@
 //    short, so a typical shop stays inside the free tier.
 //  - otherwise: MyMemory public API (free, no key; limited to about 5,000 characters a day
 //    per server IP, 50,000 when MYMEMORY_EMAIL is set). Quality is lower for Urdu.
+// POST /api/store/translate/batch translates the missing names of an import.
 // Results are cached in memory, so the same name is never translated twice per server run.
 const express = require('express');
 const router = express.Router();
@@ -96,6 +97,37 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), a
     return res.status(502).json({ error: 'Automatic translation is unavailable right now; you can type the names manually.', details: errors, provider });
   }
   res.json({ translations, errors, provider });
+});
+
+// POST /api/store/translate/batch { items: [{ text, source, targets }] } (at most 50) →
+// { results: [{ ur?: '…', ar?: '…' }], failed, reason }. Names that could not be translated are left
+// out; after the first few failures (daily limit reached, no connection) the rest is not tried.
+const MAX_BATCH = 50;
+router.post('/batch', authenticateToken, requireStoreRoles(['admin', 'developer']), async (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (items.length === 0 || items.length > MAX_BATCH) return res.status(400).json({ error: `Send 1 to ${MAX_BATCH} names.` });
+  const results = items.map(() => ({}));
+  const jobs = items.flatMap((it, i) => {
+    const text = typeof it?.text === 'string' ? it.text.trim() : '';
+    if (!text || text.length > 200 || !LANGS.includes(it.source)) return [];
+    const wanted = Array.isArray(it.targets) ? it.targets : LANGS;
+    return LANGS.filter(t => t !== it.source && wanted.includes(t)).map(target => ({ i, text, source: it.source, target }));
+  });
+  let failed = 0;
+  let reason = '';
+  const work = async () => {
+    for (let job = jobs.shift(); job; job = jobs.shift()) {
+      if (failed >= 3) { failed += 1; continue; }
+      try {
+        results[job.i][job.target] = await translateOne(job.text, job.source, job.target);
+      } catch (err) {
+        failed += 1;
+        reason = err.name === 'AbortError' ? 'the translation service did not answer' : err.message;
+      }
+    }
+  };
+  await Promise.all([work(), work(), work(), work(), work()]);
+  res.json({ results, failed, reason });
 });
 
 module.exports = router;

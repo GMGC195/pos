@@ -145,4 +145,4 @@ router.delete('/attachments/:fileId', EDIT, find(FIND_FILE, 'fileId'), async (re
   }
 });
 
-module.exports = { router, attachmentsOf, removeFiles };
+module.exports = { router, attachmentsOf, removeFiles, fileType };

@@ -35,7 +35,8 @@ import useStockSync from './useStockSync';
 
 export default function StockHistory({ 
   selectedBranch: propBranch, 
-  user 
+  user,
+  stockState
 }) {
   const storeContext = useStore();
   const selectedBranch = propBranch || storeContext?.selectedBranch || 'All';
@@ -321,14 +322,14 @@ export default function StockHistory({
               <div className="store-header-info">
                 <h2 className="store-header-title">In Stock</h2>
                 <p className="store-header-desc">
-                  Every store item with its cost price. Tap an item for its stock and complete history.
+                  Every store item with its stock, purchase price and stock value. Tap an item for its complete history.
                 </p>
               </div>
             </div>
             <div className="store-header-actions">{viewToggle}</div>
           </div>
         </div>
-        <ItemStockList branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} />
+        <ItemStockList branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} defaultState={stockState} />
       </div>
     );
   }

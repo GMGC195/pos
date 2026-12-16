@@ -25,7 +25,9 @@ router.use(async (req, res, next) => {
 // Mount Sub-routers
 router.use('/dashboard', require('./dashboard'));
 router.use('/locations', require('./locations'));
+router.use('/items/import', require('./itemImport').router);
 router.use('/items', require('./items'));
+router.use('/ocr', require('./ocr'));
 router.use('/inventory', require('./inventory'));
 router.use('/entries', require('./stockEntries'));
 router.use('/receipts', require('./receipts'));

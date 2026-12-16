@@ -102,4 +102,17 @@ function convertLine({ purchaseQuantity, factor, total, unit, source }) {
   };
 }
 
-module.exports = { num, r2, r3, r4, stockMath, priceLine, sameUnit, fixedFactor, purchaseUnits, convertLine };
+// The purchase price confirmed for a delivery: { total_price | unit_price, price_source }, typed
+// for `quantity` stock units. Returns { unitPrice, totalPrice }, or null when it is missing, zero
+// or not a number.
+function confirmedPrice(raw, quantity) {
+  if (!raw) return null;
+  const source = raw.price_source === 'unit' ? 'unit' : 'total';
+  const typed = Number(source === 'unit' ? raw.unit_price : raw.total_price);
+  if (!(typed > 0) || typed >= 1e8) return null;
+  const p = priceLine({ quantity, total: raw.total_price, unit: raw.unit_price, source });
+  return p.unitPrice > 0 && p.totalPrice > 0 && p.totalPrice < 1e9 ? { unitPrice: p.unitPrice, totalPrice: p.totalPrice } : null;
+}
+
+module.exports = {
+  confirmedPrice, num, r2, r3, r4, stockMath, priceLine, sameUnit, fixedFactor, purchaseUnits, convertLine };

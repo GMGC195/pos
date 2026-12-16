@@ -71,9 +71,11 @@ if (!URL_) {
     const s = await ok('GET', `/entries/sheet-data?branch=Branch 1&entry_date=${date}&shift=${shift}`);
     return { ...s.items.find(i => i.item_id === itemId), entry: s.entry, breakdown: s.received_breakdown.find(b => b.item_id === itemId) };
   };
+  // What the price window sends for a delivery (ignored when nothing new was received)
+  const PRICE = { unit_price: 10, price_source: 'unit' };
   const count = (itemId, vals, { date = today, shift = 'Day', tok, ...extra } = {}) => api('POST', '/entries/save', {
     branch: 'Branch 1', entry_date: date, shift, action: 'DRAFT', partial: true, ...extra,
-    items: [{ item_id: itemId, unit: 'KG', ...vals }]
+    items: [{ item_id: itemId, unit: 'KG', receive_price: PRICE, ...vals }]
   }, tok);
   const counted = async (...args) => {
     const r = await count(...args);
@@ -109,7 +111,7 @@ if (!URL_) {
         old_data JSONB, new_data JSONB, performed_by TEXT, branch TEXT, month TEXT, created_at TIMESTAMPTZ);
     `);
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ limit: '10mb' })); // as in server.js
     app.use('/api/store', require('../routes/store'));
     await new Promise(r => { server = app.listen(0, r); });
     base = `http://127.0.0.1:${server.address().port}`;
@@ -458,7 +460,7 @@ if (!URL_) {
     await assertStock(id, 70);
   });
   // ---- Stock Add Entries: receipts of their own, with edit and delete
-  const addStock = (itemId, quantity, extra = {}, tok = ADMIN) => api('POST', '/receipts', { branch: 'Branch 1', item_id: itemId, quantity, ...extra }, tok);
+  const addStock = (itemId, quantity, extra = {}, tok = ADMIN) => api('POST', '/receipts', { branch: 'Branch 1', item_id: itemId, quantity, ...PRICE, ...extra }, tok);
   const added = async (...args) => {
     const r = await addStock(...args);
     assert.equal(r.status, 200, JSON.stringify(r.data));
@@ -663,7 +665,7 @@ if (!URL_) {
     for (const q of [0, -1, 'abc', '', undefined]) assert.equal((await addStock(id, q)).status, 400);
     await added(id, 5, { date: day(-3) });
     await added(id, 7, {}, STORE);
-    await ok('POST', '/receipts', { branch: 'Branch 2', item_id: id, quantity: 9 });
+    await ok('POST', '/receipts', { branch: 'Branch 2', item_id: id, quantity: 9, ...PRICE });
     const rows = (await ok('GET', '/receipts?branch=Branch 1', undefined, STORE)).rows.filter(r => r.item_id === id);
     assert.deepEqual(rows.map(r => [r.quantity, r.can_edit]), [[7, true], [5, false]]);
     assert.equal((await api('DELETE', `/receipts/${rows[1].id}`, undefined, STORE)).status, 403);
@@ -697,8 +699,6 @@ if (!URL_) {
     assert.equal((await ok('GET', `/inventory/transactions?to=${day(-1)}`)).rows.length, 0);
   });
 
-  const batch = (items, extra = {}, tok) => api('POST', '/receipts/batch', { branch: 'Branch 1', date: today, items, ...extra }, tok);
-
   test('70 previous + 30 received, 90 in hand: 10 consumed; a second delivery comes on top', async () => {
     const id = await newItem();
     await added(id, 70, { date: day(-1) });
@@ -711,7 +711,7 @@ if (!URL_) {
     const { monthly } = await assertStock(id, 90);
     assert.deepEqual([monthly.purchased, monthly.consumed], [100, 10]);
 
-    await ok('POST', '/receipts/batch', { branch: 'Branch 1', date: today, items: [{ item_id: id, quantity: 5, request_key: 'second' }] });
+    await added(id, 5);
     row = await sheet(id);
     assert.deepEqual([row.calculated_consumption, row.new_received, row.current_stock], [10, 5, 95]);
     await assertStock(id, 95);
@@ -719,24 +719,6 @@ if (!URL_) {
     await counted(id, { previous_stock: 70, received_stock: 35, saved_received: row.saved_received, in_hand_count: 85, ledger_seq: row.ledger_seq });
     assert.equal((await sheet(id)).calculated_consumption, 20);
     await assertStock(id, 85);
-  });
-
-  test('Received rows: all or nothing, never added twice, only where the role may', async () => {
-    const [a, b] = [await newItem(), await newItem()];
-    const rows = [{ item_id: a, quantity: 4, request_key: 'ka' }, { item_id: b, quantity: 6, request_key: 'kb' }];
-    const first = await Promise.all([batch(rows, {}, STORE), batch(rows, {}, STORE)]);
-    assert.deepEqual(first.map(r => r.status), [200, 200], JSON.stringify(first));
-    assert.equal(first[0].data.added + first[1].data.added, 2);
-    await assertStock(a, 4);
-    await assertStock(b, 6);
-    assert.equal((await batch([{ item_id: a, quantity: 1, request_key: 'kc' }, { item_id: 999999, quantity: 1, request_key: 'kd' }])).status, 404);
-    await assertStock(a, 4);
-    assert.equal((await batch([{ item_id: a, quantity: 0, request_key: 'ke' }])).status, 400);
-    assert.equal((await batch([{ item_id: a, quantity: 1 }])).status, 400);
-    assert.equal((await batch([{ item_id: a, quantity: 1, request_key: 'kf' }], { date: day(-2) }, STORE)).status, 403);
-    assert.equal((await batch([{ item_id: a, quantity: 1, request_key: 'kg' }], { branch: 'Branch 2' }, STORE)).status, 403);
-    assert.equal((await batch([{ item_id: a, quantity: 1, request_key: 'kh' }], {}, token('Management', 'All'))).status, 403);
-    await assertStock(a, 4);
   });
 
   test('A purchase sent twice is saved once', async () => {
@@ -827,7 +809,7 @@ if (!URL_) {
   };
   const typed = (C, row, values) => Object.entries(values).reduce((r, [k, v]) => C.editRow(r, k, String(v)), row);
   const saveRows = (C, rows, extra = {}, tok = STORE) => api('POST', '/entries/save', {
-    branch: 'Branch 1', entry_date: today, shift: 'Day', action: 'DRAFT', partial: true, items: rows.map(C.payloadOf), ...extra
+    branch: 'Branch 1', entry_date: today, shift: 'Day', action: 'DRAFT', partial: true, items: rows.map(r => ({ ...C.payloadOf(r), receive_price: PRICE })), ...extra
   }, tok);
   const moves = async (id) => Number((await pool.query('SELECT COUNT(*) FROM store_stock_history WHERE item_id = $1', [id])).rows[0].count);
 
@@ -951,7 +933,7 @@ if (!URL_) {
 
   test('A count in one branch leaves the other branches alone; submitting ends the draft', async () => {
     const id = await newItem();
-    for (const branch of ['Branch 1', 'Branch 2']) await ok('POST', '/receipts', { branch, item_id: id, quantity: 20, date: day(-1) });
+    for (const branch of ['Branch 1', 'Branch 2']) await ok('POST', '/receipts', { branch, item_id: id, quantity: 20, date: day(-1), ...PRICE });
     const { C, row } = await loadRows();
     const body = { branch: 'Branch 2', entry_date: today, shift: 'Day' };
     const B2 = token('Store Man', 'Branch 2');
@@ -983,5 +965,293 @@ if (!URL_) {
     const total = await ok('GET', `/inventory/${id}/ledger?store_id=${storeId}&period=total`);
     assert.deepEqual([total.from, total.summary.new_receiving, total.summary.previous_receiving], [null, 6, 40]);
     assert.equal((await api('GET', `/inventory/${id}/ledger?store_id=${storeId}&period=custom&from=2026-02-02&to=2026-01-01`)).status, 400);
+  });
+
+  // ---- Purchase prices of deliveries
+  const totalOf = { price_source: 'total' };
+  const history = async (itemId) => (await pool.query(
+    'SELECT movement_type, quantity_change::float AS q, unit_price::float AS u, total_value::float AS v, price_confirmed AS c FROM store_stock_history WHERE item_id = $1 ORDER BY id', [itemId])).rows
+    .map(r => [r.movement_type, r.q, r.u, r.v, r.c]);
+
+  test('A delivery typed in Stock Entry is only saved with its confirmed price', async () => {
+    const [a, b] = [await newItem(), await newItem()];
+    const line = (id, received, price) => ({ item_id: id, unit: 'KG', previous_stock: 0, received_stock: received, in_hand_count: received - 2, receive_price: price });
+    const save = (items, extra) => api('POST', '/entries/save', { branch: 'Branch 1', entry_date: today, shift: 'Day', action: 'DRAFT', partial: true, items, ...extra }, STORE);
+    const good = { ...totalOf, total_price: 100, unit_price: 3.3333, quantity: 30 };
+    for (const bad of [undefined, {}, { ...totalOf, total_price: 0 }, { ...totalOf, total_price: -5 }, { ...totalOf, total_price: 'abc' }, { ...totalOf, total_price: '' }, { unit_price: 0, price_source: 'unit' }]) {
+      const r = await save([line(a, 30, good), line(b, 10, bad)]);
+      assert.deepEqual([r.status, r.data.code], [400, 'PRICE_REQUIRED'], JSON.stringify(bad));
+    }
+    assert.deepEqual([await history(a), await history(b)], [[], []], 'nothing of the entry was saved');
+
+    assert.equal((await save([line(a, 30, good), line(b, 10, { unit_price: 2.5, price_source: 'unit', quantity: 10 })])).status, 200);
+    assert.deepEqual((await history(a))[0], ['MANUAL_RECEIPT', 30, 3.3333, 100, true]);
+    assert.deepEqual((await history(b))[0], ['MANUAL_RECEIPT', 10, 2.5, 25, true]);
+    assert.equal((await pool.query('SELECT 1 FROM store_purchase_items WHERE item_id = ANY($1)', [[a, b]])).rows.length, 0, 'no second purchase');
+    const row = await sheet(a);
+    assert.deepEqual([row.last_price, Number(row.unit_cost), row.breakdown.purchase_total], [3.3333, 3.3333, 100]);
+    assert.deepEqual((await receiptsOf(a)).map(r => [r.quantity, Number(r.unit_price), r.total_price]), [[30, 3.3333, 100]]);
+    await assertStock(a, 28);
+
+    // 20 more at another price; the first delivery keeps its own
+    const more = { ...line(a, 50, { ...totalOf, total_price: 80, quantity: 20 }), in_hand_count: 48, saved_received: 30 };
+    assert.equal((await save([{ ...more, receive_price: undefined }])).data.code, 'PRICE_REQUIRED');
+    assert.equal((await save([more])).status, 200);
+    const before = await history(a);
+    assert.deepEqual(before.filter(h => h[0] === 'MANUAL_RECEIPT'), [['MANUAL_RECEIPT', 30, 3.3333, 100, true], ['MANUAL_RECEIPT', 20, 4, 80, true]]);
+    assert.equal((await save([more])).status, 200, 'sent twice');
+    assert.deepEqual(await history(a), before);
+    assert.equal((await sheet(a)).last_price, 4);
+    assert.equal((await sheet(a)).breakdown.purchase_total, 180, 'each delivery at its own price');
+    assert.equal(Number((await ok('GET', '/items')).find(i => i.id === a).last_purchase_price), 4);
+  });
+
+  test('The price of a delivery can be corrected, and counts in the comparison', async () => {
+    const id = await newItem();
+    await added(id, 10, { date: day(-3), ...totalOf, total_price: 1000 });
+    await added(id, 10, { ...totalOf, total_price: 1100 });
+    const daily = async () => { const r = (await ok('GET', '/dashboard/price-changes?branch=Branch 1')).daily.find(x => x.item_id === id); return r && [r.previous_price, r.latest_price, r.difference, r.percent, r.status]; };
+    assert.deepEqual(await daily(), [100, 110, 10, 10, 'HIGH']);
+    const [newest] = (await receiptsOf(id)).filter(r => r.date === today);
+    const edit = (body) => api('PUT', `/receipts/${newest.id}`, { branch: 'Branch 1', quantity: 10, reason: 'wrong bill', ...body });
+    assert.equal((await edit({ total_price: 0 })).status, 400);
+    const res = await edit({ total_price: 900 });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(await daily(), [100, 90, -10, -10, 'LOW']);
+    await assertStock(id, 20);
+    assert.equal((await sheet(id)).last_price, 90);
+    assert.equal((await api('DELETE', `/receipts/${newest.id}`, { branch: 'Branch 1', reason: 'not ours' })).status, 200);
+    assert.equal(await daily(), undefined);
+    assert.equal((await sheet(id)).last_price, 100);
+    assert.equal((await history(id))[0][3], 1000, 'the first record is untouched');
+
+    // The same for a delivery typed in a count
+    const typedId = await newItem();
+    await counted(typedId, { previous_stock: 0, received_stock: 10, in_hand_count: 10, receive_price: { ...totalOf, total_price: 50 } });
+    const [rec] = await receiptsOf(typedId);
+    assert.equal((await api('PUT', `/receipts/${rec.id}`, { branch: 'Branch 1', quantity: 10, total_price: 70, reason: 'typo' })).status, 200);
+    assert.deepEqual((await receiptsOf(typedId)).map(r => [r.quantity, Number(r.unit_price), r.total_price]), [[10, 7, 70]]);
+    assert.equal((await sheet(typedId)).breakdown.purchase_total, 70);
+    await assertStock(typedId, 10);
+  });
+
+  test('Price differences: daily against the last delivery, weekly inside 7 days, per branch and per unit', async () => {
+    const make = async (prices) => {
+      const id = await newItem();
+      for (const [offset, unit, qty = 1] of prices) await buy(id, qty, { total_price: unit * qty }, day(offset));
+      return id;
+    };
+    const jump = await make([[-20, 100], [0, 150]]);
+    const up = await make([[-10, 70], [-5, 100], [-2, 130], [0, 120, 3]]);
+    const down = await make([[-4, 100], [-1, 90]]);
+    const equal = await make([[-3, 100], [0, 100, 7]]);
+    const twice = await make([[0, 10], [0, 12]]);
+    const single = await make([[0, 100]]);
+    const old = await make([[-30, 100], [-9, 140]]);
+    const two = await newItem();
+    for (const [branch, price] of [['Branch 1', 10], ['Branch 2', 25]]) await ok('POST', '/receipts', { branch, item_id: two, quantity: 1, unit_price: price, price_source: 'unit' });
+    const carton = (await ok('POST', '/items', { name: 'Carton price', primary_unit: 'KG', default_vendor_id: vendorId, convert_purchases: true, secondary_unit: 'CTN', unit_conversion_ratio: 10 })).id;
+    await buy(carton, 5, { total_price: 50 }, day(-1));
+    await ok('POST', '/purchases', { vendor_id: vendorId, branch: 'Branch 1', invoice_date: today, payment_status: 'Paid', items: [{ item_id: carton, purchase_unit: 'CTN', purchase_quantity: 2, total_price: 200 }] });
+
+    const data = await ok('GET', '/dashboard/price-changes?branch=Branch 1');
+    const of = (list, id) => { const r = list.find(x => x.item_id === id); return r ? [r.previous_price, r.latest_price, r.difference, r.status] : null; };
+    assert.deepEqual([of(data.daily, jump), of(data.weekly, jump)], [[100, 150, 50, 'HIGH'], [100, 150, 50, 'HIGH']]);
+    assert.deepEqual([of(data.daily, up), of(data.weekly, up)], [[130, 120, -10, 'LOW'], [100, 120, 20, 'HIGH']]);
+    assert.deepEqual([of(data.daily, down), of(data.weekly, down)], [null, [100, 90, -10, 'LOW']]);
+    assert.deepEqual(of(data.daily, equal), [100, 100, 0, 'EQUAL']);
+    assert.deepEqual(of(data.daily, twice), [10, 12, 2, 'HIGH']);
+    for (const id of [single, old, two]) assert.deepEqual([of(data.daily, id), of(data.weekly, id)], [null, null]);
+    assert.deepEqual(of(data.daily, carton), [10, 10, 0, 'EQUAL'], 'cartons are compared per KG');
+    const ranks = data.daily.map(r => ['HIGH', 'LOW', 'EQUAL'].indexOf(r.status));
+    assert.deepEqual(ranks, [...ranks].sort(), 'increases first');
+    const all = await ok('GET', '/dashboard/price-changes');
+    assert.equal(all.daily.some(r => r.item_id === two), false, 'branches are never compared with each other');
+    assert.equal((await api('GET', '/dashboard/price-changes', undefined, STORE)).status, 403);
+
+    // A copied price of an older delivery is not a price
+    await pool.query("INSERT INTO store_stock_history (store_id, item_id, movement_type, quantity_change, stock_before, stock_after, unit_price, total_value, business_date) SELECT store_id, item_id, 'STOCK_RECEIPT', 1, 1, 2, 999, 999, business_date FROM store_stock_history WHERE item_id = $1 LIMIT 1", [single]);
+    assert.equal(of((await ok('GET', '/dashboard/price-changes')).daily, single), null);
+
+    const dash = await ok('GET', '/dashboard/metrics?branch=Branch 1');
+    assert.equal(dash.metrics.low_stock_count, (await ok('GET', '/dashboard/stock-items?branch=Branch 1')).low_count);
+  });
+
+  test('In Stock: previous, received, consumed, in hand, price and value', async () => {
+    const id = await newItem();
+    await added(id, 70, { date: day(-1), ...totalOf, total_price: 350 });
+    await counted(id, { previous_stock: 0, received_stock: 70, in_hand_count: 70 }, { date: day(-1), shift: 'Night' });
+    await added(id, 30, { ...totalOf, total_price: 180 });
+    await countInHand(id, 90);
+    await ok('POST', '/receipts', { branch: 'Branch 2', item_id: id, quantity: 1, unit_price: 99, price_source: 'unit' });
+    const r = (await ok('GET', '/inventory?branch=Branch 1')).find(x => x.item_id === id);
+    assert.deepEqual([r.previous_stock, r.total_purchased, r.total_added, r.total_consumed, r.current_stock, r.purchase_price, r.stock_value].map(Number), [70, 0, 100, 10, 90, 6, 540]);
+    assert.equal(r.last_movement_date, today);
+  });
+
+  test('Items and vendors in pages of 20, with their filters', async () => {
+    const cats = await ok('GET', '/locations/categories');
+    for (let i = 0; i < 45; i += 1) {
+      await ok('POST', '/items', { name: `Paged ${String(i).padStart(2, '0')}`, primary_unit: 'KG', category_id: cats[i % 2].id, default_vendor_id: vendorId, ...(i < 5 ? { branches: ['Branch 2'] } : {}) });
+      if (i < 25) await ok('POST', '/vendors', { name: `Paged vendor ${String(i).padStart(2, '0')}`, ...(i < 3 ? { branches: ['Branch 2'] } : {}) });
+    }
+    const page = (url) => ok('GET', url);
+    const seen = [];
+    for (const p of [1, 2, 3]) {
+      const d = await page(`/items?search=paged&page=${p}&limit=20`);
+      assert.deepEqual([d.rows.length, d.total, d.page, d.pages], [p < 3 ? 20 : 5, 45, p, 3]);
+      seen.push(...d.rows.map(r => r.id));
+    }
+    assert.equal(new Set(seen).size, 45, 'every item once');
+    const list = await page('/items?search=paged');
+    assert.deepEqual(list.map(r => r.id), seen, 'the same order as the whole list');
+    const cat = await page(`/items?search=paged&page=1&limit=20&category_id=${cats[0].id}`);
+    assert.deepEqual([cat.total, cat.pages, cat.all_count, cat.category_counts[cats[0].id], cat.category_counts[cats[1].id]], [23, 2, 45, 23, 22]);
+    assert.equal((await page('/items?search=paged&page=1&branch=Branch 1')).total, 40);
+    assert.equal((await ok('GET', '/items?search=paged&page=1', undefined, STORE)).total, 40, 'only the own branch');
+    assert.deepEqual([(await page('/items?search=paged&page=99')).page, (await page('/items?search=nothing-like-it&page=1')).total], [3, 0]);
+
+    const v = await page('/vendors?search=paged vendor&page=2&limit=20');
+    assert.deepEqual([v.rows.length, v.total, v.page, v.pages, v.rows[0].name], [5, 25, 2, 2, 'Paged vendor 20']);
+    assert.equal((await page('/vendors?search=paged vendor&page=1&branch=Branch 1')).total, 22);
+    assert.ok(Array.isArray(await page('/vendors')));
+  });
+  test('Stock items: LOW, HIGH and NORMAL per branch, levels kept per branch', async () => {
+    const day1 = (b, r) => [r.branches[b].consumed, r.branches[b].available, r.branches[b].state];
+    const make = (name, extra) => ok('POST', '/items', { name, primary_unit: 'KG', default_vendor_id: vendorId, ...extra });
+    const a = await make('AA levels', { branch_levels: { 'Branch 1': { min: 10, max: 50 }, 'Branch 2': { min: 5, max: 20 } } });
+    for (const [branch, quantity] of [['Branch 1', 30], ['Branch 2', 25]]) {
+      await ok('POST', '/purchases', { vendor_id: vendorId, branch, invoice_date: today, items: [{ item_id: a.id, quantity, unit_price: 1, unit: 'KG' }] });
+    }
+    const get = async (q = '') => ok('GET', `/dashboard/stock-items${q}`);
+    const row = async (id, q) => (await get(q)).rows.find(r => r.item_id === id);
+    let r = await row(a.id);
+    assert.deepEqual([day1('Branch 1', r), day1('Branch 2', r), day1('Branch 3', r), r.state], [[0, 30, 'NORMAL'], [0, 25, 'HIGH'], [0, 0, 'NORMAL'], 'HIGH']);
+    const before = await get();
+    await counted(a.id, { previous_stock: 0, received_stock: 30, in_hand_count: 10 });
+    r = await row(a.id);
+    assert.deepEqual([day1('Branch 1', r), day1('Branch 2', r), r.state], [[20, 10, 'LOW'], [0, 25, 'HIGH'], 'LOW'], 'at the minimum is LOW; consumption of today');
+    assert.equal((await get()).low_count, before.low_count + 1);
+
+    const all = await get();
+    assert.deepEqual(all.branches, ['Branch 1', 'Branch 2', 'Branch 3']);
+    const ranks = all.rows.map(x => ['LOW', 'HIGH', 'NORMAL'].indexOf(x.state));
+    assert.deepEqual(ranks, [...ranks].sort(), 'LOW first, then HIGH');
+    const ten = await get('?limit=10');
+    assert.deepEqual([ten.rows.length, ten.total, ten.low_count], [10, all.total, all.low_count]);
+    assert.deepEqual((await get('?branch=Branch 2')).branches, ['Branch 2']);
+    assert.equal((await api('GET', '/dashboard/stock-items', undefined, STORE)).status, 403);
+
+    // One branch is edited, the others keep theirs; an empty level never alerts
+    await ok('PUT', `/items/${a.id}`, { branch_levels: { 'Branch 1': { min: 9, max: 50 } } });
+    r = await row(a.id);
+    assert.deepEqual([r.branches['Branch 1'].min, r.branches['Branch 1'].state, r.branches['Branch 2'].max, r.branches['Branch 3'].min], [9, 'NORMAL', 20, null]);
+    const saved = (await ok('GET', '/items?search=AA levels')).find(i => i.id === a.id);
+    assert.deepEqual(saved.branch_levels['Branch 2'], { min: 5, max: 20 });
+    for (const bad of [{ 'Branch 1': { min: 60, max: 50 } }, { 'Branch 1': { min: 60 } }, { 'Branch 2': { min: -1 } }]) {
+      assert.equal((await api('PUT', `/items/${a.id}`, { branch_levels: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.equal((await api('POST', '/items', { name: 'Bad levels', primary_unit: 'KG', min_stock_level: 5, max_stock_level: 4 })).status, 400);
+  });
+
+  test('Item import: preview saves nothing, errors are exact, saving is all or nothing', async () => {
+    const category = (await ok('GET', '/locations/categories'))[0].name;
+    const base1 = { category, primary_unit: 'KG' };
+    const size = async () => (await ok('GET', '/items')).length;
+    const before = await size();
+    const rows = [
+      { ...base1, name: 'Import Apple', min_stock: '2', max_stock: '9', branches: 'Branch 1, Branch 3' },
+      { ...base1, arabic_name: 'تفاح أخضر', item_code: 'IMP-1', status: 'disabled' },
+      { ...base1, name: 'Import Carton', secondary_unit: 'Carton', conversion_ratio: '12' },
+      { ...base1 },
+      { ...base1, name: 'import  apple' },
+      { ...base1, name: 'X1', category: 'No such', primary_unit: 'Zork', min_stock: '5', max_stock: '1', branches: 'Branch 9', status: 'maybe' },
+      { ...base1, name: 'X2', item_code: 'imp-1' }
+    ].map((r, i) => ({ row_no: i + 2, ...r }));
+    const p = await ok('POST', '/items/import/preview', { rows });
+    assert.deepEqual([p.total, p.valid, p.invalid], [7, 3, 4]);
+    assert.deepEqual(p.rows.map(r => r.errors.map(e => e.field)), [[], [], [], ['name'], ['name'], ['category', 'primary_unit', 'min_stock', 'branches', 'status'], ['item_code']]);
+    assert.ok(p.rows.every(r => r.errors.every(e => e.message && e.fix)));
+    assert.match(p.rows[0].generated_code, /^STR-\d+$/);
+    assert.notEqual(p.rows[0].generated_code, p.rows[2].generated_code);
+    const refused = await api('POST', '/items/import', { rows });
+    assert.equal(refused.status, 409);
+    assert.match(refused.data.error, /Row 5/);
+    assert.equal(await size(), before, 'nothing was saved');
+    assert.equal((await api('POST', '/items/import', { rows }, STORE)).status, 403);
+
+    const good = rows.slice(0, 3);
+    const twice = await Promise.all([api('POST', '/items/import', { rows: good }), api('POST', '/items/import', { rows: good })]);
+    assert.deepEqual(twice.map(t => t.status).sort(), [201, 409], 'sent twice, saved once');
+    const list = (await ok('GET', '/dashboard/stock-items')).rows;
+    const apple = list.find(r => r.name === 'Import Apple');
+    assert.deepEqual(Object.keys(apple.branches), ['Branch 1', 'Branch 3'], 'on the dashboard at once, only in its branches');
+    assert.deepEqual([apple.branches['Branch 1'].min, apple.branches['Branch 1'].max, apple.branches['Branch 1'].state], [2, 9, 'LOW']);
+    assert.equal(list.some(r => r.item_code === 'IMP-1'), false, 'a disabled item is not listed');
+
+    const many = Array.from({ length: 3000 }, (_, i) => ({ ...base1, row_no: i + 2, name: `Bulk ${i}` }));
+    assert.equal((await ok('POST', '/items/import', { rows: many })).count, 3000);
+    await pool.query("DELETE FROM store_inventory WHERE item_id IN (SELECT id FROM store_items WHERE name LIKE 'Bulk %')");
+    await pool.query("DELETE FROM store_items WHERE name LIKE 'Bulk %'");
+  });
+
+  test('Only the items of the supplier can be bought, unless an Admin allows more', async () => {
+    const other = (await ok('POST', '/vendors', { name: 'Second supplier' })).id;
+    const mine = await newItem();
+    const body = { vendor_id: other, branch: 'Branch 1', invoice_date: today, items: [{ item_id: mine, quantity: 1, unit_price: 1, unit: 'KG' }] };
+    for (const url of ['/purchases', '/purchases/draft']) {
+      const r = await api('POST', url, body, STORE);
+      assert.equal(r.status, 403);
+      assert.match(r.data.error, /not allowed for the selected vendor/);
+    }
+    await assertStock(mine, 0);
+    assert.equal((await api('POST', '/purchases', { ...body, vendor_id: vendorId }, STORE)).status, 201);
+    assert.equal((await api('POST', '/purchases', body)).status, 201, 'an Admin allows it by buying it');
+    assert.equal((await api('POST', '/purchases', body, STORE)).status, 201);
+  });
+
+  test('Scan: not set up, one page once, the monthly limit, a failed page is not counted', async () => {
+    const http = require('node:http');
+    let calls = 0;
+    let fail = false;
+    const google = http.createServer((req, res) => {
+      calls += 1;
+      req.resume().on('end', () => {
+        const key = req.headers['x-goog-api-key'];
+        res.writeHead(fail ? 500 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ responses: [{ fullTextAnnotation: { pages: [{ blocks: [{ paragraphs: [{ words: [{
+          confidence: 0.9, symbols: [{ text: key === 'k' ? 'A' : '?' }], boundingBox: { vertices: [{ x: 0, y: 0 }, { x: 9, y: 0 }, { x: 9, y: 9 }, { x: 0, y: 9 }] } }] }] }] }] } }] }));
+      });
+    });
+    await new Promise(r => { google.listen(0, r); });
+    const scan = async (n, tok = STORE) => {
+      const form = new FormData();
+      form.append('file', new Blob([Buffer.concat([Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), Buffer.alloc(30, n)])]), 'a.png');
+      const r = await fetch(`${base}/api/store/ocr/page`, { method: 'POST', headers: { Authorization: `Bearer ${tok}` }, body: form });
+      return { status: r.status, data: await r.json() };
+    };
+    const saved = process.env.GOOGLE_VISION_API_KEY;
+    try {
+      delete process.env.GOOGLE_VISION_API_KEY;
+      assert.equal((await scan(1)).status, 503);
+      Object.assign(process.env, { GOOGLE_VISION_API_KEY: 'k', STORE_OCR_URL: `http://127.0.0.1:${google.address().port}`, STORE_OCR_MONTHLY_PAGES: '2' });
+      assert.equal((await scan(1)).data.words[0].text, 'A');
+      assert.equal((await scan(1)).status, 200);
+      assert.equal(calls, 1, 'the same picture is paid once');
+      fail = true;
+      assert.equal((await scan(2)).status, 502);
+      fail = false;
+      assert.equal((await ok('GET', '/ocr')).used, 1);
+      assert.equal((await scan(2)).status, 200);
+      assert.equal((await scan(3)).status, 429);
+      assert.equal((await scan(4, token('Management'))).status, 403);
+      const { words } = (await scan(1)).data;
+      assert.equal((await api('POST', '/ocr/read', { kind: 'items', pages: [{ words }] }, STORE)).status, 403);
+      assert.equal((await ok('POST', '/ocr/read', { kind: 'items', pages: [{ words }] })).rows[0].name, 'A');
+    } finally {
+      google.close();
+      for (const k of ['STORE_OCR_URL', 'STORE_OCR_MONTHLY_PAGES', 'GOOGLE_VISION_API_KEY']) delete process.env[k];
+      if (saved) process.env.GOOGLE_VISION_API_KEY = saved;
+    }
   });
 }

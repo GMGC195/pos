@@ -2,8 +2,42 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
-const { requireStoreRoles } = require('../../middleware/storeAuth');
-const { PRIMARY_STORES_SQL } = require('./stockLedger');
+const { requireStoreRoles, getSaudiTodayAndYesterday } = require('../../middleware/storeAuth');
+const { PRIMARY_STORES_SQL, latestPricesSql } = require('./stockLedger');
+const { priceChanges } = require('./priceChanges');
+const { stockItems } = require('./stockLevels');
+
+const VIEW = requireStoreRoles(['admin', 'developer', 'management', 'management store']);
+
+// -------------------------------------------------------------
+// GET /api/store/dashboard/price-changes?branch= : { today, from, daily, weekly }
+// -------------------------------------------------------------
+router.get('/price-changes', authenticateToken, VIEW, async (req, res) => {
+  try {
+    const { branch } = req.query;
+    res.json(await priceChanges(pool, { branch: branch && branch !== 'All' ? branch : null, today: getSaudiTodayAndYesterday().today }));
+  } catch (err) {
+    console.error('Error comparing purchase prices:', err);
+    res.status(500).json({ error: 'Failed to compare the purchase prices' });
+  }
+});
+
+// -------------------------------------------------------------
+// GET /api/store/dashboard/stock-items?branch=&limit=10
+// Every item with today's consumption and the available stock of each branch, low stock first.
+// `limit` shortens the rows only; the counts are always of all items.
+// -------------------------------------------------------------
+router.get('/stock-items', authenticateToken, VIEW, async (req, res) => {
+  try {
+    const { branch, limit } = req.query;
+    const data = await stockItems(pool, { branch: branch && branch !== 'All' ? branch : null, day: getSaudiTodayAndYesterday().today });
+    const rows = parseInt(limit, 10);
+    res.json(rows > 0 ? { ...data, rows: data.rows.slice(0, rows) } : data);
+  } catch (err) {
+    console.error('Error listing the stock items:', err);
+    res.status(500).json({ error: 'Failed to load the stock items' });
+  }
+});
 
 // -------------------------------------------------------------
 // GET /api/store/dashboard/metrics
@@ -11,6 +45,7 @@ const { PRIMARY_STORES_SQL } = require('./stockLedger');
 router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer', 'management', 'management store']), async (req, res) => {
   try {
     const { store_id, branch } = req.query;
+    const { today } = getSaudiTodayAndYesterday(); // the database may run in another time zone
 
     const branchFilter = branch && branch !== 'All' ? branch : null;
     const storeFilter = store_id && store_id !== 'All' ? parseInt(store_id, 10) : null;
@@ -32,24 +67,28 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
     const itemsCountRes = await pool.query("SELECT COUNT(*) FROM store_items WHERE status = 'Active'");
     const totalItems = parseInt(itemsCountRes.rows[0].count, 10);
 
+    // The items In Stock lists: active, and assigned to the branch
+    const LISTED = "si.status = 'Active' AND (sl.branch NOT IN ('Branch 1', 'Branch 2', 'Branch 3') OR si.branches ? sl.branch)";
+
     // 2. Current Inventory Valuation & Low Stock Count
     const invMetricsRes = await pool.query(`
       SELECT 
         COUNT(*) as total_inventory_records,
-        COALESCE(SUM(inv.current_stock * si.last_purchase_price), 0) as total_stock_value,
+        COALESCE(SUM(GREATEST(inv.current_stock, 0) * COALESCE(pr.unit_price, si.last_purchase_price, 0)), 0) as total_stock_value,
         COALESCE(SUM(CASE WHEN inv.current_stock <= inv.min_stock_level THEN 1 ELSE 0 END), 0) as low_stock_count
       FROM store_inventory inv
       JOIN store_items si ON inv.item_id = si.id
       ${storeJoin}
-      WHERE ${storeWhere} AND si.status = 'Active'
+      LEFT JOIN (${latestPricesSql()}) pr ON pr.store_id = inv.store_id AND pr.item_id = inv.item_id
+      WHERE ${storeWhere} AND ${LISTED}
     `, params);
 
     const totalStockValue = parseFloat(invMetricsRes.rows[0]?.total_stock_value) || 0;
     const lowStockCount = parseInt(invMetricsRes.rows[0]?.low_stock_count) || 0;
 
     // 3. Today's Purchases
-    let purWhere = "p.invoice_date = CURRENT_DATE AND p.status = 'Received'";
-    const purParams = [];
+    let purWhere = "p.invoice_date = $1::date AND p.status = 'Received'";
+    const purParams = [today];
     if (storeFilter) {
       purParams.push(storeFilter);
       purWhere += ` AND p.store_id = $${purParams.length}`;
@@ -69,9 +108,10 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
     const todayPurchasesCount = parseInt(todayPurRes.rows[0]?.count) || 0;
     const todayPurchasesValue = parseFloat(todayPurRes.rows[0]?.total_value) || 0;
 
-    // 4. Today's Shift Submissions & Consumption
-    let entryWhere = "e.entry_date = CURRENT_DATE AND e.status = 'Submitted'";
-    const entryParams = [];
+    // 4. Today's Shift Submissions & Consumption. A saved count already moved the stock, so its
+    // consumption counts before the shift is submitted, as in the Stock Items table.
+    let entryWhere = 'e.entry_date = $1::date';
+    const entryParams = [today];
     if (storeFilter) {
       entryParams.push(storeFilter);
       entryWhere += ` AND e.store_id = $${entryParams.length}`;
@@ -82,8 +122,10 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
 
     const todayEntryRes = await pool.query(`
       SELECT 
-        COUNT(*) as count,
-        COALESCE(SUM(e.total_consumption_value), 0) as total_consumption
+        COUNT(*) FILTER (WHERE e.status = 'Submitted') as count,
+        COALESCE(SUM((
+          SELECT SUM(sei.total_cost) FROM store_stock_entry_items sei WHERE sei.entry_id = e.id AND sei.stock_applied
+        )), 0) as total_consumption
       FROM store_stock_entries e
       WHERE ${entryWhere}
     `, entryParams);
@@ -117,6 +159,7 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
         sh.*,
         si.name as item_name,
         si.item_code,
+        si.primary_unit as unit,
         sl.branch as branch
       FROM store_stock_history sh
       JOIN store_items si ON sh.item_id = si.id
@@ -140,6 +183,7 @@ router.get('/metrics', authenticateToken, requireStoreRoles(['admin', 'developer
     const recentPurchasesRes = await pool.query(`
       SELECT 
         p.*,
+        to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_day,
         COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         sl.branch as branch
       FROM store_purchases p

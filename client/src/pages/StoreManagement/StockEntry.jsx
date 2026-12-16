@@ -6,6 +6,7 @@ import { getSaudiTodayDate } from '../../utils/timezone';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
 import { useStore } from '../../contexts/StoreContext';
 import CountRow from './CountRow';
+import PriceConfirmDialog from './PriceConfirmDialog';
 import RowMenu from './RowMenu';
 import StockAddEntries, { AddStockModal } from './StockAddEntries';
 import { ReopenShiftDialog, SubmitShiftDialog } from './StockEntryDialogs';
@@ -16,7 +17,7 @@ import useStockPeriod from './useStockPeriod';
 import useStockSync from './useStockSync';
 import { dateText } from './stockPeriodText';
 import {
-  FIELDS, categoryOf, categoryProgress, editRow, inVendor, isDone, isFilled, nextPending, payloadOf, problemOf, resetRow, restoreRow, snapshotOf, toRow
+  FIELDS, addedOf, categoryOf, categoryProgress, editRow, inVendor, isDone, isFilled, nextPending, payloadOf, problemOf, resetRow, restoreRow, snapshotOf, toRow
 } from './countRows';
 import { fmtQty, num, r3 } from './stockMath';
 
@@ -71,6 +72,7 @@ export default function StockEntry({ selectedBranch, user }) {
   const [savingScope, setSavingScope] = useState(null);
   const [view, setView] = useState('count'); // 'count' | 'entries'
   const [dialog, setDialog] = useState(null); // 'submit' | 'reopen' | 'newItem' | 'addStock'
+  const [pricing, setPricing] = useState(null); // the price window: { items, cancel, confirm }
   const [entriesKey, setEntriesKey] = useState(0);
   const loadIdRef = useRef(0);
   const firstLoadRef = useRef(true);
@@ -252,11 +254,40 @@ export default function StockEntry({ selectedBranch, user }) {
   };
 
   // Save rows; a row that did not change is never sent again. Returns false when nothing was saved.
+  // Received items first get their purchase prices in one window: only "Confirm & Save" there
+  // saves anything, and the window stays open when saving fails.
   const saveRows = async (list, scope, action = 'DRAFT') => {
-    if (isLocked || stateRef.current.savingScope) return false;
+    if (isLocked || pricing || stateRef.current.savingScope) return false;
+    const received = list.filter(r => addedOf(r) > 0);
+    if (received.length === 0) return sendRows(list, new Map(), scope, action);
+    return new Promise(resolve => {
+      setPricing({
+        items: received.map(r => ({ item_id: r.item_id, item_name: r.item_name, unit: r.unit, quantity: addedOf(r), last_price: r.last_price })),
+        cancel: () => { setPricing(null); resolve(false); },
+        confirm: async (lines) => {
+          if (!await sendRows(list, new Map(lines.map(l => [l.item_id, l])), scope, action)) return;
+          setPricing(null);
+          resolve(true);
+        }
+      });
+    });
+  };
+  const sendRows = async (typed, prices, scope, action) => {
     const submitting = action === 'SUBMIT';
+    // The received quantity may have been corrected in the price window
+    const list = typed.map(r => {
+      const price = prices.get(r.item_id);
+      return price && price.quantity !== addedOf(r) ? { ...r, receive: String(r3(num(r.orig.receive) + price.quantity)) } : r;
+    });
     const payload = {
-      branch: selectedBranch, entry_date: entryDate, shift, action, partial: !submitting, items: list.map(payloadOf)
+      branch: selectedBranch, entry_date: entryDate, shift, action, partial: !submitting,
+      items: list.map(r => {
+        const price = prices.get(r.item_id);
+        return price ? {
+          ...payloadOf(r),
+          receive_price: { quantity: price.quantity, total_price: price.total_price, unit_price: price.unit_price, price_source: price.price_source }
+        } : payloadOf(r);
+      })
     };
     setSavingScope(scope);
     try {
@@ -271,12 +302,13 @@ export default function StockEntry({ selectedBranch, user }) {
         res = await axios.post('/api/store/entries/save', { ...payload, accept_surplus: true });
       }
       // A row typed into while it was being saved stays unsaved
+      const before = new Map(typed.map(r => [r.item_id, r]));
       const sent = new Map(list.map(r => [r.item_id, r]));
       setRows(prev => prev.map(r => {
-        const s = sent.get(r.item_id);
+        const s = before.get(r.item_id);
         if (!s || FIELDS.some(f => s[f.key] !== r[f.key])) return r;
-        const values = { previous: r.previous, receive: r.receive, in_hand: r.in_hand };
-        return { ...r, orig: values, is_saved: true, stock_applied: true, edited: false, included_new: false, saved_received: r3(Math.min(num(r.previous), r.recorded) + num(r.receive)) };
+        const values = { previous: r.previous, receive: sent.get(r.item_id).receive, in_hand: r.in_hand };
+        return { ...r, ...values, orig: values, is_saved: true, stock_applied: true, edited: false, included_new: false, saved_received: r3(Math.min(num(r.previous), r.recorded) + num(values.receive)) };
       }));
       toast.success(res.data.message);
       await loadSheet({ keepEdits: true });
@@ -522,12 +554,13 @@ export default function StockEntry({ selectedBranch, user }) {
         </div>
       )}
 
-      {dialog === 'submit' && (
+      {dialog === 'submit' && !pricing && (
         <SubmitShiftDialog
           rows={rows} progress={categoryProgress(rows)} branchName={sheet?.store?.name || selectedBranch} shift={shift} date={dateText(entryDate)}
           busy={busy} onClose={() => setDialog(null)} onSubmit={submit}
         />
       )}
+      {pricing && <PriceConfirmDialog items={pricing.items} busy={busy} onCancel={pricing.cancel} onConfirm={pricing.confirm} />}
       {dialog === 'reopen' && <ReopenShiftDialog busy={busy} onClose={() => setDialog(null)} onReopen={reopen} />}
       {dialog === 'addStock' && (
         <AddStockModal

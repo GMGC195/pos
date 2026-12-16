@@ -55,6 +55,11 @@ export default defineConfig({
             return 'vendor-xlsx'
           }
 
+          // PDF reader: only loaded when a PDF is scanned
+          if (id.includes('node_modules/pdfjs-dist')) {
+            return 'vendor-pdf'
+          }
+
           // Everything else in node_modules goes into a single vendor chunk
           if (id.includes('node_modules/')) {
             return 'vendor-misc'

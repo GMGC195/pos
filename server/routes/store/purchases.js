@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
-const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId } = require('../../middleware/storeAuth');
+const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId, isFullAccessRole, getRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
 const { num, r2, r4, priceLine, sameUnit, purchaseUnits, convertLine } = require('./stockMath');
 const { lockItems, receivePurchase } = require('./stockLedger');
@@ -47,6 +47,19 @@ async function purchaseLines(db, items) {
     const unit = bought.purchase_unit ? item.primary_unit : (it.unit || item?.primary_unit || 'KG');
     return { ...it, item_id: parseInt(it.item_id, 10), ...p, ...bought, unit, taxRate, tax, lineTotal: r2(p.totalPrice + tax) };
   });
+}
+
+// Only Admin / Developer may buy an item that is not in the supplier's item list (the purchase then
+// adds it to the list). For everyone else the purchase is refused.
+async function checkVendorItems(db, req, vendorId, lines) {
+  if (isFullAccessRole(getRole(req))) return;
+  const other = (await db.query(`
+    SELECT si.name FROM store_items si
+    WHERE si.id = ANY($1::int[]) AND si.default_vendor_id IS DISTINCT FROM $2::int
+      AND NOT EXISTS (SELECT 1 FROM store_vendor_items vi WHERE vi.item_id = si.id AND vi.vendor_id = $2::int)
+    ORDER BY si.name`, [lines.map(l => l.item_id), vendorId])).rows;
+  if (other.length === 0) return;
+  throw Object.assign(new Error(`${other.map(o => o.name).join(', ')}: this item is not allowed for the selected vendor. Remove it, or ask an Admin to allow it.`), { status: 403 });
 }
 
 // Save the lines of a received purchase and add them to the stock (in the caller's transaction).
@@ -302,6 +315,7 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
     await client.query('BEGIN');
 
     const lines = await purchaseLines(client, Array.isArray(items) ? items.filter(it => it.item_id && boughtQuantity(it) > 0) : []);
+    await checkVendorItems(client, req, vendor_id, lines);
     const subtotal = r2(lines.reduce((s, l) => s + l.totalPrice, 0));
 
     const userName = req.user?.username || req.user?.name || 'Store Staff';
@@ -528,6 +542,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
 
     // 2. Calculate totals
     const lines = await purchaseLines(client, items);
+    await checkVendorItems(client, req, vendor_id, lines);
     const subtotal = r2(lines.reduce((s, l) => s + l.totalPrice, 0));
     const totalTax = r2(lines.reduce((s, l) => s + l.tax, 0));
     const totalAmount = r2(subtotal + totalTax);
@@ -661,6 +676,7 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
     }
 
     const lines = await purchaseLines(client, activeItems);
+    await checkVendorItems(client, req, finalVendorId, lines);
     const totalAmount = r2(lines.reduce((s, l) => s + l.lineTotal, 0));
     const purchaseNum = await generatePurchaseNumber(client);
     const userName = req.user?.username || req.user?.name || 'Store Staff';

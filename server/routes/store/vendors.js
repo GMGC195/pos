@@ -4,6 +4,7 @@ const pool = require('../../db');
 const { authenticateToken, isAdmin } = require('../../middleware/auth');
 const { requireStoreRoles, parseBranchList, branchListCondition, getUserAllowedBranches } = require('../../middleware/storeAuth');
 const { PRIMARY_STORES_SQL } = require('./stockLedger');
+const { pageOf, queryPage } = require('./paging');
 
 // A supplier is used only in the branches it is assigned to (default: all three).
 async function vendorVisibleToUser(vendorId, user) {
@@ -19,14 +20,13 @@ async function vendorVisibleToUser(vendorId, user) {
 router.get('/', authenticateToken, async (req, res) => {
   try {
     const { status, search, branch } = req.query;
-    let query = `
+    const select = `
       SELECT 
         v.*,
         (SELECT COUNT(*) FROM store_purchases WHERE vendor_id = v.id) as total_purchases_count,
-        (SELECT COALESCE(SUM(total_amount), 0) FROM store_purchases WHERE vendor_id = v.id) as total_purchases_value
-      FROM store_vendors v
-      WHERE 1=1
-    `;
+        (SELECT COALESCE(SUM(total_amount), 0) FROM store_purchases WHERE vendor_id = v.id) as total_purchases_value`;
+    const from = 'FROM store_vendors v';
+    let query = 'WHERE 1=1';
     const params = [];
     // Only suppliers assigned to the user's branches (and to ?branch= when given)
     query += branchListCondition('v.branches', req.user, branch, params);
@@ -41,8 +41,10 @@ router.get('/', authenticateToken, async (req, res) => {
       query += ` AND (LOWER(v.name) LIKE $${params.length} OR LOWER(COALESCE(v.contact_person, '')) LIKE $${params.length} OR LOWER(COALESCE(v.phone, '')) LIKE $${params.length})`;
     }
 
-    query += ' ORDER BY v.name ASC';
-    const result = await pool.query(query, params);
+    const order = 'ORDER BY v.name ASC, v.id ASC';
+    const paging = pageOf(req.query);
+    if (paging) return res.json(await queryPage(pool, { select, from, where: query, order, params, paging }));
+    const result = await pool.query(`${select} ${from} ${query} ${order}`, params);
     res.json(result.rows);
   } catch (err) {
     console.error('Error fetching vendors:', err);

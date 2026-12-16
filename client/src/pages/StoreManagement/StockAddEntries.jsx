@@ -6,7 +6,8 @@ import { BRAND_CURRENCY } from '../../branding';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import RowMenu from './RowMenu';
 import { dateText, dateTimeText } from './stockPeriodText';
-import { fmtMoney, fmtQty, num, r2, r3 } from './stockMath';
+import PriceStatus, { priceStatus } from './PriceStatus';
+import { editPriceLine, fmtMoney, fmtQty, num, r2, r3 } from './stockMath';
 
 const SOURCE_LABEL = { PURCHASE: 'Purchase', STOCK_ADD: 'Stock added', STOCK_ENTRY: 'Typed in a stock count' };
 
@@ -33,21 +34,24 @@ function Dialog({ title, onClose, onSubmit, saving, action, danger, children }) 
 // Record a new delivery. It is saved as a stock transaction at once; no count is needed.
 export function AddStockModal({ branch, items, canBackdate, onClose, onSaved }) {
   const today = getSaudiTodayDate();
-  const [form, setForm] = useState({ item_id: '', quantity: '', date: today, note: '' });
+  const [form, setForm] = useState({ item_id: '', quantity: '', total_price: '', unit_price: '', price_source: 'total', date: today, note: '' });
   const [saving, setSaving] = useState(false);
   const set = (field) => (e) => setForm(f => ({ ...f, [field]: e.target.value }));
+  // Total and price per unit fill each other in
+  const setPrice = (field) => (e) => { const { value } = e.target; setForm(f => editPriceLine(f, field, value)); };
   const item = items.find(it => String(it.item_id) === String(form.item_id));
   const yesterday = new Date(new Date(`${today}T00:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
 
   const save = async (another) => {
     if (!item) { toast.error('Choose an item'); return; }
     if (!(num(form.quantity) > 0)) { toast.error('Enter a quantity above 0'); return; }
+    if (!(num(form.total_price) > 0) || !(num(form.unit_price) > 0)) { toast.error('Enter the purchase price (above 0)'); return; }
     setSaving(true);
     try {
       const res = await axios.post('/api/store/receipts', { branch, ...form });
       toast.success(res.data.message);
       onSaved();
-      if (another) setForm(f => ({ ...f, item_id: '', quantity: '', note: '' }));
+      if (another) setForm(f => ({ ...f, item_id: '', quantity: '', total_price: '', unit_price: '', price_source: 'total', note: '' }));
       else onClose();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to add stock');
@@ -68,11 +72,20 @@ export function AddStockModal({ branch, items, canBackdate, onClose, onSaved }) 
         </label>
         <label>
           <span>Quantity received{item ? ` (${item.unit})` : ''}</span>
-          <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={form.quantity} onChange={set('quantity')} placeholder="0" />
+          <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={form.quantity} onChange={setPrice('quantity')} placeholder="0" />
         </label>
         <label>
           <span>Date received</span>
           <input className="store-form-input" type="date" value={form.date} max={today} min={canBackdate ? undefined : yesterday} onChange={set('date')} />
+        </label>
+        <label>
+          <span>Total price ({BRAND_CURRENCY.trim()})</span>
+          <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={form.total_price} onChange={setPrice('total_price')} placeholder="0.00" />
+        </label>
+        <label>
+          <span>Price per {item?.unit || 'unit'} ({BRAND_CURRENCY.trim()})</span>
+          <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={form.unit_price} onChange={setPrice('unit_price')} placeholder="0.00" />
+          {num(item?.last_price) > 0 && <small>Last: {fmtMoney(item.last_price, 4)} <PriceStatus status={priceStatus(item.last_price, form.unit_price)} /></small>}
         </label>
         <label className="is-wide">
           <span>Note (optional)</span>
@@ -96,7 +109,8 @@ function EditReceiptModal({ row, onClose, onSaved }) {
   const unit = inCartons ? row.purchase_unit : row.unit;
   const before = inCartons ? num(row.purchase_quantity) : num(row.quantity);
   const [quantity, setQuantity] = useState(String(before));
-  const [total, setTotal] = useState(isPurchase ? String(num(row.total_price)) : '');
+  const hasPrice = row.total_price !== null && num(row.total_price) > 0; // older deliveries have none
+  const [total, setTotal] = useState(isPurchase || hasPrice ? String(num(row.total_price)) : '');
   const [totalTyped, setTotalTyped] = useState(false);
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -104,7 +118,7 @@ function EditReceiptModal({ row, onClose, onSaved }) {
   // The price per unit stays the same until a total is typed
   const changeQuantity = (v) => {
     setQuantity(v);
-    if (isPurchase && !totalTyped && before > 0) setTotal(String(r2(num(v) * num(row.total_price) / before)));
+    if ((isPurchase || hasPrice) && !totalTyped && before > 0) setTotal(String(r2(num(v) * num(row.total_price) / before)));
   };
   const save = async () => {
     if (!(num(quantity) > 0)) { toast.error('Enter a quantity above 0. To remove the entry, delete it.'); return; }
@@ -112,7 +126,7 @@ function EditReceiptModal({ row, onClose, onSaved }) {
     try {
       const res = await axios.put(`/api/store/receipts/${row.id}`, {
         [inCartons ? 'purchase_quantity' : 'quantity']: quantity, expected_quantity: row.quantity, reason,
-        ...(isPurchase ? { total_price: total } : {})
+        ...(isPurchase || total !== '' ? { total_price: total } : {})
       });
       toast.success(res.data.message);
       onSaved();
@@ -132,13 +146,11 @@ function EditReceiptModal({ row, onClose, onSaved }) {
           <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={quantity} onChange={e => changeQuantity(e.target.value)} autoFocus />
           {inCartons && <small>= {fmtQty(num(quantity) * num(row.purchase_factor))} {row.unit}</small>}
         </label>
-        {isPurchase && (
-          <label>
-            <span>Total price ({BRAND_CURRENCY.trim()})</span>
-            <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={total} onChange={e => { setTotal(e.target.value); setTotalTyped(true); }} />
-            <small>{num(quantity) > 0 ? `${fmtMoney(num(total) / num(quantity), 4)} per ${unit}` : ''}</small>
-          </label>
-        )}
+        <label>
+          <span>Total price ({BRAND_CURRENCY.trim()})</span>
+          <input className="store-form-input" type="number" inputMode="decimal" step="any" min="0" value={total} onChange={e => { setTotal(e.target.value); setTotalTyped(true); }} />
+          <small>{num(quantity) > 0 && total !== '' ? `${fmtMoney(num(total) / num(quantity), 4)} per ${unit}` : ''}{!isPurchase && !hasPrice && total === '' ? 'No price was recorded' : ''}</small>
+        </label>
         <label className="is-wide">
           <span>Reason (optional)</span>
           <input className="store-form-input" type="text" maxLength={300} value={reason} onChange={e => setReason(e.target.value)} />

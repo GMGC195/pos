@@ -51,17 +51,17 @@ export default function StoreManagement({ user: propUser }) {
   const activeView = STORE_VIEWS.find(v => v.id === viewAs) || STORE_VIEWS[0];
 
   // Exact requested 10-tab navigation order:
-  // 1. Dashboard, 2. Purchases, 3. Stock Entry, 4. In Stock, 5. Suppliers,
-  // 6. Store Items, 7. Requisitions, 8. Consumption, 9. Price Trends, 10. Store Settings
+  // 1. Dashboard, 2. Purchases, 3. Stock Entry, 4. In Stock, 5. Consumption, 6. Suppliers,
+  // 7. Store Items, 8. Requisitions, 9. Price Trends, 10. Store Settings
   const allTabs = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'purchases', label: 'Purchases', icon: ShoppingBag },
     { id: 'entry', label: 'Stock Entry', icon: ClipboardCheck },
     { id: 'history', label: 'In Stock', icon: Boxes },
+    { id: 'reports', label: 'Consumption', icon: BarChart3 },
     { id: 'vendors', label: 'Suppliers', icon: Truck },
     { id: 'items', label: 'Store Items', icon: Package },
     { id: 'requests', label: 'Requisitions', icon: GitPullRequest },
-    { id: 'reports', label: 'Consumption', icon: BarChart3 },
     { id: 'price-comparison', label: 'Price Trends', icon: TrendingUp },
     { id: 'settings', label: 'Store Settings', icon: Settings }
   ];
@@ -114,6 +114,10 @@ export default function StoreManagement({ user: propUser }) {
     if (userRole === 'store man' || userRole === 'data entry') return 'purchases';
     return 'dashboard';
   });
+
+  // Opened from the Dashboard with a filter, e.g. In Stock with { state: 'reorder' }
+  const [tabOptions, setTabOptions] = useState({});
+  const openTab = (id, options = {}) => { setTabOptions(options); setActiveTab(id); };
 
   React.useEffect(() => {
     if (tabs.length > 0 && !tabs.some(t => t.id === activeTab)) {
@@ -178,7 +182,7 @@ export default function StoreManagement({ user: propUser }) {
             return (
               <button
                 key={tab.id}
-                onClick={() => tab.id !== activeTab && requestLeave(() => setActiveTab(tab.id))}
+                onClick={() => tab.id !== activeTab && requestLeave(() => openTab(tab.id))}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -271,7 +275,8 @@ export default function StoreManagement({ user: propUser }) {
             key={`dashboard-${selectedBranch}-${dataRefreshKey}`}
             selectedBranch={selectedBranch}
             user={user}
-            onNavigateTab={setActiveTab}
+            onNavigateTab={openTab}
+            canOpen={id => tabs.some(t => t.id === id)}
             onRefresh={handleRefresh}
           />
         )}
@@ -288,6 +293,7 @@ export default function StoreManagement({ user: propUser }) {
           <StockHistory
             key={`history-${selectedBranch}-${dataRefreshKey}`}
             selectedBranch={selectedBranch}
+            stockState={tabOptions.state}
             user={user}
           />
         )}
@@ -357,7 +363,7 @@ export default function StoreManagement({ user: propUser }) {
                 type="button"
                 className={isActive ? 'active' : ''}
                 aria-current={isActive ? 'page' : undefined}
-                onClick={() => tab.id !== activeTab && requestLeave(() => setActiveTab(tab.id))}
+                onClick={() => tab.id !== activeTab && requestLeave(() => openTab(tab.id))}
               >
                 <Icon size={20} strokeWidth={isActive ? 2.5 : 2} />
                 <span>{SHORT_LABELS[tab.id] || tab.label}</span>
