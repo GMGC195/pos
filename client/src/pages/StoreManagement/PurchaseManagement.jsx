@@ -14,23 +14,42 @@ import {
   FileText,
   ArrowRight,
   Save,
-  Check
+  Check,
+  ChevronDown,
+  Paperclip,
+  UserPlus
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import { useStore } from '../../contexts/StoreContext';
-import { formatBranchLabel } from './storeUtils';
+import { formatBranchLabel, newRequestKey } from './storeUtils';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
+import InvoiceFiles, { uploadInvoiceFiles } from './InvoiceFiles';
+import SupplierFormModal from './SupplierFormModal';
+import { dateText, dateTimeText } from './stockPeriodText';
 import useStockSync from './useStockSync';
-import { editPriceLine, fmtMoney, fmtQty, num, priceLine, r2, r3 } from './stockMath';
+import { convertLine, editPriceLine, fmtMoney, fmtQty, num, priceLine, purchaseUnits, r2, r3, sameUnit } from './stockMath';
 
-// Quantity and prices of a saved draft line, without the database's trailing zeros
-const draftPrices = (di) => ({
-  quantity: String(num(di.quantity)),
-  total_price: String(num(di.total_price)),
-  unit_price: String(priceLine({ quantity: di.quantity, total: di.total_price }).unitPrice),
-  price_source: 'total'
-});
+// Quantity and prices of a saved draft line, without the database's trailing zeros. The
+// quantity is in the unit it was bought in (buy_unit), or in the stock unit.
+const draftPrices = (di, options) => {
+  const bought = num(di.purchase_quantity) > 0 && options.find(o => sameUnit(o.unit, di.purchase_unit));
+  const quantity = bought ? di.purchase_quantity : di.quantity;
+  return {
+    buy_unit: bought ? bought.unit : options[options.length - 1].unit,
+    quantity: String(num(quantity)),
+    total_price: String(num(di.total_price)),
+    unit_price: String(priceLine({ quantity, total: di.total_price }).unitPrice),
+    price_source: 'total'
+  };
+};
+
+// The unit a line is bought in, and what its quantity adds to the stock
+const buyOption = (line) => {
+  const options = line.buy_options || [];
+  return options.find(o => sameUnit(o.unit, line.buy_unit)) || options[0] || { unit: line.unit, factor: 1 };
+};
+const stockQty = (line) => r3(num(line.quantity) * buyOption(line).factor);
 
 export default function PurchaseManagement({
   selectedBranch: propBranch,
@@ -48,6 +67,8 @@ export default function PurchaseManagement({
     const role = (user?.role || '').trim().toLowerCase();
     return ['admin', 'developer', 'store man', 'data entry'].includes(role);
   }, [user, readOnly]);
+  // Suppliers are created by Admin / Developer (the server has the same rule)
+  const canAddSupplier = canCreatePurchase && ['admin', 'developer'].includes((user?.role || '').trim().toLowerCase());
 
   // Tabs: 'add' (Add New Purchases - default) | 'list' (See Purchases) | 'drafts' (Saved Drafts)
   const [purchaseTab, setPurchaseTab] = useState(() => (canCreatePurchase ? 'add' : 'list'));
@@ -74,14 +95,22 @@ export default function PurchaseManagement({
   // Add New Purchases Form State
   const [activeDraftId, setActiveDraftId] = useState(null);
   const [formVendorId, setFormVendorId] = useState('');
-  const [formBranch, setFormBranch] = useState(
-    selectedBranch && selectedBranch !== 'All' ? selectedBranch : 'Branch 1'
-  );
+  // The branch chosen in the top bar. With "All" there, the user picks one here ('' = none yet).
+  const [formBranch, setFormBranch] = useState(selectedBranch !== 'All' ? selectedBranch : '');
   const [formInvoiceNumber, setFormInvoiceNumber] = useState('');
   const [formInvoiceDate, setFormInvoiceDate] = useState(() => getSaudiTodayDate());
   const [formPaymentMethod, setFormPaymentMethod] = useState('Cash');
   const [formPaymentStatus, setFormPaymentStatus] = useState('Paid');
   const [formNotes, setFormNotes] = useState('');
+  const [showDetails, setShowDetails] = useState(false); // invoice number, date and payment
+  const [showAddSupplier, setShowAddSupplier] = useState(false);
+  // Invoice pictures / PDFs: chosen but not uploaded yet, and those already saved with the draft
+  const [pendingFiles, setPendingFiles] = useState([]);
+  const [draftFiles, setDraftFiles] = useState([]);
+  const [uploading, setUploading] = useState(false);
+  const branchOfFormRef = useRef(selectedBranch);
+  const requestKeyRef = useRef(newRequestKey());
+  const touchedRef = useRef(false); // something typed since the last save
   // Suppliers assigned to the purchase branch (vendor branch checkboxes)
   const [formVendors, setFormVendors] = useState([]);
   // Current stock of the purchase branch per item (same figure Stock Entry saves to).
@@ -95,6 +124,8 @@ export default function PurchaseManagement({
   const [activeCategory, setActiveCategory] = useState('All');
   const [completedCategories, setCompletedCategories] = useState([]);
   const pendingDraftItemsRef = useRef(null);
+  const itemsLoadRef = useRef(0);
+  const itemsVendorRef = useRef('');
 
   // Line items: { item_id, item_name, item_code, unit, category_name, available_quantity, quantity, total_price, unit_price, price_source, isFromVendor }
   const [lineItems, setLineItems] = useState([]);
@@ -140,16 +171,20 @@ export default function PurchaseManagement({
       const res = await axios.get('/api/store/purchases/drafts/active', {
         params: { branch: selectedBranch }
       });
-      const { draft, items } = res.data || {};
+      if (branchOfFormRef.current !== selectedBranch) return; // the branch was changed meanwhile
+      const { draft, items, attachments } = res.data || {};
       if (draft) {
-        applyDraftToForm(draft, items || []);
+        applyDraftToForm(draft, items || [], attachments || []);
       }
     } catch (err) {
       console.error('Error restoring active draft:', err);
     }
   };
 
-  const applyDraftToForm = (draft, items = []) => {
+  const applyDraftToForm = (draft, items = [], attachments = []) => {
+    setDraftFiles(attachments);
+    setPendingFiles([]);
+    touchedRef.current = false;
     setActiveDraftId(draft.id);
     pendingDraftItemsRef.current = items;
     setDraftVendorName(draft.vendor_name || '');
@@ -213,22 +248,7 @@ export default function PurchaseManagement({
   const activeDraftIdRef = useRef(null);
   useEffect(() => { activeDraftIdRef.current = activeDraftId; }, [activeDraftId]);
 
-  // "Payment Done" (checked by default). Unchecking = Credit Purchase: saved as Unpaid
-  // (Credit / Pending) and added to the vendor's outstanding balance.
   const paymentDone = formPaymentStatus === 'Paid';
-  const handlePaymentDoneChange = (checked) => {
-    if (checked) {
-      setFormPaymentStatus('Paid');
-      if (formPaymentMethod === 'Credit') setFormPaymentMethod('Cash');
-      return;
-    }
-    const ok = window.confirm(
-      'Is this a Credit Purchase?\n\nThe purchase will be saved as Credit / Pending (Unpaid) and the amount will be added to the vendor\'s outstanding balance.'
-    );
-    if (!ok) return;
-    setFormPaymentStatus('Unpaid');
-    setFormPaymentMethod('Credit');
-  };
 
   useEffect(() => {
     fetchPurchases();
@@ -236,15 +256,23 @@ export default function PurchaseManagement({
   }, [selectedBranch, vendorFilter, statusFilter, fromDate, toDate]);
 
   useEffect(() => {
-    if (selectedBranch && selectedBranch !== 'All') {
-      setFormBranch(selectedBranch);
-    }
+    if (branchOfFormRef.current === selectedBranch) return;
+    branchOfFormRef.current = selectedBranch;
+    // Another branch: never carry the form or a draft of the previous branch over to it
+    resetFormAfterComplete();
+    setFormBranch(selectedBranch !== 'All' ? selectedBranch : '');
+    restoreActiveDraft();
   }, [selectedBranch]);
 
   // Automatically load all menu items registered under selected vendor + branch available qty
   const loadVendorItems = async (vendorId, branchName) => {
-    if (!vendorId || vendorId === 'All') {
+    const loadId = ++itemsLoadRef.current;
+    // Another vendor: the items of the previous one leave the screen at once
+    if (itemsVendorRef.current !== String(vendorId)) setLineItems([]);
+    itemsVendorRef.current = String(vendorId);
+    if (!vendorId || vendorId === 'All' || !branchName) {
       setLineItems([]);
+      setLoadingVendorItems(false);
       return;
     }
     setLoadingVendorItems(true);
@@ -252,6 +280,7 @@ export default function PurchaseManagement({
       const res = await axios.get(`/api/store/vendors/${vendorId}/items`, {
         params: { branch: branchName }
       });
+      if (loadId !== itemsLoadRef.current) return; // the vendor was changed again meanwhile
       const vItems = res.data || [];
       const draftItemsMap = {};
       if (Array.isArray(pendingDraftItemsRef.current)) {
@@ -272,7 +301,9 @@ export default function PurchaseManagement({
           const idStr = String(it.item_id);
           const draftMatch = draftItemsMap[idStr];
           const prevMatch = prevMap[idStr];
-          const typed = draftMatch ? draftPrices(draftMatch) : {
+          const buy_options = purchaseUnits(it);
+          const typed = draftMatch ? draftPrices(draftMatch, buy_options) : {
+            buy_unit: (buy_options.find(o => sameUnit(o.unit, prevMatch?.buy_unit)) || buy_options[0]).unit,
             quantity: prevMatch?.quantity || '', total_price: prevMatch?.total_price || '',
             unit_price: prevMatch?.unit_price || '', price_source: prevMatch?.price_source || 'total'
           };
@@ -281,6 +312,7 @@ export default function PurchaseManagement({
             item_name: it.item_name,
             item_code: it.item_code,
             unit: it.primary_unit || 'KG',
+            buy_options,
             category_name: it.category_name || 'Other',
             available_quantity: parseFloat(it.available_quantity) || 0,
             ...typed,
@@ -291,14 +323,16 @@ export default function PurchaseManagement({
         // Also append any ad-hoc draft items not in vendor's default list
         Object.values(draftItemsMap).forEach(di => {
           if (!mapped.some(m => m.item_id === String(di.item_id))) {
+            const buy_options = purchaseUnits({ ...di, primary_unit: di.primary_unit || di.unit });
             mapped.push({
               item_id: String(di.item_id),
               item_name: di.item_name,
               item_code: di.item_code,
               unit: di.unit || 'KG',
+              buy_options,
               category_name: di.category_name || 'Other',
               available_quantity: 0,
-              ...draftPrices(di),
+              ...draftPrices(di, buy_options),
               isFromVendor: false
             });
           }
@@ -306,19 +340,16 @@ export default function PurchaseManagement({
         return mapped;
       });
     } catch (err) {
+      if (loadId !== itemsLoadRef.current) return;
       console.error('Error loading vendor items:', err);
       toast.error('Failed to load vendor menu items');
     } finally {
-      setLoadingVendorItems(false);
+      if (loadId === itemsLoadRef.current) setLoadingVendorItems(false);
     }
   };
 
   useEffect(() => {
-    if (formVendorId) {
-      loadVendorItems(formVendorId, formBranch);
-    } else {
-      setLineItems([]);
-    }
+    loadVendorItems(formVendorId, formBranch);
   }, [formVendorId, formBranch]);
 
   // Unique categories for the selected vendor's items
@@ -351,6 +382,8 @@ export default function PurchaseManagement({
         item_name: sel ? sel.name : '',
         item_code: sel ? sel.item_code : '',
         unit: sel ? sel.primary_unit : 'KG',
+        buy_options: purchaseUnits(sel),
+        buy_unit: purchaseUnits(sel)[0].unit,
         category_name: sel ? (sel.category_name || 'Other') : 'Other',
         available_quantity: 0
       };
@@ -359,6 +392,7 @@ export default function PurchaseManagement({
   };
 
   const handleLineChange = (itemObj, field, val) => {
+    touchedRef.current = true;
     setLineItems(prev =>
       prev.map(it => (it === itemObj ? editPriceLine(it, field, val) : it))
     );
@@ -387,13 +421,16 @@ export default function PurchaseManagement({
   const purchasedLines = () => lineItems
     .filter(it => it.item_id && num(it.quantity) > 0)
     .map(it => {
-      const p = priceLine({ quantity: it.quantity, total: it.total_price, unit: it.unit_price, source: it.price_source });
+      const buy = buyOption(it);
+      const converted = !sameUnit(buy.unit, it.unit);
+      const p = convertLine({ purchaseQuantity: it.quantity, factor: buy.factor, total: it.total_price, unit: it.unit_price, source: it.price_source });
       return {
         item_id: parseInt(it.item_id, 10),
         quantity: p.quantity,
+        ...(converted ? { purchase_unit: buy.unit, purchase_quantity: p.purchaseQuantity, purchase_factor: buy.factor } : {}),
         unit: it.unit,
         total_price: p.totalPrice,
-        unit_price: p.unitPrice,
+        unit_price: p.purchaseUnitPrice,
         price_source: it.price_source === 'unit' ? 'unit' : 'total',
         tax_rate: 0
       };
@@ -432,11 +469,21 @@ export default function PurchaseManagement({
       last_active_category: nextActiveCat,
       items: purchasedLines()
     });
-    if (res.data?.draft?.id) {
-      setActiveDraftId(res.data.draft.id);
+    const draft = res.data?.draft;
+    if (draft?.id) {
+      setActiveDraftId(draft.id);
+      touchedRef.current = false;
+      if (pendingFiles.length > 0) {
+        try {
+          setDraftFiles(await uploadInvoiceFiles(draft.id, pendingFiles));
+          setPendingFiles([]);
+        } catch (err) {
+          toast.error(`The draft is saved, but not its invoice files: ${err.response?.data?.error || 'no connection'}`);
+        }
+      }
     }
     fetchDrafts();
-    return res.data?.draft;
+    return draft;
   };
 
   // Save & Next Category
@@ -474,13 +521,15 @@ export default function PurchaseManagement({
 
   // Explicit Save as Draft
   const handleSaveAsDraft = async () => {
-    if (!formVendorId) return toast.error('Please select a vendor first');
+    if (!formVendorId) { toast.error('Please select a vendor first'); return false; }
     setSavingDraft(true);
     try {
       await persistDraftToServer(completedCategories, activeCategory);
       toast.success('Purchase saved as draft');
+      return true;
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to save draft');
+      return false;
     } finally {
       setSavingDraft(false);
     }
@@ -491,8 +540,68 @@ export default function PurchaseManagement({
     setCompletedCategories([]);
     setActiveCategory('All');
     setFormInvoiceNumber('');
+    setFormInvoiceDate(getSaudiTodayDate());
+    setFormPaymentMethod('Cash');
+    setFormPaymentStatus('Paid');
     setFormNotes('');
+    setShowDetails(false);
+    setPendingFiles([]);
+    setDraftFiles([]);
+    requestKeyRef.current = newRequestKey();
+    touchedRef.current = false;
     setLineItems(prev => prev.map(it => ({ ...it, quantity: '', total_price: '', unit_price: '' })));
+  };
+
+  // Leaving the page or changing the branch with typed quantities asks first (save as draft /
+  // discard / stay), like Stock Entry
+  const { registerUnsavedGuard } = storeContext;
+  const guardRef = useRef({});
+  guardRef.current = { saveDraft: handleSaveAsDraft, reset: resetFormAfterComplete };
+  useEffect(() => registerUnsavedGuard({
+    label: 'Purchase',
+    hasChanges: () => touchedRef.current,
+    saveDraft: () => guardRef.current.saveDraft(),
+    discard: () => guardRef.current.reset()
+  }), [registerUnsavedGuard]);
+
+  const addFiles = (files) => { touchedRef.current = true; setPendingFiles(prev => [...prev, ...files]); };
+
+  // Invoice files of an already saved purchase (its details are open)
+  const changeSavedFiles = async (work) => {
+    setUploading(true);
+    try {
+      const attachments = await work();
+      setSelectedPurchaseDetail(prev => (prev ? { ...prev, attachments, unsentFiles: [] } : prev));
+      fetchPurchases();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'The invoice files could not be changed');
+    } finally {
+      setUploading(false);
+    }
+  };
+  const addSavedFiles = (id, files) => changeSavedFiles(() => uploadInvoiceFiles(id, files));
+  const removeSavedFile = (file) => {
+    if (!window.confirm(`Remove ${file.file_name} from this purchase?`)) return;
+    changeSavedFiles(async () => (await axios.delete(`/api/store/purchases/attachments/${file.id}`)).data.attachments);
+  };
+  const removeDraftFile = async (file) => {
+    if (!window.confirm(`Remove ${file.file_name} from this draft?`)) return;
+    try {
+      setDraftFiles((await axios.delete(`/api/store/purchases/attachments/${file.id}`)).data.attachments);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'The file could not be removed');
+    }
+  };
+
+  const handleSupplierAdded = (vendor) => {
+    setShowAddSupplier(false);
+    setVendors(prev => [...prev, vendor]);
+    const serves = !Array.isArray(vendor.branches) || vendor.branches.includes(formBranch);
+    if (!serves) { toast(`${vendor.name} does not serve ${formatBranchLabel(formBranch)}, so it is not offered here.`); return; }
+    setFormVendors(prev => [...prev, vendor].sort((a, b) => a.name.localeCompare(b.name)));
+    // A purchase that is being typed keeps its supplier
+    if (!touchedRef.current && !activeDraftId) setFormVendorId(String(vendor.id));
+    setPurchaseTab('add');
   };
 
   // Finalize Purchase (either direct or completing the active draft)
@@ -541,19 +650,30 @@ export default function PurchaseManagement({
           payment_method: formPaymentMethod,
           payment_status: formPaymentStatus,
           notes: formNotes,
-          items: formattedItems
+          items: formattedItems,
+          request_key: requestKeyRef.current
         });
         saved = res.data.purchase;
         toast.success(res.data.message || 'Purchase saved successfully');
       }
 
+      // The purchase is saved; a failed upload is offered again in its details
+      let unsentFiles = [];
+      if (saved?.id && pendingFiles.length > 0) {
+        try {
+          await uploadInvoiceFiles(saved.id, pendingFiles);
+        } catch (err) {
+          unsentFiles = pendingFiles;
+          toast.error(`The purchase is saved, but not its invoice files: ${err.response?.data?.error || 'no connection'}`);
+        }
+      }
       resetFormAfterComplete();
       refreshBranchStock();
       await Promise.all([fetchPurchases(), fetchDrafts()]);
       if (onPurchaseCreated) onPurchaseCreated();
       setPurchaseTab('list');
       // Show Previous / Received / Total / Per Item of what was just saved
-      if (saved?.id) handleViewDetail(saved.id);
+      if (saved?.id) handleViewDetail(saved.id, unsentFiles);
     } catch (err) {
       console.error('Error completing purchase:', err);
       toast.error(err.response?.data?.error || 'Failed to save purchase');
@@ -569,13 +689,13 @@ export default function PurchaseManagement({
         params: { id: draft.id, branch: draft.branch }
       });
       if (res.data?.draft) {
-        applyDraftToForm(res.data.draft, res.data.items || []);
+        applyDraftToForm(res.data.draft, res.data.items || [], res.data.attachments || []);
       } else {
         applyDraftToForm(draft, []);
       }
       setPurchaseTab('add');
       toast.success(`Loaded draft ${draft.purchase_number}`);
-    } catch (err) {
+    } catch {
       toast.error('Failed to open draft');
     }
   };
@@ -610,14 +730,21 @@ export default function PurchaseManagement({
     }
   };
 
-  const handleViewDetail = async (id) => {
+  const handleViewDetail = async (id, unsentFiles = []) => {
     try {
       const res = await axios.get(`/api/store/purchases/${id}`);
-      setSelectedPurchaseDetail(res.data);
-    } catch (err) {
+      setSelectedPurchaseDetail({ ...res.data, unsentFiles });
+    } catch {
       toast.error('Failed to load purchase details');
     }
   };
+
+  // With the details closed, anything different from the defaults is still visible
+  const detailsSummary = [
+    formInvoiceNumber && `Invoice ${formInvoiceNumber}`,
+    formInvoiceDate && formInvoiceDate !== getSaudiTodayDate() && dateText(formInvoiceDate),
+    (formPaymentStatus !== 'Paid' || formPaymentMethod !== 'Cash') && `${formPaymentStatus} (${formPaymentMethod})`
+  ].filter(Boolean).join(' • ');
 
   const filteredPurchases = useMemo(() => {
     return purchases.filter(p => {
@@ -632,37 +759,8 @@ export default function PurchaseManagement({
 
   return (
     <div className="store-module-wrap">
-      {/* Top Card: Header + Tabs */}
-      <div className="store-card">
-        <div className="store-header-row">
-          <div className="store-header-left">
-            <div className="store-header-icon">
-              <ShoppingCart size={20} />
-            </div>
-            <div className="store-header-info">
-              <h2 className="store-header-title">
-                Store Purchases & Receiving
-                <span className="store-badge-count">{filteredPurchases.length} Records</span>
-              </h2>
-              <p className="store-header-desc">
-                Select a supplier to enter purchases by category, save drafts, or review completed invoices.
-              </p>
-            </div>
-          </div>
-
-          <div className="store-header-actions">
-            <button
-              onClick={() => { fetchPurchases(); fetchDrafts(); }}
-              disabled={loading}
-              className="store-btn-icon"
-              title="Refresh Purchases"
-            >
-              <RefreshCw size={15} className={loading ? 'spin' : ''} />
-            </button>
-          </div>
-        </div>
-
-        {/* Sub-Tabs: Add New Purchases | See Purchases | Drafts */}
+      {/* Tabs, vendor and the form's buttons in one row */}
+      <div className="store-card purchase-bar">
         <div className="store-tabs">
           {canCreatePurchase && (
             <button
@@ -671,7 +769,7 @@ export default function PurchaseManagement({
               className={`store-tab-btn ${purchaseTab === 'add' ? 'active' : ''}`}
             >
               <Plus size={15} />
-              <span>Add New Purchases</span>
+              <span>Add New Purchase</span>
             </button>
           )}
           <button
@@ -693,17 +791,63 @@ export default function PurchaseManagement({
             </button>
           )}
         </div>
+        {purchaseTab === 'add' && canCreatePurchase && (
+          <select
+            value={formVendorId}
+            onChange={e => {
+              if (touchedRef.current && !window.confirm('Change the vendor? The quantities typed for this vendor are not saved.')) return;
+              touchedRef.current = pendingFiles.length > 0;
+              setFormVendorId(e.target.value);
+              setActiveDraftId(null);
+              setDraftFiles([]);
+              setCompletedCategories([]);
+              setActiveCategory('All');
+            }}
+            required
+            disabled={!formBranch}
+            aria-label="Vendor"
+            form="purchase-form"
+            className="store-form-select purchase-vendor"
+          >
+            <option value="">{!formBranch ? 'Choose the branch first' : (formVendors.length ? 'Select Vendor...' : 'No supplier assigned to this branch')}</option>
+            {formVendorId && !formVendors.some(v => String(v.id) === String(formVendorId)) && (
+              <option value={formVendorId}>
+                {draftVendorName || `Vendor #${formVendorId}`} (not active for this branch)
+              </option>
+            )}
+            {formVendors.map(v => (
+              <option key={v.id} value={v.id}>
+                {v.name} {v.phone ? `(${v.phone})` : ''}
+              </option>
+            ))}
+          </select>
+        )}
+          <div className="purchase-bar-actions">
+            {canCreatePurchase && canAddSupplier && (
+              <button type="button" className="store-btn store-btn-outline" title="Add Supplier" onClick={() => setShowAddSupplier(true)}>
+                <UserPlus size={15} /> <span>Add Supplier</span>
+              </button>
+            )}
+            {canCreatePurchase && purchaseTab === 'add' && (
+              <button type="button" className="store-btn store-btn-outline" aria-expanded={showDetails} aria-controls="purchase-details" onClick={() => setShowDetails(v => !v)}>
+                <ChevronDown size={15} style={{ transform: showDetails ? 'rotate(180deg)' : 'none' }} /> <span>{showDetails ? 'Hide Details' : 'Add More Details'}</span>
+              </button>
+            )}
+            <button type="button" onClick={() => { fetchPurchases(); fetchDrafts(); }} disabled={loading} className="store-btn-icon" title="Refresh Purchases">
+              <RefreshCw size={15} className={loading ? 'spin' : ''} />
+            </button>
+          </div>
       </div>
 
       {/* TAB 1: ADD NEW PURCHASES */}
       {purchaseTab === 'add' && canCreatePurchase && (
-        <form onSubmit={handleSubmitPurchase} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {/* Supplier & Invoice Header */}
-          <div className="store-card">
+        <form id="purchase-form" className="purchase-form" onSubmit={handleSubmitPurchase}>
+          {/* Open draft, branch (when all are selected) and the optional details */}
+          {(activeDraftId || selectedBranch === 'All' || showDetails || detailsSummary) && (
+          <div className="store-card purchase-head">
             {activeDraftId && (
               <div style={{
-                marginBottom: 12,
-                padding: '8px 12px',
+                padding: '6px 12px',
                 borderRadius: 8,
                 background: 'rgba(244, 180, 0, 0.14)',
                 border: '1px solid var(--primary)',
@@ -713,7 +857,7 @@ export default function PurchaseManagement({
                 fontSize: 12
               }}>
                 <span>
-                  <strong>Editing Saved Draft</strong> — Category progress ({completedCategories.length} completed) is automatically saved.
+                  <strong>Saved draft</strong> is open{completedCategories.length > 0 ? ` (${completedCategories.length} categories done)` : ''}.
                 </span>
                 <button
                   type="button"
@@ -725,58 +869,26 @@ export default function PurchaseManagement({
               </div>
             )}
 
-            <div className="purchase-head-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
-              <div className="purchase-head-vendor">
-                <label className="store-form-label">
-                  Supplier / Vendor <span style={{ color: '#ef4444' }}>*</span>
-                </label>
-                <select
-                  value={formVendorId}
-                  onChange={e => {
-                    setFormVendorId(e.target.value);
-                    setActiveDraftId(null);
-                    setCompletedCategories([]);
-                    setActiveCategory('All');
-                  }}
-                  required
-                  className="store-form-select"
-                >
-                  <option value="">{formVendors.length ? 'Select Vendor...' : 'No supplier assigned to this branch'}</option>
-                  {formVendorId && !formVendors.some(v => String(v.id) === String(formVendorId)) && (
-                    <option value={formVendorId}>
-                      {draftVendorName || `Vendor #${formVendorId}`} (not active for this branch)
-                    </option>
-                  )}
-                  {formVendors.map(v => (
-                    <option key={v.id} value={v.id}>
-                      {v.name} {v.phone ? `(${v.phone})` : ''}
-                    </option>
-                  ))}
-                </select>
+            {selectedBranch === 'All' && (
+              <div className="purchase-branch">
+                <span>Purchase for branch:</span>
+                {branches.map(b => (
+                  <button key={b} type="button" aria-pressed={formBranch === b} disabled={!!activeDraftId && formBranch !== b} onClick={() => setFormBranch(b)}>{formatBranchLabel(b)}</button>
+                ))}
               </div>
+            )}
 
-              <div>
-                <label className="store-form-label">
-                  Branch <span style={{ color: '#ef4444' }}>*</span>
-                </label>
-                <select
-                  value={formBranch}
-                  onChange={e => setFormBranch(e.target.value)}
-                  required
-                  className="store-form-select"
-                >
-                  {branches.map(b => (
-                    <option key={b} value={b}>
-                      {b} ({formatBranchLabel(b)})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {!showDetails && detailsSummary && (
+                <button type="button" className="se-link purchase-details-summary" onClick={() => setShowDetails(true)}>{detailsSummary}</button>
+              )}
 
+            {showDetails && (
+            <div id="purchase-details" className="purchase-head-grid">
               <div>
                 <label className="store-form-label">Invoice Date *</label>
                 <input
                   type="date"
+                  aria-label="Invoice Date"
                   value={formInvoiceDate}
                   onChange={e => setFormInvoiceDate(e.target.value)}
                   required
@@ -785,10 +897,11 @@ export default function PurchaseManagement({
               </div>
 
               <div>
-                <label className="store-form-label">Vendor Invoice #</label>
+                <label className="store-form-label">Invoice Number</label>
                 <input
                   type="text"
                   placeholder="e.g. INV-90412"
+                  aria-label="Invoice Number"
                   value={formInvoiceNumber}
                   onChange={e => setFormInvoiceNumber(e.target.value)}
                   className="store-form-input"
@@ -798,6 +911,7 @@ export default function PurchaseManagement({
               <div>
                 <label className="store-form-label">Payment Method</label>
                 <select
+                  aria-label="Payment Method"
                   value={formPaymentMethod}
                   onChange={e => {
                     setFormPaymentMethod(e.target.value);
@@ -814,6 +928,7 @@ export default function PurchaseManagement({
               <div>
                 <label className="store-form-label">Payment Status</label>
                 <select
+                  aria-label="Payment Status"
                   value={formPaymentStatus}
                   onChange={e => setFormPaymentStatus(e.target.value)}
                   className="store-form-select"
@@ -824,11 +939,13 @@ export default function PurchaseManagement({
                 </select>
               </div>
             </div>
+            )}
           </div>
+          )}
 
           {/* Category-Wise Switchable Filter Pills */}
           {formVendorId && vendorCategories.length > 0 && (
-            <div className="store-card purchase-cat-card" style={{ padding: '10px 14px' }}>
+            <div className="store-card purchase-cat-card">
               <div className="purchase-cat-pills" style={{ display: 'flex', alignItems: 'center', gap: 8, overflowX: 'auto', flexWrap: 'wrap' }}>
                 <span className="purchase-cat-label" style={{ fontSize: 11, fontWeight: 800, color: 'var(--text-secondary)', textTransform: 'uppercase', marginRight: 4 }}>
                   Categories:
@@ -837,7 +954,7 @@ export default function PurchaseManagement({
                   type="button"
                   onClick={() => setActiveCategory('All')}
                   style={{
-                    padding: '6px 14px',
+                    padding: '4px 12px',
                     borderRadius: 20,
                     border: activeCategory === 'All' ? '1px solid var(--primary)' : '1px solid var(--surface-2)',
                     background: activeCategory === 'All' ? 'var(--primary)' : 'var(--white)',
@@ -860,7 +977,7 @@ export default function PurchaseManagement({
                       type="button"
                       onClick={() => setActiveCategory(cat)}
                       style={{
-                        padding: '6px 14px',
+                        padding: '4px 12px',
                         borderRadius: 20,
                         border: isActive ? '1px solid var(--primary)' : isDone ? '1px solid #10b981' : '1px solid var(--surface-2)',
                         background: isActive ? 'var(--primary)' : isDone ? '#ecfdf5' : 'var(--white)',
@@ -885,48 +1002,12 @@ export default function PurchaseManagement({
 
           {/* Vendor Items Entry Table */}
           <div className="store-card purchase-items-card" style={{ padding: 0, overflow: 'hidden' }}>
-            <div className="purchase-items-head" style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 10,
-              padding: '14px 16px',
-              borderBottom: '1px solid var(--surface-2, #e5e7eb)'
-            }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--text-primary)' }}>
-                  Menu Items Received {activeCategory !== 'All' ? `— ${activeCategory}` : ''}
-                </h3>
-                <span className="purchase-items-hint" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Previous = stock in {formatBranchLabel(formBranch)} before this purchase. Enter the Total Price or the Per Item Price; the other is calculated.
-                </span>
-              </div>
+            <div className="purchase-items-head">
+              <h3>
+                Receiving{formBranch ? ` in ${formatBranchLabel(formBranch)}` : ''}{activeCategory !== 'All' ? ` — ${activeCategory}` : ''}
+              </h3>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <label
-                  title="Uncheck for a Credit Purchase (amount added to the vendor's outstanding)"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '6px 10px',
-                    borderRadius: 6,
-                    fontSize: 12,
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    border: paymentDone ? '1px solid rgba(16, 185, 129, 0.5)' : '1px solid #f59e0b',
-                    background: paymentDone ? 'rgba(16, 185, 129, 0.10)' : '#fef3c7',
-                    color: paymentDone ? '#065f46' : '#92400e'
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={paymentDone}
-                    onChange={e => handlePaymentDoneChange(e.target.checked)}
-                  />
-                  {paymentDone ? 'Payment Done' : 'Credit Purchase (Pending)'}
-                </label>
                 <button
                   type="button"
                   onClick={() => {
@@ -976,10 +1057,11 @@ export default function PurchaseManagement({
 
             {/* Desktop Column Headers */}
             <div className="purchase-entry-header">
-              <div className="pe-item">Item</div>
-              <div className="pe-avail">Previous Qty</div>
-              <div className="pe-qty">Received Qty</div>
+              <div className="pe-item">Item Name</div>
+              <div className="pe-buy">Unit</div>
+              <div className="pe-qty">Receive Quantity</div>
               <div className="pe-total">Total Price ({BRAND_CURRENCY.trim()})</div>
+              <div className="pe-unit">Per Unit Price ({BRAND_CURRENCY.trim()})</div>
             </div>
 
             {/* Rows */}
@@ -987,15 +1069,15 @@ export default function PurchaseManagement({
               {loadingVendorItems ? (
                 <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                   <RefreshCw size={20} className="spin" style={{ margin: '0 auto 8px' }} />
-                  <div>Loading vendor menu items...</div>
+                  <div>Loading vendor items...</div>
                 </div>
               ) : !formVendorId ? (
                 <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 13 }}>
-                  Select a <strong>Supplier / Vendor</strong> above to automatically load all menu items supplied by that vendor.
+                  Select a <strong>Vendor</strong> above to show all of its items.
                 </div>
               ) : displayedLineItems.length === 0 ? (
                 <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: 13 }}>
-                  No menu items in this category. Use <strong>Add New Item</strong> or switch category.
+                  This vendor has no items here. Use <strong>Add New Item</strong>, <strong>Add Row</strong>, or another category.
                 </div>
               ) : (
                 displayedLineItems.map((line, idx) => {
@@ -1018,75 +1100,83 @@ export default function PurchaseManagement({
                               {line.item_name}
                             </div>
                             <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                              {line.item_code} • {line.category_name} • Unit: <strong>{line.unit}</strong>
+                              {line.item_code} • {line.category_name}
                             </div>
                           </div>
                         ) : (
                           <div>
-                            <label className="purchase-mobile-label">Menu Item</label>
+                            <label className="purchase-mobile-label">Item</label>
                             <select
                               value={line.item_id}
                               onChange={e => handleItemSelect(e.target.value, lineIdxInAll)}
                               className="store-form-select"
                               style={{ fontSize: 13 }}
                             >
-                              <option value="">Select Menu Item...</option>
+                              <option value="">Select Item...</option>
                               {storeItems.map(it => (
                                 <option key={it.id} value={it.id}>
                                   {it.name} ({it.item_code}) — {fmtQty(branchStock[String(it.id)])} {it.primary_unit} in stock
                                 </option>
                               ))}
                             </select>
-                            {line.unit && line.item_id && (
-                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                                Unit: <strong>{line.unit}</strong>
-                              </div>
-                            )}
                           </div>
                         )}
                       </div>
 
-                      {/* Previous | Received | Total, with the per item price underneath */}
-                      <div className="pe-avail">
-                        <label className="purchase-mobile-label">Previous</label>
-                        <div className="pe-readonly">{fmtQty(previousQty)}</div>
+                      <div className="pe-buy">
+                        {(line.buy_options || []).length > 1 ? (
+                          <select
+                            value={buyOption(line).unit}
+                            onChange={e => handleLineChange(line, 'buy_unit', e.target.value)}
+                            className="store-form-select pe-buy-unit"
+                            aria-label={`Unit bought ${line.item_name || ''}`}
+                          >
+                            {line.buy_options.map(o => <option key={o.unit} value={o.unit}>{o.unit}</option>)}
+                          </select>
+                        ) : <span className="unit-badge">{line.unit}</span>}
                       </div>
-                      <div className="pe-qty">
-                        <label className="purchase-mobile-label">Received</label>
+                      <label className="pe-qty">
+                        <span className="pe-previous">Previous: <strong>{fmtQty(previousQty)} {line.unit}</strong></span>
+                        <span className="purchase-mobile-label">Receive Qty</span>
                         <input
                           type="number" inputMode="decimal" step="any" min="0" placeholder="0"
                           value={line.quantity}
                           onChange={e => handleLineChange(line, 'quantity', e.target.value)}
                           className="store-form-input"
-                          aria-label={`Received quantity ${line.item_name || ''}`}
-                          style={{ textAlign: 'right', fontWeight: qty > 0 ? 700 : 400, borderColor: qty > 0 ? '#10b981' : undefined }}
+                          aria-label={`Receive quantity ${line.item_name || ''}`}
+                          style={{ fontWeight: qty > 0 ? 700 : 400, borderColor: qty > 0 ? '#10b981' : undefined }}
                         />
-                      </div>
-                      <div className="pe-total">
-                        <label className="purchase-mobile-label">Total Price</label>
+                      </label>
+                      <label className="pe-total">
+                        <span className="purchase-mobile-label">Total Price</span>
                         <input
                           type="number" inputMode="decimal" step="any" min="0" placeholder="0.00"
                           value={line.total_price}
                           onChange={e => handleLineChange(line, 'total_price', e.target.value)}
                           className="store-form-input"
                           aria-label={`Total price ${line.item_name || ''}`}
-                          style={{ textAlign: 'right', fontWeight: total > 0 ? 700 : 400 }}
+                          style={{ fontWeight: total > 0 ? 700 : 400 }}
                         />
-                      </div>
-                      <div className="pe-after">
-                        {qty > 0 && <>Stock after purchase: <strong>{fmtQty(r3(previousQty + qty))} {line.unit}</strong></>}
-                      </div>
-                      <div className="pe-unit">
-                        <span>Per Item Price</span>
+                      </label>
+                      <label className="pe-unit">
+                        <span className="purchase-mobile-label">Price / {buyOption(line).unit}</span>
                         <input
                           type="number" inputMode="decimal" step="any" min="0" placeholder="0.00"
                           value={line.unit_price}
                           onChange={e => handleLineChange(line, 'unit_price', e.target.value)}
                           className="store-form-input"
-                          aria-label={`Per item price ${line.item_name || ''}`}
-                          style={{ textAlign: 'right', fontWeight: num(line.unit_price) > 0 ? 700 : 400 }}
+                          aria-label={`Per unit price ${line.item_name || ''}`}
+                          style={{ fontWeight: num(line.unit_price) > 0 ? 700 : 400 }}
                         />
-                      </div>
+                      </label>
+                      {qty > 0 && (
+                        <div className="pe-after">
+                          {buyOption(line).factor !== 1 && (
+                            <span className="pe-converted">{fmtQty(qty)} {buyOption(line).unit} × {Number(buyOption(line).factor)} = <strong>{fmtQty(stockQty(line))} {line.unit}</strong> • </span>
+                          )}
+                          Stock after: <strong>{fmtQty(r3(previousQty + stockQty(line)))} {line.unit}</strong>
+                        </div>
+                      )}
 
                       {/* Remove Row */}
                       <div className="pe-del" style={{ textAlign: 'right' }}>
@@ -1105,23 +1195,34 @@ export default function PurchaseManagement({
               )}
             </div>
 
+            {formVendorId && (
+              <div className="purchase-invoice">
+                <strong><Paperclip size={14} /> Invoice</strong>
+                <InvoiceFiles
+                  saved={draftFiles} pending={pendingFiles} onAdd={addFiles}
+                  onRemovePending={f => setPendingFiles(prev => prev.filter(x => x !== f))}
+                  onRemoveSaved={removeDraftFile} busy={saving || savingDraft}
+                />
+              </div>
+            )}
+
             {/* Footer Totals & Action Buttons */}
             <div className="purchase-footer" style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
               flexWrap: 'wrap',
-              gap: 12,
-              padding: '14px 16px',
+              gap: 10,
+              padding: '8px 12px',
               background: 'var(--surface, #f9fafb)',
               borderTop: '1px solid var(--surface-2, #e5e7eb)'
             }}>
               <div className="purchase-footer-total" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                Items with quantity: <strong>{formTotals.activeCount}</strong> &nbsp;|&nbsp;
-                Grand Total: <strong style={{ fontSize: 16, color: 'var(--secondary)' }}>{BRAND_CURRENCY} {formTotals.grandTotal.toFixed(2)}</strong>
+                <span>Items: <strong>{formTotals.activeCount}</strong></span>{' '}
+                <span>Total: <strong style={{ fontSize: 16, color: 'var(--secondary)' }}>{BRAND_CURRENCY} {fmtMoney(formTotals.grandTotal)}</strong></span>
                 {!paymentDone && (
                   <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: '#92400e', background: '#fef3c7', padding: '2px 8px', borderRadius: 10 }}>
-                    Credit — added to vendor outstanding
+                    {formPaymentStatus}: added to the vendor balance
                   </span>
                 )}
               </div>
@@ -1131,11 +1232,12 @@ export default function PurchaseManagement({
                   type="button"
                   disabled={savingDraft || !formVendorId}
                   onClick={handleSaveAsDraft}
+                  title="Save as draft"
                   className="store-btn store-btn-secondary"
                   style={{ padding: '10px 16px', fontWeight: 700 }}
                 >
                   <Save size={15} />
-                  <span>Save as Draft</span>
+                  <span>Draft</span>
                 </button>
 
                 {vendorCategories.length > 0 && (
@@ -1143,6 +1245,7 @@ export default function PurchaseManagement({
                     type="button"
                     disabled={savingDraft || !formVendorId}
                     onClick={handleSaveAndNextCategory}
+                    title="Save as draft and open the next category"
                     style={{
                       padding: '10px 16px',
                       borderRadius: 8,
@@ -1157,19 +1260,19 @@ export default function PurchaseManagement({
                       gap: 6
                     }}
                   >
-                    <span>Save & Next</span>
+                    <span>Next</span>
                     <ArrowRight size={15} />
                   </button>
                 )}
 
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || savingDraft}
                   className="store-btn store-btn-primary"
                   style={{ padding: '10px 22px', fontWeight: 800 }}
                 >
                   {saving ? <RefreshCw size={15} className="spin" /> : <CheckCircle2 size={15} />}
-                  <span>{saving ? 'Saving...' : 'Save Purchases'}</span>
+                  <span>{saving ? 'Saving...' : 'Save Purchase'}</span>
                 </button>
               </div>
             </div>
@@ -1265,7 +1368,7 @@ export default function PurchaseManagement({
             </div>
           </div>
 
-          <div className="card table-container" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
+          <div className="card table-container isl-table-wrap" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
               <thead>
                 <tr style={{ background: 'var(--surface)', borderBottom: '1.5px solid var(--surface-2)', color: 'var(--text-secondary)' }}>
@@ -1297,7 +1400,12 @@ export default function PurchaseManagement({
                     <tr key={p.id} style={{ borderBottom: '1px solid var(--surface-2)', background: idx % 2 === 0 ? 'var(--white)' : 'rgba(248, 248, 246, 0.5)' }}>
                       <td style={{ padding: '12px 16px' }}>
                         <div style={{ fontWeight: 800, color: 'var(--secondary)' }}>{p.purchase_number}</div>
-                        {p.invoice_number && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Inv: {p.invoice_number}</div>}
+                        {(p.invoice_number || p.attachments_count > 0) && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            {p.invoice_number && `Inv: ${p.invoice_number} `}
+                            {p.attachments_count > 0 && <span title="Invoice files"><Paperclip size={11} /> {p.attachments_count}</span>}
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '12px 12px' }}>
                         <div style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{p.vendor_name}</div>
@@ -1307,7 +1415,7 @@ export default function PurchaseManagement({
                         <span style={{ fontWeight: 700, color: 'var(--secondary)' }}>{formatBranchLabel(p.branch)}</span>
                       </td>
                       <td style={{ padding: '12px 12px', color: 'var(--text-secondary)' }}>
-                        {new Date(p.invoice_date).toLocaleDateString()}
+                        {dateText(p.invoice_date)}
                       </td>
                       <td style={{ padding: '12px 12px', textAlign: 'right', fontWeight: 800, color: 'var(--text-primary)' }}>
                         {BRAND_CURRENCY}{parseFloat(p.total_amount).toFixed(2)}
@@ -1339,12 +1447,34 @@ export default function PurchaseManagement({
               </tbody>
             </table>
           </div>
+          <div className="isl-cards">
+            {loading && <div className="monthly-empty">Loading purchases…</div>}
+            {!loading && filteredPurchases.length === 0 && <div className="monthly-empty">No purchases match.</div>}
+            {!loading && filteredPurchases.map(p => (
+              <button type="button" key={p.id} className="monthly-card pit-card ih-card" onClick={() => handleViewDetail(p.id)}>
+                <span className="ih-card-main">
+                  <strong>{p.vendor_name}</strong>
+                  <span className="pit-sub">{dateText(p.invoice_date)} • {formatBranchLabel(p.branch)} • {p.purchase_number}</span>
+                  {(p.invoice_number || p.attachments_count > 0) && (
+                    <span className="pit-sub">
+                      {p.invoice_number && `Inv ${p.invoice_number} `}{p.attachments_count > 0 && <><Paperclip size={11} /> {p.attachments_count}</>}
+                    </span>
+                  )}
+                </span>
+                <span className="ih-card-qty">
+                  <strong>{BRAND_CURRENCY}{fmtMoney(p.total_amount)}</strong>
+                  <span className={`stx-type ${p.payment_status === 'Paid' ? 'is-receiving' : 'is-consumption'}`}>{p.payment_status}</span>
+                </span>
+              </button>
+            ))}
+          </div>
         </>
       )}
 
       {/* TAB 3: SAVED DRAFTS */}
       {purchaseTab === 'drafts' && canCreatePurchase && (
-        <div className="card table-container" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
+        <>
+        <div className="card table-container isl-table-wrap" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
             <thead>
               <tr style={{ background: 'var(--surface)', borderBottom: '1.5px solid var(--surface-2)', color: 'var(--text-secondary)' }}>
@@ -1361,7 +1491,7 @@ export default function PurchaseManagement({
               {drafts.length === 0 ? (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
-                    No saved draft purchases. Use <strong>Save as Draft</strong> or <strong>Save & Next Category</strong> in Add New Purchases.
+                    No saved draft purchases. Use <strong>Draft</strong> or <strong>Next</strong> in Add New Purchase.
                   </td>
                 </tr>
               ) : (
@@ -1424,31 +1554,43 @@ export default function PurchaseManagement({
             </tbody>
           </table>
         </div>
+        <div className="isl-cards">
+          {drafts.length === 0 && <div className="monthly-empty">No saved drafts.</div>}
+          {drafts.map(d => (
+            <div key={d.id} className="monthly-card">
+              <div className="monthly-card-head">
+                <div style={{ minWidth: 0 }}>
+                  <strong>{d.vendor_name}</strong>
+                  <div className="pit-sub">{formatBranchLabel(d.branch)} • {d.items_count} item(s) • {dateTimeText(d.updated_at || d.created_at)}</div>
+                </div>
+                <strong>{BRAND_CURRENCY}{fmtMoney(d.total_amount)}</strong>
+              </div>
+              <div className="purchase-draft-actions">
+                <button type="button" className="store-btn store-btn-outline" onClick={() => handleOpenDraft(d)}>Edit</button>
+                <button type="button" className="store-btn store-btn-primary" onClick={() => handleCompleteDraftDirectly(d)}><CheckCircle2 size={14} /> Complete</button>
+                <button type="button" className="store-action-btn delete" onClick={() => handleDeleteDraft(d)} aria-label={`Delete draft of ${d.vendor_name}`}><Trash2 size={15} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+        </>
       )}
 
       {/* View Purchase Detail Modal */}
       {selectedPurchaseDetail && (
-        <div style={{
-          position: 'fixed', inset: 0,
-          background: 'rgba(0,0,0,0.6)',
-          backdropFilter: 'blur(3px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 10000, padding: 20
-        }}>
-          <div className="card" style={{ maxWidth: 680, width: '100%', padding: 24, borderRadius: 14, background: 'var(--white)', maxHeight: '85vh', overflowY: 'auto' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-              <div>
-                <h3 style={{ fontSize: 18, fontWeight: 800, margin: 0 }}>
-                  Purchase Invoice: {selectedPurchaseDetail.purchase?.purchase_number}
-                </h3>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Invoice #{selectedPurchaseDetail.purchase?.invoice_number || 'N/A'} • {new Date(selectedPurchaseDetail.purchase?.invoice_date).toLocaleDateString()}
-                </span>
+        <div className="store-modal-overlay store-sheet-overlay" onClick={uploading ? undefined : () => setSelectedPurchaseDetail(null)}>
+          <div className="store-modal-dialog store-sheet purchase-detail" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
+            <div className="store-modal-header">
+              <div style={{ minWidth: 0 }}>
+                <h3 className="store-modal-title">Purchase {selectedPurchaseDetail.purchase?.purchase_number}</h3>
+                <div className="pit-sub">
+                  {[dateText(selectedPurchaseDetail.purchase.invoice_date), selectedPurchaseDetail.purchase.invoice_number && `Invoice ${selectedPurchaseDetail.purchase.invoice_number}`,
+                    `${selectedPurchaseDetail.purchase.payment_status} (${selectedPurchaseDetail.purchase.payment_method})`].filter(Boolean).join(' • ')}
+                </div>
               </div>
-              <button onClick={() => setSelectedPurchaseDetail(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
-                <X size={20} />
-              </button>
+              <button type="button" className="store-modal-close" title="Close" disabled={uploading} onClick={() => setSelectedPurchaseDetail(null)}><X size={20} /></button>
             </div>
+            <div className="store-modal-body">
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, background: 'var(--surface)', padding: 14, borderRadius: 8, fontSize: 13, marginBottom: 18 }}>
               <div>
@@ -1459,57 +1601,61 @@ export default function PurchaseManagement({
               <div>
                 <span style={{ color: 'var(--text-secondary)', display: 'block' }}>Branch:</span>
                 <strong>{formatBranchLabel(selectedPurchaseDetail.purchase?.branch)}</strong>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>By {selectedPurchaseDetail.purchase.received_by_name || '—'}, {dateTimeText(selectedPurchaseDetail.purchase.created_at)}</div>
               </div>
             </div>
 
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, marginBottom: 18 }}>
-              <thead>
-                <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--surface-2)' }}>
-                  <th style={{ padding: '8px 10px', textAlign: 'left' }}>Item</th>
-                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Previous</th>
-                  <th style={{ padding: '8px 8px', textAlign: 'right' }}>Received</th>
-                  <th style={{ padding: '8px 10px', textAlign: 'right' }}>Total Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {selectedPurchaseDetail.items?.map((it, idx) => (
-                  <React.Fragment key={it.id || idx}>
-                    <tr>
-                      <td style={{ padding: '8px 10px 2px', fontWeight: 700 }}>
-                        {it.item_name}
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{it.item_code}</div>
-                      </td>
-                      <td style={{ padding: '8px 8px 2px', textAlign: 'right' }}>
-                        {it.previous_quantity === null || it.previous_quantity === undefined ? '—' : `${fmtQty(it.previous_quantity)} ${it.unit}`}
-                      </td>
-                      <td style={{ padding: '8px 8px 2px', textAlign: 'right', fontWeight: 700, color: '#059669' }}>
-                        +{fmtQty(it.quantity)} {it.unit}
-                      </td>
-                      <td style={{ padding: '8px 10px 2px', textAlign: 'right', fontWeight: 700 }}>
-                        {BRAND_CURRENCY}{fmtMoney(it.total_price)}
-                      </td>
-                    </tr>
-                    <tr style={{ borderBottom: '1px solid var(--surface-2)' }}>
-                      <td colSpan={4} style={{ padding: '2px 10px 8px', textAlign: 'right', color: 'var(--text-secondary)' }}>
-                        Per item price: <strong>{BRAND_CURRENCY}{fmtMoney(it.unit_price, 4)}</strong> / {it.unit}
-                      </td>
-                    </tr>
-                  </React.Fragment>
-                ))}
-              </tbody>
-            </table>
+            <div className="pd-items">
+              {selectedPurchaseDetail.items?.map((it, idx) => (
+                <div key={it.id || idx} className="pd-item">
+                  <div className="pd-line">
+                    <strong>{it.item_name}</strong>
+                    <strong>{BRAND_CURRENCY}{fmtMoney(it.total_price)}</strong>
+                  </div>
+                  <div className="pd-line">
+                    <span>
+                      {it.previous_quantity !== null && it.previous_quantity !== undefined && <>Previous: {fmtQty(it.previous_quantity)} {it.unit} • </>}
+                      Received: <strong className="is-in">+{fmtQty(it.quantity)} {it.unit}</strong>
+                      {num(it.purchase_quantity) > 0 && ` (${fmtQty(it.purchase_quantity)} ${it.purchase_unit} × ${Number(it.purchase_factor)})`}
+                    </span>
+                    <span>
+                      {num(it.purchase_quantity) > 0 && <>{BRAND_CURRENCY}{fmtMoney(num(it.total_price) / num(it.purchase_quantity), 4)} / {it.purchase_unit} • </>}
+                      {BRAND_CURRENCY}{fmtMoney(it.unit_price, 4)} / {it.unit}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <section className="purchase-invoice is-detail">
+              <strong><Paperclip size={14} /> Invoice</strong>
+              {selectedPurchaseDetail.attachments.length === 0 && selectedPurchaseDetail.unsentFiles.length === 0 && !canCreatePurchase && <span className="pit-sub">No invoice files.</span>}
+              <InvoiceFiles
+                saved={selectedPurchaseDetail.attachments} pending={selectedPurchaseDetail.unsentFiles} busy={uploading}
+                onAdd={canCreatePurchase ? files => addSavedFiles(selectedPurchaseDetail.purchase.id, files) : undefined}
+                onRemoveSaved={canCreatePurchase ? removeSavedFile : undefined}
+              />
+              {selectedPurchaseDetail.unsentFiles.length > 0 && (
+                <button type="button" className="store-btn store-btn-primary" disabled={uploading} onClick={() => addSavedFiles(selectedPurchaseDetail.purchase.id, selectedPurchaseDetail.unsentFiles)}>
+                  Upload the {selectedPurchaseDetail.unsentFiles.length} file(s) again
+                </button>
+              )}
+            </section>
+            </div>
+
+            <div className="store-modal-footer" style={{ justifyContent: 'space-between' }}>
               <div style={{ fontSize: 16, fontWeight: 800, color: 'var(--secondary)' }}>
                 Total: {BRAND_CURRENCY}{parseFloat(selectedPurchaseDetail.purchase?.total_amount).toFixed(2)}
               </div>
-              <button className="btn btn-secondary" onClick={() => setSelectedPurchaseDetail(null)}>
+              <button type="button" className="store-btn store-btn-secondary" disabled={uploading} onClick={() => setSelectedPurchaseDetail(null)}>
                 Close
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {showAddSupplier && <SupplierFormModal onClose={() => setShowAddSupplier(false)} onSaved={handleSupplierAdded} />}
 
       {/* Add New Item Requisition Modal (auto-attaches selected vendor) */}
       <AddNewItemRequestModal

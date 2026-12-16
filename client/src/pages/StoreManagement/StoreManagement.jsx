@@ -6,7 +6,7 @@ import './storeManagement.css';
 import { 
   LayoutDashboard, 
   ClipboardCheck, 
-  History, 
+  Boxes, 
   ShoppingBag, 
   Truck, 
   Package, 
@@ -51,13 +51,13 @@ export default function StoreManagement({ user: propUser }) {
   const activeView = STORE_VIEWS.find(v => v.id === viewAs) || STORE_VIEWS[0];
 
   // Exact requested 10-tab navigation order:
-  // 1. Dashboard, 2. Purchases, 3. Stock Entry, 4. Stock History, 5. Suppliers,
+  // 1. Dashboard, 2. Purchases, 3. Stock Entry, 4. In Stock, 5. Suppliers,
   // 6. Store Items, 7. Requisitions, 8. Consumption, 9. Price Trends, 10. Store Settings
   const allTabs = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'purchases', label: 'Purchases', icon: ShoppingBag },
     { id: 'entry', label: 'Stock Entry', icon: ClipboardCheck },
-    { id: 'history', label: 'Stock History', icon: History },
+    { id: 'history', label: 'In Stock', icon: Boxes },
     { id: 'vendors', label: 'Suppliers', icon: Truck },
     { id: 'items', label: 'Store Items', icon: Package },
     { id: 'requests', label: 'Requisitions', icon: GitPullRequest },
@@ -93,7 +93,7 @@ export default function StoreManagement({ user: propUser }) {
   // tabs move to a fixed bottom bar (icons + short labels). It hides while typing so it
   // never covers an input.
   const isStoreUserRole = userRole === 'store man' || userRole === 'data entry';
-  const SHORT_LABELS = { purchases: 'Purchase', entry: 'Stock Entry', history: 'History', items: 'Items' };
+  const SHORT_LABELS = { purchases: 'Purchase', entry: 'Stock Entry', history: 'In Stock', items: 'Items' };
   const [typing, setTyping] = useState(false);
   React.useEffect(() => {
     if (!isStoreUserRole) return undefined;

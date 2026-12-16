@@ -4,14 +4,39 @@ const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
-const { num, r2, priceLine } = require('./stockMath');
+const { num, r2, r4, priceLine, sameUnit, purchaseUnits, convertLine } = require('./stockMath');
 const { lockItems, receivePurchase } = require('./stockLedger');
+const { attachmentsOf, removeFiles } = require('./purchaseFiles');
 
 // Validated lines with their prices. The price the user typed (total or per item) is saved
 // exactly as typed; only the other one is calculated.
-function purchaseLines(items) {
+// A line with purchase_quantity was bought in one of the item's purchase units: its quantity is
+// converted to the stock unit here, with the conversion saved on the item.
+const boughtQuantity = (it) => num(it.purchase_quantity) || num(it.quantity);
+
+async function purchaseLines(db, items) {
+  const ids = Array.from(new Set(items.map(it => parseInt(it.item_id, 10)).filter(Number.isFinite)));
+  const rows = (await db.query(`
+    SELECT id, name, primary_unit, secondary_unit, unit_conversion_ratio, convert_purchases, pack_unit, pack_size
+    FROM store_items WHERE id = ANY($1::int[])`, [ids])).rows;
+  const byId = Object.fromEntries(rows.map(r => [r.id, r]));
   return items.map(it => {
-    const p = priceLine({ quantity: it.quantity, total: it.total_price, unit: it.unit_price, source: it.price_source });
+    const item = byId[parseInt(it.item_id, 10)];
+    let p;
+    let bought = { purchase_unit: null, purchase_quantity: null, purchase_factor: null };
+    if (num(it.purchase_quantity) > 0) {
+      const option = item && purchaseUnits(item).find(o => sameUnit(o.unit, it.purchase_unit));
+      // The user saw a converted quantity: it must be the one that is saved.
+      if (!option || (it.purchase_factor !== undefined && r4(it.purchase_factor) !== option.factor)) {
+        const err = new Error(`The units of ${item?.name || 'an item'} have changed since this purchase was entered. Open it again and check the quantity.`);
+        err.status = 400;
+        throw err;
+      }
+      p = convertLine({ purchaseQuantity: it.purchase_quantity, factor: option.factor, total: it.total_price, unit: it.unit_price, source: it.price_source });
+      bought = { purchase_unit: option.unit, purchase_quantity: p.purchaseQuantity, purchase_factor: option.factor };
+    } else {
+      p = priceLine({ quantity: it.quantity, total: it.total_price, unit: it.unit_price, source: it.price_source });
+    }
     if (!(p.quantity > 0) || p.unitPrice < 0 || p.totalPrice < 0) {
       const err = new Error('Every item needs a quantity above 0 and a price of 0 or more.');
       err.status = 400;
@@ -19,7 +44,8 @@ function purchaseLines(items) {
     }
     const taxRate = num(it.tax_rate);
     const tax = r2(p.totalPrice * taxRate / 100);
-    return { ...it, item_id: parseInt(it.item_id, 10), ...p, taxRate, tax, lineTotal: r2(p.totalPrice + tax) };
+    const unit = bought.purchase_unit ? item.primary_unit : (it.unit || item?.primary_unit || 'KG');
+    return { ...it, item_id: parseInt(it.item_id, 10), ...p, ...bought, unit, taxRate, tax, lineTotal: r2(p.totalPrice + tax) };
   });
 }
 
@@ -35,15 +61,17 @@ async function receiveLines(client, { purchase, lines, vendorName, userName }) {
     await client.query(`
       INSERT INTO store_purchase_items (
         purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount,
-        total_price, expiry_date, batch_number, notes, previous_quantity
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        total_price, expiry_date, batch_number, notes, previous_quantity,
+        purchase_unit, purchase_quantity, purchase_factor
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
     `, [
       purchase.id, l.item_id, l.quantity, l.unit || 'KG', l.unitPrice, l.taxRate, l.tax, l.lineTotal,
-      l.expiry_date || null, l.batch_number || null, l.notes || null, previousQuantity
+      l.expiry_date || null, l.batch_number || null, l.notes || null, previousQuantity,
+      l.purchase_unit, l.purchase_quantity, l.purchase_factor
     ]);
     await client.query(
-      'UPDATE store_items SET last_purchase_price = $1, default_vendor_id = COALESCE(default_vendor_id, $2), updated_at = NOW() WHERE id = $3',
-      [l.unitPrice, purchase.vendor_id, l.item_id]
+      'UPDATE store_items SET last_purchase_price = $1, updated_at = NOW() WHERE id = $2',
+      [l.unitPrice, l.item_id]
     );
     await client.query(`
       INSERT INTO store_vendor_items (vendor_id, item_id, last_quoted_price)
@@ -92,11 +120,12 @@ router.get('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'man
         to_char(p.invoice_date, 'YYYY-MM-DD') as invoice_date,
         COALESCE(v.name, p.vendor_name, 'Deleted supplier') as vendor_name,
         v.phone as vendor_phone,
+        (SELECT COUNT(*)::int FROM store_purchase_attachments pa WHERE pa.purchase_id = p.id) as attachments_count,
         sl.name as store_name
       FROM store_purchases p
       LEFT JOIN store_vendors v ON p.vendor_id = v.id
       JOIN store_locations sl ON p.store_id = sl.id
-      WHERE p.status != 'Draft'
+      WHERE p.status NOT IN ('Draft', 'Cancelled')
     `;
     const params = [];
 
@@ -230,7 +259,8 @@ router.get('/drafts/active', authenticateToken, requireStoreRoles(['admin', 'dev
 
     const draft = dRes.rows[0];
     const itemsRes = await pool.query(`
-      SELECT pi.*, COALESCE(si.name, pi.item_name) as item_name, COALESCE(si.item_code, pi.item_code) as item_code, sc.name as category_name
+      SELECT pi.*, COALESCE(si.name, pi.item_name) as item_name, COALESCE(si.item_code, pi.item_code) as item_code, sc.name as category_name,
+        si.primary_unit, si.secondary_unit, si.unit_conversion_ratio, si.convert_purchases, si.pack_unit, si.pack_size
       FROM store_purchase_items pi
       LEFT JOIN store_items si ON pi.item_id = si.id
       LEFT JOIN store_categories sc ON si.category_id = sc.id
@@ -238,7 +268,7 @@ router.get('/drafts/active', authenticateToken, requireStoreRoles(['admin', 'dev
       ORDER BY pi.id ASC
     `, [draft.id]);
 
-    res.json({ draft, items: itemsRes.rows });
+    res.json({ draft, items: itemsRes.rows, attachments: await attachmentsOf(pool, draft.id) });
   } catch (err) {
     console.error('Error restoring active draft:', err);
     res.status(500).json({ error: 'Failed to restore active draft' });
@@ -271,13 +301,8 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
   try {
     await client.query('BEGIN');
 
-    const safeItems = Array.isArray(items) ? items.filter(it => it.item_id && parseFloat(it.quantity) > 0) : [];
-    let subtotal = 0;
-    for (const it of safeItems) {
-      const qty = parseFloat(it.quantity) || 0;
-      subtotal += priceLine({ quantity: qty, total: it.total_price, unit: it.unit_price, source: it.price_source }).totalPrice;
-    }
-    subtotal = Math.round(subtotal * 100) / 100;
+    const lines = await purchaseLines(client, Array.isArray(items) ? items.filter(it => it.item_id && boughtQuantity(it) > 0) : []);
+    const subtotal = r2(lines.reduce((s, l) => s + l.totalPrice, 0));
 
     const userName = req.user?.username || req.user?.name || 'Store Staff';
     const completedCatsJson = JSON.stringify(Array.isArray(completed_categories) ? completed_categories : []);
@@ -323,14 +348,13 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
       draftRow = ins.rows[0];
     }
 
-    for (const it of safeItems) {
-      const qty = parseFloat(it.quantity);
-      const { totalPrice: lineTotal, unitPrice } = priceLine({ quantity: qty, total: it.total_price, unit: it.unit_price, source: it.price_source });
+    for (const l of lines) {
       await client.query(`
         INSERT INTO store_purchase_items (
-          purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount, total_price
-        ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6)
-      `, [draftRow.id, it.item_id, qty, it.unit || 'KG', unitPrice, lineTotal]);
+          purchase_id, item_id, quantity, unit, unit_price, tax_rate, tax_amount, total_price,
+          purchase_unit, purchase_quantity, purchase_factor
+        ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, $8, $9)
+      `, [draftRow.id, l.item_id, l.quantity, l.unit, l.unitPrice, l.totalPrice, l.purchase_unit, l.purchase_quantity, l.purchase_factor]);
     }
 
     await client.query('COMMIT');
@@ -338,7 +362,7 @@ router.post('/draft', authenticateToken, requireStoreRoles(['admin', 'developer'
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error saving draft purchase:', err);
-    res.status(500).json({ error: 'Failed to save draft purchase: ' + err.message });
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to save draft purchase: ' + err.message });
   } finally {
     client.release();
   }
@@ -357,7 +381,9 @@ router.delete('/drafts/:id', authenticateToken, requireStoreRoles(['admin', 'dev
     const access = await enforceBranchAccess(req, res, { branch: check.rows[0].branch, store_id: check.rows[0].store_id });
     if (!access.ok) return;
 
-    await pool.query("DELETE FROM store_purchases WHERE id = $1 AND status = 'Draft'", [id]);
+    const files = await attachmentsOf(pool, id);
+    const gone = await pool.query("DELETE FROM store_purchases WHERE id = $1 AND status = 'Draft'", [id]);
+    if (gone.rowCount > 0) removeFiles(files.map(f => f.stored_name));
     res.json({ success: true, message: 'Draft deleted' });
   } catch (err) {
     console.error('Error deleting draft:', err);
@@ -409,7 +435,8 @@ router.get('/:id', authenticateToken, requireStoreRoles(['admin', 'developer', '
 
     res.json({
       purchase: pRes.rows[0],
-      items: itemsRes.rows
+      items: itemsRes.rows,
+      attachments: await attachmentsOf(pool, id)
     });
   } catch (err) {
     console.error('Error fetching purchase details:', err);
@@ -442,9 +469,23 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
   const access = await enforceBranchAccess(req, res, { branch, store_id: resolvedStoreId });
   if (!access.ok) return;
 
+  // The same save sent again (double tap, lost reply) returns the purchase it already made
+  const requestKey = String(req.body.request_key || '').trim().slice(0, 80) || null;
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    if (requestKey) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('store_purchase_key'), hashtext($1))", [requestKey]);
+      const saved = (await client.query('SELECT * FROM store_purchases WHERE request_key = $1 AND store_id = $2', [requestKey, resolvedStoreId])).rows[0];
+      if (saved) {
+        await client.query('ROLLBACK');
+        return res.json({
+          success: true, already_saved: true, purchase: saved,
+          message: `This purchase was already saved as ${saved.purchase_number}. It was not added again.`
+        });
+      }
+    }
 
     // 1. Verify vendor and store
     const vCheck = await client.query('SELECT name, branches FROM store_vendors WHERE id = $1', [vendor_id]);
@@ -465,7 +506,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
     // Check duplicate invoice number for the same vendor
     if (invoice_number && invoice_number.trim()) {
       const dupCheck = await client.query(
-        'SELECT id, purchase_number FROM store_purchases WHERE vendor_id = $1 AND LOWER(TRIM(invoice_number)) = LOWER(TRIM($2))',
+        'SELECT id, purchase_number FROM store_purchases WHERE vendor_id = $1 AND LOWER(TRIM(invoice_number)) = LOWER(TRIM($2)) AND status <> \'Cancelled\'',
         [vendor_id, invoice_number.trim()]
       );
       if (dupCheck.rows.length > 0) {
@@ -486,7 +527,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
     const userName = req.user?.username || req.user?.name || 'Store Staff';
 
     // 2. Calculate totals
-    const lines = purchaseLines(items);
+    const lines = await purchaseLines(client, items);
     const subtotal = r2(lines.reduce((s, l) => s + l.totalPrice, 0));
     const totalTax = r2(lines.reduce((s, l) => s + l.tax, 0));
     const totalAmount = r2(subtotal + totalTax);
@@ -497,14 +538,14 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
       INSERT INTO store_purchases (
         purchase_number, vendor_id, store_id, branch, invoice_number, invoice_date,
         delivery_date, subtotal, tax_amount, total_amount, payment_method, payment_status,
-        status, received_by_user_id, received_by_name, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Received', $13, $14, $15)
+        status, received_by_user_id, received_by_name, notes, request_key
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Received', $13, $14, $15, $16)
       RETURNING *, to_char(invoice_date, 'YYYY-MM-DD') AS invoice_date_str
     `, [
       purchaseNum, vendor_id, resolvedStoreId, finalBranch, invoice_number?.trim() || null,
       invoice_date, delivery_date || invoice_date, subtotal, totalTax, totalAmount,
       payment_method || 'Cash', payment_status || (payment_method === 'Cash' ? 'Paid' : 'Unpaid'),
-      req.user?.id || null, userName, notes || null
+      req.user?.id || null, userName, notes || null, requestKey
     ]);
 
     const createdPurchase = pIns.rows[0];
@@ -613,13 +654,13 @@ router.post('/:id/complete', authenticateToken, requireStoreRoles(['admin', 'dev
       const dbItems = await client.query('SELECT * FROM store_purchase_items WHERE purchase_id = $1', [id]);
       finalItems = dbItems.rows;
     }
-    const activeItems = finalItems.filter(it => it.item_id && parseFloat(it.quantity) > 0);
+    const activeItems = finalItems.filter(it => it.item_id && boughtQuantity(it) > 0);
     if (activeItems.length === 0) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'At least one item with Quantity Received > 0 is required to complete purchase.' });
     }
 
-    const lines = purchaseLines(activeItems);
+    const lines = await purchaseLines(client, activeItems);
     const totalAmount = r2(lines.reduce((s, l) => s + l.lineTotal, 0));
     const purchaseNum = await generatePurchaseNumber(client);
     const userName = req.user?.username || req.user?.name || 'Store Staff';

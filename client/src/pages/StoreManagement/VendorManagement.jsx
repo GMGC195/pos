@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import { 
   Users, 
@@ -19,7 +20,7 @@ import {
   Trash2
 } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
-import BranchCheckboxes from './BranchCheckboxes';
+import SupplierFormModal from './SupplierFormModal';
 import { BRANCH_CHOICES, CANONICAL_BRANCHES, branchesOf } from './storeUtils';
 
 export default function VendorManagement({ user }) {
@@ -32,12 +33,7 @@ export default function VendorManagement({ user }) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
 
-  // Modals
-  const [showModal, setShowModal] = useState(false);
-  const [editingVendor, setEditingVendor] = useState(null);
-  const [saving, setSaving] = useState(false);
-  const [allStoreItems, setAllStoreItems] = useState([]);
-  const [selectedItemIds, setSelectedItemIds] = useState([]);
+  const [editing, setEditing] = useState(null); // { vendor } (vendor = null: a new one)
 
   // Ledger / Payment Modal
   const [selectedVendorLedger, setSelectedVendorLedger] = useState(null);
@@ -49,19 +45,6 @@ export default function VendorManagement({ user }) {
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentNotes, setPaymentNotes] = useState('');
   const [submittingPayment, setSubmittingPayment] = useState(false);
-
-  // Form State
-  const [name, setName] = useState('');
-  const [contactPerson, setContactPerson] = useState('');
-  const [phone, setPhone] = useState('');
-  const [whatsapp, setWhatsapp] = useState('');
-  const [email, setEmail] = useState('');
-  const [address, setAddress] = useState('');
-  const [taxNumber, setTaxNumber] = useState('');
-  const [paymentTerms, setPaymentTerms] = useState('Cash');
-  const [notes, setNotes] = useState('');
-  // Branches the supplier serves (R1/R2/R3); all three by default
-  const [vendorBranches, setVendorBranches] = useState([...CANONICAL_BRANCHES]);
 
   const fetchVendors = async () => {
     setLoading(true);
@@ -82,46 +65,6 @@ export default function VendorManagement({ user }) {
     fetchVendors();
   }, [statusFilter]);
 
-  useEffect(() => {
-    axios.get('/api/store/items?status=Active').then(r => setAllStoreItems(r.data || [])).catch(() => {});
-  }, []);
-
-  const handleOpenModal = async (vendor = null) => {
-    if (vendor) {
-      setEditingVendor(vendor);
-      setName(vendor.name || '');
-      setContactPerson(vendor.contact_person || '');
-      setPhone(vendor.phone || '');
-      setWhatsapp(vendor.whatsapp || '');
-      setEmail(vendor.email || '');
-      setAddress(vendor.address || '');
-      setTaxNumber(vendor.tax_number || '');
-      setPaymentTerms(vendor.payment_terms || 'Cash');
-      setNotes(vendor.notes || '');
-      setVendorBranches(branchesOf(vendor));
-      try {
-        const res = await axios.get(`/api/store/vendors/${vendor.id}/items`);
-        setSelectedItemIds((res.data || []).map(it => it.item_id));
-      } catch {
-        setSelectedItemIds([]);
-      }
-    } else {
-      setEditingVendor(null);
-      setName('');
-      setContactPerson('');
-      setPhone('');
-      setWhatsapp('');
-      setEmail('');
-      setAddress('');
-      setTaxNumber('');
-      setPaymentTerms('Cash');
-      setNotes('');
-      setVendorBranches([...CANONICAL_BRANCHES]);
-      setSelectedItemIds([]);
-    }
-    setShowModal(true);
-  };
-
   const handleDeleteVendor = async (vendor) => {
     if (!window.confirm(`Delete or deactivate supplier "${vendor.name}"?`)) return;
     try {
@@ -133,45 +76,6 @@ export default function VendorManagement({ user }) {
     }
   };
 
-  const handleSaveVendor = async (e) => {
-    e.preventDefault();
-    if (!name.trim()) return toast.error('Vendor name is required');
-    if (vendorBranches.length === 0) return toast.error('Select at least one branch (R1, R2 or R3) for this supplier');
-
-    setSaving(true);
-    try {
-      const payload = {
-        name,
-        contact_person: contactPerson,
-        phone,
-        whatsapp,
-        email,
-        address,
-        tax_number: taxNumber,
-        payment_terms: paymentTerms,
-        notes,
-        branches: vendorBranches,
-        item_ids: selectedItemIds
-      };
-
-      if (editingVendor) {
-        await axios.put(`/api/store/vendors/${editingVendor.id}`, payload);
-        toast.success('Vendor profile updated successfully');
-      } else {
-        await axios.post('/api/store/vendors', payload);
-        toast.success('New vendor created successfully');
-      }
-
-      setShowModal(false);
-      await fetchVendors();
-    } catch (err) {
-      console.error('Error saving vendor:', err);
-      toast.error(err.response?.data?.error || 'Failed to save vendor');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   // Open Vendor Ledger Statement
   const handleOpenLedger = async (vendor) => {
     setSelectedVendorLedger(vendor);
@@ -179,7 +83,7 @@ export default function VendorManagement({ user }) {
     try {
       const res = await axios.get(`/api/store/vendors/${vendor.id}/ledger`);
       setLedgerTransactions(res.data.transactions || []);
-    } catch (err) {
+    } catch {
       toast.error('Failed to load vendor ledger');
     } finally {
       setLoadingLedger(false);
@@ -284,7 +188,7 @@ export default function VendorManagement({ user }) {
         {canWrite && (
         <button
           className="btn btn-primary"
-          onClick={() => handleOpenModal()}
+          onClick={() => setEditing({ vendor: null })}
           style={{
             fontWeight: 800,
             display: 'flex',
@@ -301,7 +205,7 @@ export default function VendorManagement({ user }) {
 
       {/* Vendors Table */}
       <div className="card table-container" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflow: 'hidden' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
+        <CardTable style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
           <thead>
             <tr style={{ background: 'var(--surface)', borderBottom: '1.5px solid var(--surface-2)', color: 'var(--text-secondary)' }}>
               <th style={{ padding: '12px 16px', fontWeight: 800 }}>Vendor Name</th>
@@ -394,7 +298,7 @@ export default function VendorManagement({ user }) {
                       <>
                         <button
                           className="btn btn-outline"
-                          onClick={() => handleOpenModal(v)}
+                          onClick={() => setEditing({ vendor: v })}
                           style={{ padding: '6px 10px', fontSize: 12 }}
                           title="Edit Supplier & Menu Items"
                         >
@@ -416,219 +320,15 @@ export default function VendorManagement({ user }) {
               ))
             )}
           </tbody>
-        </table>
+        </CardTable>
       </div>
 
-      {/* Add / Edit Vendor Modal */}
-      {showModal && (
-        <div style={{
-          position: 'fixed', inset: 0,
-          background: 'rgba(0,0,0,0.6)',
-          backdropFilter: 'blur(4px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 10000, padding: 20
-        }}>
-          <div className="card" style={{ maxWidth: 520, width: '100%', padding: 24, borderRadius: 14, background: 'var(--white)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-              <h3 style={{ fontSize: 18, fontWeight: 800, margin: 0, color: 'var(--text-primary)' }}>
-                {editingVendor ? 'Edit Vendor Profile' : 'Add New Vendor'}
-              </h3>
-              <button onClick={() => setShowModal(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
-                <X size={20} />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveVendor} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                  Company / Vendor Name <span style={{ color: '#ef4444' }}>*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Almarai Dairy Co."
-                  value={name}
-                  onChange={e => setName(e.target.value)}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                />
-              </div>
-
-              {/* Branches: the supplier is offered only in the branches ticked here */}
-              <BranchCheckboxes value={vendorBranches} onChange={setVendorBranches} label="Supplies Branches" />
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    Contact Person
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Tariq Khan"
-                    value={contactPerson}
-                    onChange={e => setContactPerson(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    Phone / Mobile
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. +966 50 123 4567"
-                    value={phone}
-                    onChange={e => setPhone(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    WhatsApp
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. +966 50 123 4567"
-                    value={whatsapp}
-                    onChange={e => setWhatsapp(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    Email Address
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="e.g. sales@vendor.com"
-                    value={email}
-                    onChange={e => setEmail(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    Tax / VAT Number
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="15-digit Tax ID"
-                    value={taxNumber}
-                    onChange={e => setTaxNumber(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                    Payment Terms
-                  </label>
-                  <select
-                    value={paymentTerms}
-                    onChange={e => setPaymentTerms(e.target.value)}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                  >
-                    <option value="Cash">Cash on Delivery</option>
-                    <option value="Credit 15 Days">Credit 15 Days</option>
-                    <option value="Credit 30 Days">Credit 30 Days</option>
-                    <option value="Bank Transfer">Bank Transfer</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
-                  Address / Location Notes
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Makkah Industrial Area, Warehouse #12"
-                  value={address}
-                  onChange={e => setAddress(e.target.value)}
-                  style={{ width: '100%', padding: '9px 12px', borderRadius: 6, border: '1.5px solid var(--surface-2)', outline: 'none', fontSize: 13 }}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
-                  Supplied Menu Items ({selectedItemIds.length} selected)
-                </label>
-                <div style={{
-                  maxHeight: 150,
-                  overflowY: 'auto',
-                  border: '1.5px solid var(--surface-2)',
-                  borderRadius: 8,
-                  padding: 8,
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
-                  gap: 6,
-                  background: 'var(--surface)'
-                }}>
-                  {allStoreItems.length === 0 ? (
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No active store items found.</span>
-                  ) : allStoreItems.map(it => {
-                    const checked = selectedItemIds.includes(it.id);
-                    return (
-                      <label
-                        key={it.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          fontSize: 12,
-                          padding: '4px 8px',
-                          borderRadius: 6,
-                          background: checked ? 'rgba(244, 180, 0, 0.14)' : 'white',
-                          border: checked ? '1px solid var(--primary)' : '1px solid var(--surface-2)',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            setSelectedItemIds(prev =>
-                              checked ? prev.filter(x => x !== it.id) : [...prev, it.id]
-                            );
-                          }}
-                        />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {it.name} ({it.primary_unit})
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={saving}
-                  onClick={() => setShowModal(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={saving}
-                  style={{ fontWeight: 800 }}
-                >
-                  {saving ? 'Saving...' : editingVendor ? 'Update Vendor' : 'Create Vendor'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {editing && (
+        <SupplierFormModal
+          vendor={editing.vendor}
+          onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); fetchVendors(); }}
+        />
       )}
 
       {/* Vendor Ledger / Statement Modal */}
@@ -707,7 +407,7 @@ export default function VendorManagement({ user }) {
                     </tr>
                   ) : (
                     ledgerTransactions.map((tx, idx) => {
-                      const isBill = tx.transaction_type === 'PURCHASE_BILL';
+                      const isBill = ['PURCHASE_BILL', 'PAYMENT_REFUND'].includes(tx.transaction_type); // adds to the balance
                       return (
                         <tr key={idx} style={{ borderBottom: '1px solid var(--surface-2)' }}>
                           <td style={{ padding: '8px 10px', color: 'var(--text-secondary)' }}>

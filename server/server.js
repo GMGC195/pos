@@ -1133,6 +1133,9 @@ app.options('*', cors());
 
 app.use(express.json({ limit: '10mb' }));
 
+// Invoices of purchases are only sent to signed-in store users (routes/store/purchaseFiles.js)
+app.use('/uploads/store-invoices', (req, res) => res.status(404).end());
+
 // Serve uploads directory statically
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 

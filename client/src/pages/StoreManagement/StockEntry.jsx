@@ -1,1008 +1,542 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from '../../api';
 import toast from 'react-hot-toast';
-import {
-  Clock,
-  Save,
-  CheckCircle2,
-  RotateCcw,
-  Search,
-  Lock,
-  Info,
-  Calendar,
-  Building2,
-  RefreshCw,
-  Trash2
-} from 'lucide-react';
-import { BRAND_CURRENCY } from '../../branding';
+import { ArrowRight, Building2, Check, CheckCircle2, Lock, Plus, RefreshCw, RotateCcw, Save, Search, Trash2 } from 'lucide-react';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import AddNewItemRequestModal from './AddNewItemRequestModal';
 import { useStore } from '../../contexts/StoreContext';
-import EntryItemsTable from './EntryItemsTable';
+import CountRow from './CountRow';
+import RowMenu from './RowMenu';
+import StockAddEntries, { AddStockModal } from './StockAddEntries';
+import { ReopenShiftDialog, SubmitShiftDialog } from './StockEntryDialogs';
+import StockPeriodSummary from './StockPeriodSummary';
+import useCountDraft, { draftsSettled } from './useCountDraft';
+import usePhone from './usePhone';
+import useStockPeriod from './useStockPeriod';
 import useStockSync from './useStockSync';
-import { fmtQty, num, r3, stockMath } from './stockMath';
+import { dateText } from './stockPeriodText';
+import {
+  FIELDS, categoryOf, categoryProgress, editRow, inVendor, isDone, isFilled, nextPending, payloadOf, problemOf, resetRow, restoreRow, snapshotOf, toRow
+} from './countRows';
+import { fmtQty, num, r3 } from './stockMath';
 
-const isFilled = (v) => v !== '' && v !== null && v !== undefined;
-
-// Consumed = Previous + Received − In-Hand. An empty In-Hand means "not counted": nothing is
-// consumed and the item is not saved.
-function rowMath(it) {
-  const entered = isFilled(it.in_hand_count);
-  const available = r3(num(it.previous_stock) + num(it.received_stock));
-  return {
-    entered,
-    ...stockMath({ previous: it.previous_stock, received: it.received_stock, inHand: entered ? it.in_hand_count : available })
-  };
-}
-
-// The three quantities of a stock entry, all editable
-const FIELDS = [
-  { key: 'previous_stock', label: 'Previous', math: 'previous' },
-  { key: 'received_stock', label: 'Received', math: 'received' },
-  { key: 'in_hand_count', label: 'In-Hand', math: 'inHand' }
-];
+const ALL = 'All';
 
 function isTodayOrYesterdaySaudi(dateStr) {
-  if (!dateStr) return false;
   const today = getSaudiTodayDate();
-  const [y, m, d] = today.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  dt.setUTCDate(dt.getUTCDate() - 1);
-  const yesterday = dt.toISOString().slice(0, 10);
+  const yesterday = new Date(new Date(`${today}T00:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
   return dateStr === today || dateStr === yesterday;
 }
+const matchesSearch = (it, search) => {
+  const q = search.trim().toLowerCase();
+  return !q || [it.item_name, it.item_code, it.arabic_name].some(v => v && v.toLowerCase().includes(q));
+};
 
-export default function StockEntry({ 
-  selectedBranch, 
-  user 
-}) {
-  const [entryDate, setEntryDate] = useState(() => getSaudiTodayDate());
-  const [shift, setShift] = useState('Day'); // 'Day' | 'Night'
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
+// Every delivery of the branch, with add / edit / delete
+function EntriesView({ branch, refreshKey, onChanged }) {
+  const stock = useStockPeriod({ url: '/api/store/inventory/summary', params: { branch }, refreshKey });
   const [search, setSearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('All');
+  return (
+    <>
+      <StockPeriodSummary stock={stock} cards={false} />
+      <div className="se-search">
+        <Search size={16} aria-hidden="true" />
+        <input type="text" className="store-form-input" placeholder="Search item name or code…" aria-label="Search" value={search} onChange={e => setSearch(e.target.value)} />
+      </div>
+      <StockAddEntries
+        branch={branch}
+        from={stock.isTotal ? null : stock.current?.from}
+        to={stock.isTotal ? null : stock.current?.to}
+        ready={stock.isTotal || !!stock.current}
+        matches={it => matchesSearch(it, search)}
+        refreshKey={refreshKey}
+        onChanged={onChanged}
+      />
+    </>
+  );
+}
 
-  // Sheet Data
-  const [storeDetails, setStoreDetails] = useState(null);
-  const [existingEntry, setExistingEntry] = useState(null);
-  const [items, setItems] = useState([]);
-  const [isSubmitted, setIsSubmitted] = useState(false);
-
-  // Modals
-  const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [showReopenModal, setShowReopenModal] = useState(false);
-  const [showNewItemReqModal, setShowNewItemReqModal] = useState(false);
-  const [reopenReason, setReopenReason] = useState('');
-  const [reopening, setReopening] = useState(false);
+// Stock Entry: the physical count of a branch, category by category. Saved rows are in the stock
+// at once; everything else typed here is kept as a draft (useCountDraft) and continued later.
+export default function StockEntry({ selectedBranch, user }) {
+  const [entryDate, setEntryDate] = useState(() => getSaudiTodayDate());
+  const [shift, setShift] = useState('Day');
+  const [loading, setLoading] = useState(true);
+  const [sheet, setSheet] = useState(null); // { key, store, entry, is_submitted, vendors, unfinished }
+  const [rows, setRows] = useState([]);
+  const [vendor, setVendor] = useState(ALL);
+  const [category, setCategory] = useState(ALL);
+  const [search, setSearch] = useState('');
+  const [showProblems, setShowProblems] = useState(false);
   const [savingScope, setSavingScope] = useState(null);
-  const [breakdown, setBreakdown] = useState([]); // newly received items of the saved entry
-  const [showAllItems, setShowAllItems] = useState(false);
+  const [view, setView] = useState('count'); // 'count' | 'entries'
+  const [dialog, setDialog] = useState(null); // 'submit' | 'reopen' | 'newItem' | 'addStock'
+  const [entriesKey, setEntriesKey] = useState(0);
   const loadIdRef = useRef(0);
+  const firstLoadRef = useRef(true);
+  const listRef = useRef(null);
+  const catsRef = useRef(null);
+  const hasDraftRef = useRef(false); // the server has a draft of this sheet
+  const draftSentRef = useRef(null);
+  const phone = usePhone();
+  const { status: draftStatus, keep: keepDraft, flush: flushDraft, cancel: cancelDraft } = useCountDraft();
   const { registerUnsavedGuard, requestLeave } = useStore();
 
-  const userRole = (user?.role || '').trim().toLowerCase();
-  const isAdminOrDev = ['admin', 'developer'].includes(userRole);
-  const isOperationalRole = ['store man', 'data entry'].includes(userRole);
-  const isReadOnlyRole = ['management', 'management store'].includes(userRole);
-  const isDateEditable = isAdminOrDev || (isOperationalRole && isTodayOrYesterdaySaudi(entryDate));
-  const canReopenEntry = isAdminOrDev || (isOperationalRole && isTodayOrYesterdaySaudi(entryDate));
-  const isSheetLocked = isSubmitted || isReadOnlyRole || !isDateEditable;
+  const role = (user?.role || '').trim().toLowerCase();
+  const isAdminOrDev = ['admin', 'developer'].includes(role);
+  const canEditDate = isAdminOrDev || (['store man', 'data entry'].includes(role) && isTodayOrYesterdaySaudi(entryDate));
+  const isSubmitted = !!sheet?.is_submitted;
+  const isLocked = isSubmitted || !canEditDate;
+  const isValidBranch = !!selectedBranch && selectedBranch !== ALL && selectedBranch !== 'undefined';
+  const sheetKey = `${selectedBranch}|${entryDate}|${shift}`;
+  const busy = !!savingScope;
 
-  // Load sheet data whenever branch, date or shift changes
-  const isValidBranch = selectedBranch && selectedBranch !== 'All' && selectedBranch !== 'undefined';
+  const stateRef = useRef({});
+  stateRef.current = { rows, vendor, category, savingScope };
 
   // keepEdits: refresh the figures in the background; rows being edited stay as typed
-  const fetchSheetData = useCallback(async ({ keepEdits = false } = {}) => {
+  const loadSheet = useCallback(async ({ keepEdits = false } = {}) => {
+    if (!isValidBranch) return;
     const loadId = ++loadIdRef.current;
-    if (!isValidBranch) {
-      setItems([]);
-      setStoreDetails(null);
-      setExistingEntry(null);
-      setBreakdown([]);
-      setLoading(false);
-      return;
-    }
     if (!keepEdits) setLoading(true);
     try {
-      const res = await axios.get('/api/store/entries/sheet-data', {
-        params: {
-          branch: selectedBranch,
-          entry_date: entryDate,
-          shift
-        }
-      });
-      if (loadId !== loadIdRef.current) return; // a newer date / shift / refresh was requested
-      setStoreDetails(res.data.store);
-      setExistingEntry(res.data.entry);
-      setIsSubmitted(res.data.is_submitted);
-      setBreakdown(res.data.received_breakdown || []);
-      const loaded = res.data.items || [];
+      if (!keepEdits) await draftsSettled();
+      const { data } = await axios.get('/api/store/entries/sheet-data', { params: { branch: selectedBranch, entry_date: entryDate, shift } });
+      if (loadId !== loadIdRef.current) return;
+
+      // Opening the page: go on with today's other shift when that one is unfinished
+      const isFirst = firstLoadRef.current;
+      firstLoadRef.current = false;
+      const otherShift = (data.unfinished || []).find(u => u.entry_date === entryDate);
+      if (isFirst && !data.entry && !data.draft && otherShift) { setShift(otherShift.shift); return; }
+
+      const fresh = (data.items || []).map(toRow);
+      setSheet({ key: `${selectedBranch}|${entryDate}|${shift}`, store: data.store, entry: data.entry, is_submitted: data.is_submitted, vendors: data.vendors || [], unfinished: data.unfinished || [] });
+      setEntriesKey(k => k + 1);
       if (keepEdits) {
-        setItems(prev => {
-          const edited = new Map(prev.filter(it => it.is_edited).map(it => [it.item_id, it]));
-          return loaded.map(it => (edited.has(it.item_id)
-            ? { ...edited.get(it.item_id), current_stock: it.current_stock }
-            : it));
+        setRows(prev => {
+          const edited = new Map(prev.filter(r => r.edited).map(r => [r.item_id, snapshotOf(r)]));
+          return fresh.map(r => (edited.has(r.item_id) ? restoreRow(r, edited.get(r.item_id), { force: true }).row : r));
         });
-      } else {
-        setItems(loaded);
+        return;
       }
+
+      // Continue where this user stopped
+      const draft = data.is_submitted || !canEditDate ? null : data.draft;
+      hasDraftRef.current = !!draft;
+      const snaps = new Map((draft?.rows || []).map(s => [s.item_id, s]));
+      const dropped = [];
+      const restored = fresh.map(r => {
+        if (!snaps.has(r.item_id)) return r;
+        const result = restoreRow(r, snaps.get(r.item_id));
+        if (result.dropped) dropped.push(r.item_name);
+        return result.row;
+      });
+      if (dropped.length > 0) {
+        toast(`Saved by someone else in the meantime, so the saved quantities are shown: ${dropped.slice(0, 4).join(', ')}${dropped.length > 4 ? '…' : ''}`, { duration: 7000 });
+      }
+      const wanted = draft?.vendor ?? stateRef.current.vendor;
+      const nextVendor = (data.vendors || []).some(v => String(v.id) === String(wanted)) ? String(wanted) : ALL;
+      const progress = categoryProgress(restored.filter(inVendor(nextVendor)));
+      const stored = progress.find(c => c.name === draft?.category);
+      draftSentRef.current = null;
+      setRows(restored);
+      setVendor(nextVendor);
+      setCategory(data.is_submitted ? ALL : (stored && !stored.complete ? stored.name : (nextPending(progress, null) || ALL)));
+      setShowProblems(false);
     } catch (err) {
       if (loadId !== loadIdRef.current) return;
       console.error('Error fetching sheet data:', err);
-      if (!keepEdits) toast.error('Failed to load counting sheet: ' + (err.response?.data?.error || err.message));
+      if (!keepEdits) {
+        setSheet(null);
+        setRows([]);
+        toast.error(`Failed to load the counting sheet: ${err.response?.data?.error || err.message}`);
+      }
     } finally {
       if (loadId === loadIdRef.current) setLoading(false);
     }
-  }, [selectedBranch, isValidBranch, entryDate, shift]);
-
-  useStockSync(() => { if (!savingScope) fetchSheetData({ keepEdits: true }); });
+  }, [selectedBranch, isValidBranch, entryDate, shift, canEditDate]);
 
   useEffect(() => {
-    fetchSheetData();
-  }, [fetchSheetData]);
+    loadSheet();
+    return () => { flushDraft(); };
+  }, [loadSheet, flushDraft]);
+  useStockSync(() => { if (!stateRef.current.savingScope) loadSheet({ keepEdits: true }); });
 
-  // Rows edited since the last save (Save Item / Save Category / Save All)
-  const dirtyIds = useMemo(() => new Set(items.filter(it => it.is_edited).map(it => it.item_id)), [items]);
+  const ready = sheet?.key === sheetKey && !loading;
+  const scoped = useMemo(() => rows.filter(inVendor(vendor)), [rows, vendor]);
+  const progress = useMemo(() => categoryProgress(scoped), [scoped]);
+  const doneCount = progress.filter(c => c.complete).length;
+  const doneItems = progress.reduce((sum, c) => sum + c.done, 0);
+  const editedRows = useMemo(() => rows.filter(r => r.edited), [rows]);
+  const allDone = progress.length > 0 && doneCount === progress.length;
+  // A search looks through every category of the vendor
+  const searching = search.trim() !== '';
+  const listAll = searching || category === ALL;
+  const visible = useMemo(
+    () => scoped.filter(r => (searching ? matchesSearch(r, search) : category === ALL || categoryOf(r) === category)),
+    [scoped, searching, search, category]
+  );
+  const current = progress.find(c => c.name === category) || null;
 
-  const editRow = (itemId, field, val) => {
-    if (isSheetLocked) return;
-    if (val !== '' && (Number.isNaN(parseFloat(val)) || parseFloat(val) < 0)) return;
-    setItems(prev => prev.map(it => {
-      if (it.item_id !== itemId) return it;
-      const next = { ...it, [field]: val, is_edited: true };
-      if (field === 'previous_stock') next.previous_manual = true;
-      if (field === 'received_stock') next.received_typed = true;
-      if (field === 'in_hand_count') {
-        // Counting again includes whatever was purchased since the last save of this row
-        next.recounted = true;
-        if (num(it.new_received) > 0) {
-          if (!it.received_typed) next.received_stock = r3(num(it.received_stock) + num(it.new_received));
-          next.new_received = 0;
-        }
-      }
-      return next;
-    }));
-  };
-
-  // Available items: in stock, on this sheet, or being entered. The rest (nothing in stock)
-  // is shown on request, e.g. to enter stock that was never purchased in the system.
-  const listedItems = useMemo(() => (showAllItems ? items : items.filter(it =>
-    it.is_saved || it.is_edited || num(it.current_stock) > 0 || num(it.base_available) > 0)), [items, showAllItems]);
-  const hiddenCount = items.length - listedItems.length;
-
-  // Extract categories for tabs
-  const categoriesList = useMemo(() => {
-    const cats = new Set(listedItems.map(it => it.category_name).filter(Boolean));
-    return ['All', ...Array.from(cats)];
-  }, [listedItems]);
-
-  // Filter items
-  const filteredItems = useMemo(() => {
-    return listedItems.filter(it => {
-      const matchCat = selectedCategory === 'All' || it.category_name === selectedCategory;
-      const matchSearch = !search || 
-        it.item_name.toLowerCase().includes(search.toLowerCase()) ||
-        it.item_code.toLowerCase().includes(search.toLowerCase()) ||
-        (it.arabic_name && it.arabic_name.toLowerCase().includes(search.toLowerCase()));
-      return matchCat && matchSearch;
-    });
-  }, [listedItems, selectedCategory, search]);
-
-  // Totals summary
-  const summaryTotals = useMemo(() => {
-    const totalItemsCount = listedItems.length;
-    let countedItems = 0;
-    let itemsWithConsumption = 0;
-    let totalConsumptionVal = 0;
-
-    items.forEach(it => {
-      const m = rowMath(it);
-      if (!m.entered) return;
-      countedItems++;
-      if (m.consumed > 0) itemsWithConsumption++;
-      totalConsumptionVal += m.consumed * num(it.unit_cost);
-    });
-
-    return {
-      totalItemsCount,
-      countedItems,
-      itemsWithConsumption,
-      totalConsumptionVal: Math.round(totalConsumptionVal * 100) / 100
-    };
-  }, [items, listedItems]);
-
-  const buildPayloadRow = (it) => {
-    const m = rowMath(it);
-    return {
-      item_id: it.item_id,
-      item_name: it.item_name,
-      unit: it.unit,
-      previous_stock: m.previous,
-      previous_manual: !!it.previous_manual,
-      received_stock: m.received,
-      in_hand_count: m.inHand,
-      // What the sheet showed when In-Hand was counted: a purchase recorded after that is
-      // kept on top of the count instead of being lost
-      ledger_seq: it.recounted || !it.is_saved ? it.ledger_seq : undefined,
-      unit_cost: num(it.unit_cost),
-      notes: it.notes || ''
-    };
-  };
-
-  // Save rows. Only counted rows that changed are sent, so an item that was not counted never
-  // moves the stock. Returns false when nothing was saved.
-  const saveRows = async (rows, scope, action = 'DRAFT') => {
-    if (isSheetLocked) return false;
-    const missing = rows.filter(it => it.is_edited && !isFilled(it.in_hand_count));
-    if (missing.length > 0) {
-      toast.error(`Enter the In-Hand quantity for: ${missing.slice(0, 3).map(it => it.item_name).join(', ')}${missing.length > 3 ? '…' : ''}`);
-      return false;
+  // The chosen category stays visible in its row
+  useEffect(() => {
+    const box = catsRef.current;
+    const el = box?.querySelector('[aria-pressed="true"]');
+    if (el && (el.offsetLeft < box.scrollLeft || el.offsetLeft + el.offsetWidth > box.scrollLeft + box.clientWidth)) {
+      box.scrollLeft = Math.max(0, el.offsetLeft - 16);
     }
-    const toSave = rows.filter(it => isFilled(it.in_hand_count) && (it.is_edited || !it.stock_applied));
+  }, [category, ready, searching]);
+
+  // Keep the unsaved rows, the vendor and the category on the server
+  useEffect(() => {
+    if (!ready || isLocked) return;
+    const data = { rows: editedRows.map(snapshotOf), vendor, category };
+    const unfinished = editedRows.length > 0 || (doneItems > 0 && !allDone);
+    const body = { branch: selectedBranch, entry_date: entryDate, shift, data, unfinished };
+    const json = JSON.stringify(body);
+    if (draftSentRef.current === json) return;
+    const isFirst = draftSentRef.current === null; // just loaded: the server has this already
+    draftSentRef.current = json;
+    if (isFirst || (editedRows.length === 0 && !hasDraftRef.current && !rows.some(r => r.is_saved))) return;
+    hasDraftRef.current = true;
+    keepDraft(body);
+  }, [ready, isLocked, editedRows, vendor, category, doneItems, allDone, rows, selectedBranch, entryDate, shift, keepDraft]);
+
+  // Leaving only asks when the draft could not be stored
+  const guardRef = useRef({});
+  guardRef.current = { failed: draftStatus === 'error' && !isLocked && editedRows.length > 0 };
+  useEffect(() => registerUnsavedGuard({
+    label: 'Stock Entry',
+    hasChanges: () => guardRef.current.failed,
+    saveDraft: async () => {
+      const ok = await flushDraft();
+      if (!ok) toast.error('The draft could not be saved. Check the connection and try again.');
+      return ok;
+    },
+    discard: cancelDraft
+  }), [registerUnsavedGuard, flushDraft, cancelDraft]);
+
+  const onEdit = useCallback((itemId, field, value) => {
+    if (value !== '' && !(parseFloat(value) >= 0)) return;
+    setRows(prev => prev.map(r => (r.item_id === itemId ? editRow(r, field, value) : r)));
+  }, []);
+  const onReset = useCallback((row) => setRows(prev => prev.map(r => (r.item_id === row.item_id ? resetRow(r) : r))), []);
+
+  const toTop = () => {
+    const top = listRef.current?.getBoundingClientRect().top;
+    if (top !== undefined && top < 0) listRef.current.scrollIntoView({ block: 'start' });
+  };
+  const openCategory = (name) => {
+    setCategory(name);
+    setSearch('');
+    setShowProblems(false);
+    requestAnimationFrame(toTop);
+  };
+  const changeVendor = (id) => {
+    const next = categoryProgress(rows.filter(inVendor(id)));
+    const same = next.find(c => c.name === category);
+    setVendor(id);
+    openCategory(same && !same.complete ? same.name : (nextPending(next, null) || ALL));
+  };
+
+  // Show what is missing and go to the first of it
+  const stopAtProblems = (bad) => {
+    setShowProblems(true);
+    toast.error(`Previous and In Hand are required. Missing for ${bad.length} item${bad.length === 1 ? '' : 's'}: ${bad.slice(0, 3).map(r => r.item_name).join(', ')}${bad.length > 3 ? '…' : ''}`);
+    requestAnimationFrame(() => {
+      const el = listRef.current?.querySelector(`[data-count-item="${bad[0].item_id}"]`);
+      el?.scrollIntoView({ block: 'center' });
+      el?.querySelector('input.is-missing')?.focus({ preventScroll: true });
+    });
+  };
+
+  // Save rows; a row that did not change is never sent again. Returns false when nothing was saved.
+  const saveRows = async (list, scope, action = 'DRAFT') => {
+    if (isLocked || stateRef.current.savingScope) return false;
     const submitting = action === 'SUBMIT';
-    if (toSave.length === 0 && !submitting) {
-      toast('Nothing new to save. Enter an In-Hand quantity first.');
-      return true;
-    }
+    const payload = {
+      branch: selectedBranch, entry_date: entryDate, shift, action, partial: !submitting, items: list.map(payloadOf)
+    };
     setSavingScope(scope);
     try {
-      const payload = {
-        branch: selectedBranch, entry_date: entryDate, shift, action,
-        partial: !submitting, items: toSave.map(buildPayloadRow)
-      };
+      if (submitting) await flushDraft();
       let res;
       try {
         res = await axios.post('/api/store/entries/save', payload);
       } catch (err) {
         if (err.response?.data?.code !== 'SURPLUS_CONFIRM') throw err;
-        const list = err.response.data.items.map(i => `• ${i.item_name}: +${fmtQty(i.surplus)}`).join('\n');
-        const accepted = window.confirm(
-          `In-Hand is more than Previous + Received:\n\n${list}\n\nOK = the count is right, record the extra as a stock adjustment.\nCancel = go back and correct it.`
-        );
-        if (!accepted) return false;
+        const lines = err.response.data.items.map(i => `• ${i.item_name}: +${fmtQty(i.surplus)}`).join('\n');
+        if (!window.confirm(`In Hand is more than Previous + Receive:\n\n${lines}\n\nOK = the count is right, record a stock increase.\nCancel = go back and correct it.`)) return false;
         res = await axios.post('/api/store/entries/save', { ...payload, accept_surplus: true });
       }
       // A row typed into while it was being saved stays unsaved
-      const sent = new Set(toSave);
-      setItems(prev => prev.map(it => (sent.has(it) ? { ...it, is_saved: true, stock_applied: true, is_edited: false } : it)));
-      setBreakdown(res.data.received_breakdown || []);
-      toast.success(res.data.message || 'Saved');
-      await fetchSheetData({ keepEdits: true });
+      const sent = new Map(list.map(r => [r.item_id, r]));
+      setRows(prev => prev.map(r => {
+        const s = sent.get(r.item_id);
+        if (!s || FIELDS.some(f => s[f.key] !== r[f.key])) return r;
+        const values = { previous: r.previous, receive: r.receive, in_hand: r.in_hand };
+        return { ...r, orig: values, is_saved: true, stock_applied: true, edited: false, included_new: false, saved_received: r3(Math.min(num(r.previous), r.recorded) + num(r.receive)) };
+      }));
+      toast.success(res.data.message);
+      await loadSheet({ keepEdits: true });
+      if (submitting) cancelDraft();
       return true;
     } catch (err) {
       console.error('Error saving stock entry:', err);
-      toast.error(err.response?.data?.error || 'Failed to save');
+      toast.error(err.response?.data?.error || 'Failed to save. Check the connection and save again.');
       return false;
     } finally {
       setSavingScope(null);
     }
   };
 
-  const saveItem = (it) => {
-    if (!isFilled(it.in_hand_count)) {
-      toast.error(`Enter the In-Hand quantity for ${it.item_name}`);
+  const saveRowRef = useRef(null);
+  saveRowRef.current = (row) => {
+    if (problemOf(row)) stopAtProblems([row]);
+    else saveRows([row], `item:${row.item_id}`);
+  };
+  const onSave = useCallback((row) => saveRowRef.current(row), []);
+
+  const saveAndNext = async () => {
+    const todo = scoped.filter(r => categoryOf(r) === category && !isDone(r));
+    const bad = todo.filter(problemOf);
+    if (bad.length > 0) { stopAtProblems(bad); return; }
+    if (todo.length > 0 && !await saveRows(todo, 'category')) return;
+    const next = nextPending(progress.map(c => (c.name === category ? { ...c, complete: true } : c)), category);
+    if (!next) toast.success('All categories are completed.');
+    openCategory(next || ALL);
+  };
+  const saveEntered = async () => {
+    const todo = visible.filter(r => r.edited);
+    if (todo.length === 0) { toast('Nothing new to save.'); return; }
+    const bad = todo.filter(problemOf);
+    if (bad.length > 0) { stopAtProblems(bad); return; }
+    await saveRows(todo, 'category');
+  };
+  const askSubmit = () => {
+    const bad = editedRows.filter(problemOf);
+    if (bad.length > 0) {
+      if (!visible.includes(bad[0])) { setVendor(ALL); openCategory(categoryOf(bad[0])); }
+      stopAtProblems(bad);
       return;
     }
-    saveRows([it], `item:${it.item_id}`);
+    setDialog('submit');
   };
-  const saveCategory = (cat) => saveRows(
-    items.filter(it => (cat === 'All' || it.category_name === cat)),
-    `cat:${cat}`
-  );
+  const submit = async () => { if (await saveRows(editedRows, 'submit', 'SUBMIT')) setDialog(null); };
 
-  // Save All (draft) or Submit Shift
-  const handleSaveOrSubmit = async (actionType) => {
-    setSaving(true);
-    try {
-      const done = await saveRows(items, actionType === 'SUBMIT' ? 'submit' : 'all', actionType);
-      if (done) setShowConfirmModal(false);
-    } finally {
-      setSaving(false);
-    }
+  // Nothing expected and nothing found: one tap for the whole list
+  const emptyRows = isLocked ? [] : visible.filter(r => !isDone(r) && !isFilled(r.in_hand) && isFilled(r.previous) && r3(num(r.previous) + num(r.receive)) === 0);
+  const fillZero = () => {
+    const ids = new Set(emptyRows.map(r => r.item_id));
+    setRows(prev => prev.map(r => (ids.has(r.item_id) ? editRow(r, 'in_hand', '0') : r)));
   };
 
-  const deleteSaved = async (it) => {
-    const what = it ? `the saved count of ${it.item_name}` : `the whole ${shift} stock entry of ${entryDate}`;
-    if (!window.confirm(`Delete ${what}?\n\nStock and history are recalculated as if it was never entered.`)) return;
+  const deleteRef = useRef(null);
+  deleteRef.current = async (row) => {
+    const what = row ? `the saved count of ${row.item_name}` : `the whole ${shift} stock entry of ${entryDate}`;
+    // Deliveries typed in Receive are part of the count and go with it
+    const typed = (row ? [row] : rows).flatMap(x => (x.receipts || []).map(r => `${fmtQty(r.quantity)} ${x.unit} ${x.item_name}`));
+    const lost = typed.length > 0 ? `\n\nDeliveries typed in this count are deleted with it: ${typed.slice(0, 5).join(', ')}${typed.length > 5 ? '…' : ''}.` : '';
+    if (!window.confirm(`Delete ${what}?\n\nStock is recalculated without it. Stock Add Entries and Purchases stay.${lost}`)) return;
     setSavingScope('delete');
     try {
-      const res = await axios.delete(`/api/store/entries/${existingEntry.id}${it ? `/items/${it.item_id}` : ''}`);
+      if (!row) { cancelDraft(); await draftsSettled(); }
+      const res = await axios.delete(`/api/store/entries/${sheet.entry.id}${row ? `/items/${row.item_id}` : ''}`);
       toast.success(res.data.message);
-      if (it) setItems(prev => prev.map(x => (x.item_id === it.item_id ? { ...x, is_edited: false } : x)));
-      await fetchSheetData({ keepEdits: !!it });
+      if (row) setRows(prev => prev.map(r => (r.item_id === row.item_id ? resetRow({ ...r, base: { ...r.base, stock_applied: true } }) : r)));
+      await loadSheet({ keepEdits: !!row });
     } catch (err) {
       toast.error(err.response?.data?.error || 'Failed to delete');
     } finally {
       setSavingScope(null);
     }
   };
+  const onDelete = useCallback((row) => deleteRef.current(row), []);
 
-  // Unsaved-changes guard: leaving (tab, branch, sidebar, date, shift) asks
-  // "Save as Draft" (saves the edited rows) or "Discard Changes" (reloads the sheet).
-  const guardStateRef = useRef({});
-  guardStateRef.current = { dirtyIds, items, isSheetLocked, saveRows, fetchSheetData };
-  useEffect(() => registerUnsavedGuard({
-    label: 'Stock Entry',
-    hasChanges: () => !guardStateRef.current.isSheetLocked && guardStateRef.current.dirtyIds.size > 0,
-    saveDraft: () => {
-      const g = guardStateRef.current;
-      return g.saveRows(g.items.filter(it => g.dirtyIds.has(it.item_id)), 'leave');
-    },
-    discard: () => {
-      setItems(prev => prev.map(it => ({ ...it, is_edited: false })));
-      guardStateRef.current.fetchSheetData();
-    }
-  }), [registerUnsavedGuard]);
-
-  const dirtyByCategory = useMemo(() => {
-    const map = {};
-    items.forEach(it => {
-      if (dirtyIds.has(it.item_id)) {
-        const c = it.category_name || 'General';
-        map[c] = (map[c] || 0) + 1;
-        map.All = (map.All || 0) + 1;
-      }
-    });
-    return map;
-  }, [items, dirtyIds]);
-
-  const savedByCategory = useMemo(() => {
-    const map = {};
-    listedItems.forEach(it => {
-      const c = it.category_name || 'General';
-      for (const key of [c, 'All']) {
-        if (!map[key]) map[key] = { total: 0, saved: 0 };
-        map[key].total += 1;
-        if (it.is_saved && !dirtyIds.has(it.item_id)) map[key].saved += 1;
-      }
-    });
-    return map;
-  }, [listedItems, dirtyIds]);
-
-  // Reopen shift
-  const handleReopen = async () => {
-    if (!existingEntry?.id) return;
-    if (!reopenReason.trim()) {
-      return toast.error('A mandatory reason is required to reopen this shift');
-    }
-
-    setReopening(true);
+  const reopen = async (reason) => {
+    setSavingScope('reopen');
     try {
-      const res = await axios.post(`/api/store/entries/${existingEntry.id}/reopen`, {
-        reason: reopenReason
-      });
+      const res = await axios.post(`/api/store/entries/${sheet.entry.id}/reopen`, { reason });
       toast.success(res.data.message);
-      setShowReopenModal(false);
-      setReopenReason('');
-      await fetchSheetData();
+      setDialog(null);
+      await loadSheet();
     } catch (err) {
-      console.error('Error reopening entry:', err);
-      toast.error(err.response?.data?.error || 'Failed to reopen entry');
+      toast.error(err.response?.data?.error || 'Failed to reopen the shift');
     } finally {
-      setReopening(false);
+      setSavingScope(null);
     }
+  };
+
+  // Enter goes to the next quantity, so a whole category can be typed without the mouse
+  const onListKey = (e) => {
+    if (e.key !== 'Enter' || !e.target.matches('input.se-qty')) return;
+    e.preventDefault();
+    const inputs = Array.from(listRef.current.querySelectorAll('input.se-qty'));
+    inputs[inputs.indexOf(e.target) + 1]?.focus();
   };
 
   if (!isValidBranch) {
     return (
       <div className="store-card" style={{ padding: '48px 24px', textAlign: 'center', margin: '20px auto', maxWidth: 600 }}>
-        <div className="store-header-icon" style={{ width: 56, height: 56, margin: '0 auto 16px', borderRadius: 14 }}>
-          <Building2 size={28} />
-        </div>
-        <h3 style={{ fontSize: 18, fontWeight: 800, margin: '0 0 8px', color: 'var(--text-primary, #111827)' }}>
-          Select a Branch
-        </h3>
-        <p style={{ color: 'var(--text-secondary, #6b7280)', fontSize: 13, margin: '0 0 20px', lineHeight: 1.5 }}>
-          Shift inventory counting and handovers are recorded per branch. Please select <strong>B1 (Branch 1)</strong>, <strong>B2 (Branch 2)</strong>, or <strong>B3 (Branch 3)</strong> from the top bar.
+        <div className="store-header-icon" style={{ width: 56, height: 56, margin: '0 auto 16px', borderRadius: 14 }}><Building2 size={28} /></div>
+        <h3 style={{ fontSize: 18, fontWeight: 800, margin: '0 0 8px', color: 'var(--text-primary, #111827)' }}>Select a Branch</h3>
+        <p style={{ color: 'var(--text-secondary, #6b7280)', fontSize: 13, margin: 0, lineHeight: 1.5 }}>
+          Stock is counted per branch. Select <strong>B1</strong>, <strong>B2</strong> or <strong>B3</strong> from the top bar.
         </p>
       </div>
     );
   }
 
-  const emptyText = hiddenCount > 0 && !search
-    ? 'No items with available stock.'
-    : 'No available items match. Items with no stock can be shown with the link above.';
+  const canManage = isAdminOrDev || ['store man', 'data entry'].includes(role);
+  const menu = [
+    canManage && { label: 'Add New Item', icon: <Plus size={15} />, onClick: () => setDialog('newItem') },
+    { label: 'Reload Sheet', icon: <RefreshCw size={15} />, onClick: () => requestLeave(() => { flushDraft(); loadSheet(); }) },
+    isSubmitted && canEditDate && { label: 'Reopen for Correction', icon: <RotateCcw size={15} />, onClick: () => setDialog('reopen') },
+    sheet?.entry && (isAdminOrDev || !isLocked) && { label: 'Delete Stock Entry', icon: <Trash2 size={15} />, danger: true, onClick: () => onDelete(null) }
+  ].filter(Boolean);
+  const unfinishedOther = (sheet?.unfinished || [])[0];
+  const goTo = (u) => { setEntryDate(u.entry_date); setShift(u.shift); };
+  let statusText = sheet?.entry ? 'In progress' : 'Not started';
+  if (isSubmitted) statusText = 'Submitted';
+  else if (isLocked) statusText = 'Read-only';
+  const draftText = { saving: 'Saving draft…', saved: 'Draft saved', error: 'Draft not saved, retrying…' }[draftStatus] || '';
 
-  const quantityInput = (it, fd, m) => (isSheetLocked ? (
-    <strong>{fd.key === 'in_hand_count' && !m.entered ? '—' : fmtQty(m[fd.math])}</strong>
-  ) : (
-    <input
-      type="number" inputMode="decimal" step="any" min="0"
-      className={`se-qty${fd.key === 'in_hand_count' ? ' is-inhand' : ''}`}
-      value={it[fd.key] ?? ''}
-      placeholder={fd.key === 'in_hand_count' ? `of ${fmtQty(m.totalAvailable)}` : '0'}
-      onChange={e => editRow(it.item_id, fd.key, e.target.value)}
-      aria-label={`${fd.label} ${it.item_name}`}
-    />
-  ));
-
-  const newReceivedNote = (it) => (num(it.new_received) > 0 ? (
-    <div className="se-new-received">+{fmtQty(it.new_received)} {it.unit} purchased since this was saved. Count In-Hand again to include it.</div>
-  ) : null);
-
-  const rowActions = (it) => (!isSheetLocked && (
-    <span className="se-row-actions">
-      <button type="button" className={`se-save${it.is_edited ? ' is-dirty' : ''}`} disabled={!!savingScope || saving} onClick={() => saveItem(it)}>
-        {savingScope === `item:${it.item_id}` ? 'Saving…' : (it.is_saved && !it.is_edited ? '✓ Saved' : 'Save')}
-      </button>
-      {it.is_saved && existingEntry && (
-        <button type="button" className="se-delete" disabled={!!savingScope || saving} onClick={() => deleteSaved(it)} title="Delete this count" aria-label={`Delete count of ${it.item_name}`}>
-          <Trash2 size={14} />
-        </button>
-      )}
-    </span>
-  ));
+  const rowProps = {
+    phone, locked: isLocked, busy, showProblem: showProblems, canDelete: !!sheet?.entry, onEdit, onSave, onReset, onDelete
+  };
+  const empty = loading ? 'Loading counting sheet…' : (scoped.length === 0 ? 'No items here.' : 'No items match.');
+  const list = ready ? visible : [];
 
   return (
-    <div className="se-page" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Shift Controls Header */}
-      <div className="card se-controls" style={{ 
-        padding: '16px 20px', 
-        borderRadius: 12, 
-        background: 'var(--white)', 
-        border: '1px solid var(--surface-2)',
-        display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 16
-      }}>
-        <div className="se-controls-left" style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-          {/* Shift Picker Tabs */}
-          <div className="se-shift" style={{ display: 'flex', background: 'var(--surface)', padding: 4, borderRadius: 8, border: '1px solid var(--surface-2)' }}>
-            <button
-              onClick={() => shift !== 'Day' && requestLeave(() => setShift('Day'))}
-              style={{
-                padding: '8px 16px',
-                borderRadius: 6,
-                border: 'none',
-                background: shift === 'Day' ? 'var(--primary)' : 'transparent',
-                color: shift === 'Day' ? '#000000' : 'var(--text-secondary)',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6
-              }}
-            >
-              ☀️ Day Shift
-            </button>
-            <button
-              onClick={() => shift !== 'Night' && requestLeave(() => setShift('Night'))}
-              style={{
-                padding: '8px 16px',
-                borderRadius: 6,
-                border: 'none',
-                background: shift === 'Night' ? 'var(--primary)' : 'transparent',
-                color: shift === 'Night' ? '#000000' : 'var(--text-secondary)',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6
-              }}
-            >
-              🌙 Night Shift
-            </button>
+    <div className="se-page">
+      <div className="store-card se-top">
+        <div className="se-toprow">
+          <div className="sps-periods se-views" role="group" aria-label="Show">
+            {[['count', 'Count'], ['entries', 'Stock Add Entries']].map(([id, label]) => (
+              <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)}>{label}</button>
+            ))}
           </div>
-
-          {/* Date Picker */}
-          <div className="se-date" style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'var(--surface)', padding: '6px 12px', borderRadius: 8, border: '1px solid var(--surface-2)' }}>
-            <Calendar size={16} color="var(--text-secondary)" />
-            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>Entry Date:</span>
-            <input 
-              type="date"
-              value={entryDate}
-              max={getSaudiTodayDate()}
-              onChange={e => { const v = e.target.value; requestLeave(() => setEntryDate(v)); }}
-              style={{
-                border: 'none',
-                background: 'transparent',
-                fontWeight: 700,
-                fontSize: 13,
-                color: 'var(--text-primary)',
-                outline: 'none',
-                cursor: 'pointer'
-              }}
-            />
-          </div>
-
-          {/* Status Badge */}
-          {isSubmitted ? (
-            <span style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: '#ecfdf5',
-              color: '#065f46',
-              padding: '6px 12px',
-              borderRadius: 20,
-              fontSize: 12,
-              fontWeight: 800,
-              border: '1px solid #a7f3d0'
-            }}>
-              <CheckCircle2 size={14} /> Finalized & Submitted
-            </span>
-          ) : (
-            <span style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              background: '#fef3c7',
-              color: '#92400e',
-              padding: '6px 12px',
-              borderRadius: 20,
-              fontSize: 12,
-              fontWeight: 800,
-              border: '1px solid #fde68a'
-            }}>
-              <Clock size={14} /> {existingEntry ? 'Draft in Progress' : 'New Counting Sheet'}
-            </span>
+          {view === 'entries' && canManage && (
+            <button type="button" className="store-btn store-btn-primary se-addstock" onClick={() => setDialog('addStock')}><Plus size={16} /> Add Stock</button>
           )}
-        </div>
-
-        {/* Action Buttons */}
-        <div className="se-actions" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-          {!isReadOnlyRole && (
-            <button
-              type="button"
-              onClick={() => setShowNewItemReqModal(true)}
-              style={{
-                background: 'rgba(16, 185, 129, 0.12)',
-                color: '#065f46',
-                border: '1px solid rgba(16, 185, 129, 0.4)',
-                padding: '9px 14px',
-                borderRadius: 8,
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6
-              }}
-            >
-              + Add New Item
-            </button>
-          )}
-          {isSubmitted ? (
-            canReopenEntry && (
-              <button 
-                className="btn"
-                onClick={() => setShowReopenModal(true)}
-                style={{
-                  background: '#fef2f2',
-                  color: '#dc2626',
-                  border: '1px solid #fecaca',
-                  padding: '9px 16px',
-                  borderRadius: 8,
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6
-                }}
-              >
-                <RotateCcw size={15} /> Reopen for Correction
-              </button>
-            )
-          ) : !isSheetLocked ? (
+          {view === 'count' && (
             <>
-              <button
-                className="btn se-hide-mobile"
-                disabled={saving || loading}
-                title="Save every item on this sheet as a draft"
-                onClick={() => handleSaveOrSubmit('DRAFT')}
-                style={{
-                  background: 'var(--surface)',
-                  color: 'var(--text-primary)',
-                  border: '1.5px solid var(--surface-2)',
-                  padding: '9px 16px',
-                  borderRadius: 8,
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6
-                }}
-              >
-                <Save size={15} /> {savingScope === 'all' ? 'Saving…' : 'Save All'}
-              </button>
-              <button
-                className="btn se-hide-mobile"
-                disabled={saving || loading || items.length === 0}
-                onClick={() => setShowConfirmModal(true)}
-                style={{
-                  background: 'var(--primary)',
-                  color: '#000000',
-                  border: 'none',
-                  padding: '9px 18px',
-                  borderRadius: 8,
-                  fontWeight: 800,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  boxShadow: '0 2px 8px var(--primary-glow)'
-                }}
-              >
-                <CheckCircle2 size={16} /> Submit Shift
-              </button>
-            </>
-          ) : (
-            <span style={{ fontSize: 12, fontWeight: 700, color: '#6b7280', display: 'flex', alignItems: 'center', gap: 5 }}>
-              <Lock size={14} /> Read-Only (Older than yesterday)
-            </span>
-          )}
-
-          {existingEntry && (isAdminOrDev || !isSheetLocked) && (
-            <button
-              type="button"
-              className="btn btn-outline"
-              disabled={!!savingScope}
-              onClick={() => deleteSaved(null)}
-              title="Delete this stock entry"
-              style={{ padding: '8px', color: '#dc2626' }}
-            >
-              <Trash2 size={15} />
-            </button>
-          )}
-          <button
-            className="btn btn-outline"
-            onClick={() => requestLeave(() => fetchSheetData())}
-            title="Reload Sheet"
-            style={{ padding: '8px' }}
-          >
-            <RefreshCw size={15} className={loading ? 'spin' : ''} />
-          </button>
-        </div>
-      </div>
-
-      {/* Formula Explainer Bar */}
-      <div className="se-formula" style={{
-        background: 'rgba(16, 60, 67, 0.05)',
-        border: '1px solid rgba(16, 60, 67, 0.15)',
-        borderRadius: 8,
-        padding: '10px 16px',
-        fontSize: 13,
-        color: 'var(--secondary)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: 10
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Info size={16} color="var(--secondary)" />
-          <span>
-            <strong>Consumed</strong> = Previous + Received − In-Hand &nbsp;|&nbsp; <strong>Remaining</strong> = In-Hand = Available everywhere
-          </span>
-        </div>
-        <div style={{ fontWeight: 700, fontSize: 13, color: 'var(--text-primary)' }}>
-          Est. Shift Consumption: <span style={{ color: '#dc2626', fontWeight: 800 }}>{BRAND_CURRENCY}{summaryTotals.totalConsumptionVal.toFixed(2)}</span> ({summaryTotals.itemsWithConsumption} items consumed)
-        </div>
-      </div>
-
-      {breakdown.length > 0 && (
-        <details open className="store-card se-breakdown">
-          <summary>Newly received items <span className="store-badge-count">{breakdown.length}</span></summary>
-          <EntryItemsTable rows={breakdown} />
-        </details>
-      )}
-
-      {/* Search and Category Filter */}
-      <div className="se-filter-row" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-        <div className="se-search" style={{ position: 'relative', flex: 1, minWidth: 240 }}>
-          <Search size={16} style={{ position: 'absolute', left: 12, top: 12, color: 'var(--text-muted)' }} />
-          <input
-            type="text"
-            placeholder="Search item name or code…"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            style={{
-              width: '100%',
-              padding: '10px 12px 10px 36px',
-              borderRadius: 8,
-              border: '1.5px solid var(--surface-2)',
-              background: 'var(--white)',
-              outline: 'none',
-              fontSize: 13
-            }}
-          />
-        </div>
-
-        {/* Category Pills (switching keeps edits; each category shows its save status) */}
-        <div className="se-pills" style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4, alignItems: 'center' }}>
-          {categoriesList.map(cat => {
-            const dirty = dirtyByCategory[cat] || 0;
-            const st = savedByCategory[cat];
-            const allSaved = st && st.total > 0 && st.saved === st.total;
-            return (
-              <button
-                key={cat}
-                onClick={() => setSelectedCategory(cat)}
-                title={dirty ? `${dirty} unsaved change(s)` : (allSaved ? 'All items saved' : '')}
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: 20,
-                  border: selectedCategory === cat ? '1px solid var(--secondary)' : '1px solid var(--surface-2)',
-                  background: selectedCategory === cat ? 'var(--secondary)' : 'var(--white)',
-                  color: selectedCategory === cat ? '#ffffff' : 'var(--text-secondary)',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6
-                }}
-              >
-                {cat}
-                {dirty > 0 ? (
-                  <span style={{ background: '#f59e0b', color: '#fff', borderRadius: 10, padding: '0 6px', fontSize: 10 }}>{dirty}</span>
-                ) : allSaved ? (
-                  <CheckCircle2 size={12} color={selectedCategory === cat ? '#ffffff' : '#10b981'} />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {!isSheetLocked && items.length > 0 && (
-        <div className="se-savebar" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
-          <span>
-            Counted: <strong>{summaryTotals.countedItems}</strong> of {summaryTotals.totalItemsCount}. Items left empty keep their stock.
-            {(hiddenCount > 0 || showAllItems) && (
-              <button type="button" className="se-link" onClick={() => setShowAllItems(v => !v)}>
-                {showAllItems ? 'Show available items only' : `Show ${hiddenCount} item(s) with no stock`}
-              </button>
-            )}
-            {dirtyIds.size > 0 && <strong style={{ color: '#b45309' }}> {dirtyIds.size} unsaved change(s).</strong>}
-          </span>
-          <button
-            type="button"
-            className="btn"
-            disabled={!!savingScope || saving || loading || filteredItems.length === 0}
-            onClick={() => saveCategory(selectedCategory)}
-            style={{ background: 'var(--white)', border: '1.5px solid var(--secondary)', color: 'var(--secondary)', padding: '7px 14px', borderRadius: 8, fontWeight: 700, fontSize: 12, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}
-          >
-            <Save size={14} />
-            {savingScope === `cat:${selectedCategory}` ? 'Saving…' : (selectedCategory === 'All' ? 'Save All Categories' : `Save Category: ${selectedCategory}`)}
-          </button>
-        </div>
-      )}
-
-      {/* Phones: one compact card per item */}
-      <div className="se-cards">
-        {loading ? (
-          <div className="se-card se-card-empty"><RefreshCw size={20} className="spin" /> Loading counting sheet…</div>
-        ) : filteredItems.length === 0 ? (
-          <div className="se-card se-card-empty">{emptyText}</div>
-        ) : filteredItems.map(it => {
-          const m = rowMath(it);
-          return (
-            <div key={it.item_id} className={`se-card${it.is_edited ? ' is-dirty' : ''}`}>
-              <div className="se-card-head">
-                <div style={{ minWidth: 0 }}>
-                  <div className="se-card-name">{it.item_name}</div>
-                  <div className="se-card-sub">{it.item_code} • Available now: <strong>{fmtQty(it.current_stock)} {it.unit}</strong></div>
-                </div>
-                {it.is_edited
-                  ? <span className="se-chip se-chip-warn">Unsaved</span>
-                  : it.is_saved ? <span className="se-chip se-chip-ok">✓ Saved</span> : null}
-              </div>
-              <div className="se-inputs">
-                {FIELDS.map(fd => (
-                  <label key={fd.key}>
-                    <span>{fd.label}</span>
-                    {quantityInput(it, fd, m)}
-                  </label>
+              <select className="store-form-select se-vendor" aria-label="Vendor" value={vendor} disabled={!ready} onChange={e => changeVendor(e.target.value)}>
+                <option value={ALL}>All Vendors</option>
+                {(sheet?.vendors || []).map(v => <option key={v.id} value={String(v.id)}>{v.name}</option>)}
+              </select>
+              <input
+                type="date" className="store-form-input se-date" aria-label="Entry date" value={entryDate} max={getSaudiTodayDate()} disabled={busy}
+                onChange={e => { const v = e.target.value; if (v) requestLeave(() => setEntryDate(v)); }}
+              />
+              <div className="sps-periods se-shift" role="group" aria-label="Shift">
+                {[['Day', '☀️ Day'], ['Night', '🌙 Night']].map(([id, label]) => (
+                  <button key={id} type="button" aria-pressed={shift === id} disabled={busy} onClick={() => shift !== id && requestLeave(() => setShift(id))}>{label}</button>
                 ))}
               </div>
-              {newReceivedNote(it)}
-              <div className="se-card-result">
-                <span className={m.consumed > 0 ? 'is-consumed' : ''}>Consumed: <strong>{m.entered ? fmtQty(m.consumed) : '—'}</strong></span>
-                <span className="is-remaining">Remaining: <strong>{m.entered ? fmtQty(m.remaining) : '—'}</strong></span>
-                {m.surplus > 0 && <span className="is-surplus">+{fmtQty(m.surplus)} above available</span>}
-                {rowActions(it)}
-              </div>
+              <span className={`se-status${isSubmitted ? ' is-ok' : ''}${isLocked ? '' : ' is-open'}`}>{isLocked && <Lock size={12} />}{statusText}</span>
+              <RowMenu label="More actions" disabled={busy} items={menu} />
+            </>
+          )}
+        </div>
+
+        {view === 'count' && ready && unfinishedOther && (
+          <div className="se-resume">
+            <span>Unfinished count: <strong>{dateText(unfinishedOther.entry_date)}, {unfinishedOther.shift} shift</strong></span>
+            <button type="button" onClick={() => requestLeave(() => goTo(unfinishedOther))}>Continue</button>
+          </div>
+        )}
+
+        {view === 'count' && ready && progress.length > 0 && (
+          <>
+            <div className="se-cats" ref={catsRef} role="group" aria-label="Categories">
+              {progress.map(c => (
+                <button
+                  key={c.name} type="button" aria-pressed={!searching && category === c.name}
+                  className={`se-cat${c.complete ? ' is-complete' : ''}`}
+                  onClick={() => openCategory(c.name)}
+                  aria-label={`${c.name}: ${c.complete ? 'completed' : `${c.done} of ${c.total} saved`}${c.edited ? `, ${c.edited} not saved` : ''}`}
+                >
+                  <span className="se-box" aria-hidden="true">{c.complete && <Check size={12} strokeWidth={4} />}</span>
+                  {c.name}
+                  {!c.complete && <small>{c.done}/{c.total}</small>}
+                  {c.edited > 0 && <i className="se-dot" title={`${c.edited} not saved`} />}
+                </button>
+              ))}
+              <button type="button" className="se-cat" aria-pressed={!searching && category === ALL} onClick={() => openCategory(ALL)}>All Items <small>{scoped.length}</small></button>
             </div>
-          );
-        })}
+            <div className="se-search">
+              <Search size={16} aria-hidden="true" />
+              <input type="text" className="store-form-input" placeholder="Search item name or code…" aria-label="Search" value={search} onChange={e => setSearch(e.target.value)} />
+              {emptyRows.length > 1 && (
+                <button type="button" className="se-zero" onClick={fillZero} title="Items with no stock and nothing received">Fill 0 for {emptyRows.length} items with no stock</button>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Mobile: Save All / Submit always within reach */}
-      {!isSubmitted && !isSheetLocked && items.length > 0 && (
-        <div className="se-mobile-actions">
-          <span>{dirtyIds.size > 0 ? `${dirtyIds.size} unsaved` : 'All saved'}</span>
-          <button type="button" className="se-btn-secondary" disabled={saving || loading} onClick={() => handleSaveOrSubmit('DRAFT')}>
-            <Save size={15} /> {savingScope === 'all' ? 'Saving…' : 'Save All'}
-          </button>
-          <button type="button" className="se-btn-primary" disabled={saving || loading} onClick={() => setShowConfirmModal(true)}>
-            <CheckCircle2 size={15} /> Submit
-          </button>
+      {view === 'entries' && <EntriesView branch={selectedBranch} refreshKey={entriesKey} onChanged={() => loadSheet({ keepEdits: true })} />}
+
+      {view === 'count' && (
+        <div ref={listRef} className="se-list" onKeyDown={onListKey}>
+          {list.length === 0 ? <div className="store-card monthly-empty">{empty}</div> : phone ? (
+            <div className="se-cards">
+              {list.map(r => <CountRow key={r.item_id} row={r} saving={savingScope === `item:${r.item_id}`} {...rowProps} />)}
+            </div>
+          ) : (
+            <div className="store-card se-tablewrap">
+              <table className="monthly-table se-table">
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: 'left' }}>Item</th>
+                    {FIELDS.map(f => <th key={f.key}>{f.label}{f.key !== 'receive' && !isLocked && <i aria-hidden="true"> *</i>}</th>)}
+                    <th>Consumption</th>
+                    {!isLocked && <th aria-label="Actions"></th>}
+                  </tr>
+                </thead>
+                <tbody>{list.map(r => <CountRow key={r.item_id} row={r} saving={savingScope === `item:${r.item_id}`} {...rowProps} />)}</tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Stock Counting Table */}
-      <div className="card table-container se-table-desktop" style={{ borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)', overflowX: 'auto' }}>
-        <table className="monthly-table se-table">
-          <thead>
-            <tr>
-              <th style={{ textAlign: 'left' }}>Item</th>
-              {FIELDS.map(fd => <th key={fd.key}>{fd.label}</th>)}
-              <th>Consumed</th>
-              <th>Remaining</th>
-              {!isSheetLocked && <th aria-label="Actions"></th>}
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr><td colSpan={7} className="monthly-empty">Loading counting sheet…</td></tr>
-            ) : filteredItems.length === 0 ? (
-              <tr><td colSpan={7} className="monthly-empty">{emptyText}</td></tr>
-            ) : filteredItems.map(it => {
-              const m = rowMath(it);
-              return (
-                <tr key={it.item_id} className={it.is_edited ? 'is-dirty' : ''}>
-                  <td style={{ textAlign: 'left' }}>
-                    <div style={{ fontWeight: 700 }}>{it.item_name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {it.item_code} • Available now: <strong>{fmtQty(it.current_stock)} {it.unit}</strong>
-                    </div>
-                    {newReceivedNote(it)}
-                  </td>
-                  {FIELDS.map(fd => <td key={fd.key}>{quantityInput(it, fd, m)}</td>)}
-                  <td className={m.consumed > 0 ? 'is-out' : ''}>
-                    <strong>{m.entered ? fmtQty(m.consumed) : '—'}</strong>
-                    {m.surplus > 0 && <div style={{ fontSize: 11, color: '#b45309' }}>+{fmtQty(m.surplus)} above available</div>}
-                  </td>
-                  <td className={m.entered ? 'is-in' : ''}><strong>{m.entered ? fmtQty(m.remaining) : '—'}</strong></td>
-                  {!isSheetLocked && <td>{rowActions(it)}</td>}
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Confirmation Modal before Submit */}
-      {showConfirmModal && (
-        <div style={{
-          position: 'fixed', inset: 0,
-          background: 'rgba(0,0,0,0.6)',
-          backdropFilter: 'blur(4px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 10000, padding: 20
-        }}>
-          <div className="card" style={{ maxWidth: 460, width: '100%', padding: 24, borderRadius: 14, background: 'var(--white)' }}>
-            <h3 style={{ fontSize: 18, fontWeight: 800, margin: '0 0 10px 0', color: 'var(--text-primary)' }}>
-              Confirm Shift Submission
-            </h3>
-            <p style={{ fontSize: 14, color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: 16 }}>
-              You are about to submit the <strong>{shift} Shift</strong> stock counting sheet for <strong>{storeDetails?.name}</strong> on <strong>{entryDate}</strong>.
-            </p>
-
-            <div style={{ background: 'var(--surface)', padding: 14, borderRadius: 8, marginBottom: 18, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Total Items Counted:</span>
-                <strong>{summaryTotals.countedItems} of {summaryTotals.totalItemsCount}</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Items Consumed:</span>
-                <strong style={{ color: '#dc2626' }}>{summaryTotals.itemsWithConsumption} items</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Est. Consumption Cost:</span>
-                <strong style={{ color: '#dc2626' }}>{BRAND_CURRENCY}{summaryTotals.totalConsumptionVal.toFixed(2)}</strong>
-              </div>
-            </div>
-
-            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 20 }}>
-              ⚠️ Items without an In-Hand quantity keep their current stock. Once submitted, editing is locked until the shift is reopened.
-            </p>
-
-            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button
-                className="btn btn-secondary"
-                disabled={saving}
-                onClick={() => setShowConfirmModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={saving}
-                onClick={() => handleSaveOrSubmit('SUBMIT')}
-                style={{ fontWeight: 800 }}
-              >
-                {saving ? 'Finalizing...' : 'Yes, Submit Shift'}
-              </button>
-            </div>
+      {view === 'count' && ready && !isLocked && scoped.length > 0 && (
+        <div className="se-bar">
+          <div className="se-bar-info">
+            <strong>{doneCount}/{progress.length} {phone ? 'done' : 'categories completed'}</strong>
+            <span className={draftStatus === 'error' ? 'is-error' : ''} role="status">{draftText || `${doneItems}/${scoped.length} items`}</span>
           </div>
+          {!allDone && <button type="button" className="se-btn-secondary" disabled={busy} onClick={askSubmit}><CheckCircle2 size={16} /> Submit</button>}
+          {allDone ? (
+            <button type="button" className="se-btn-primary" disabled={busy} onClick={askSubmit}><CheckCircle2 size={17} /> Submit Shift</button>
+          ) : listAll ? (
+            <button type="button" className="se-btn-primary" disabled={busy} onClick={saveEntered}><Save size={17} /> {savingScope === 'category' ? 'Saving…' : 'Save All Entered'}</button>
+          ) : (
+            <button type="button" className="se-btn-primary" disabled={busy} onClick={saveAndNext}>
+              {savingScope === 'category' ? 'Saving…' : (current?.complete ? 'Next Category' : 'Save & Next Category')} <ArrowRight size={17} />
+            </button>
+          )}
         </div>
       )}
 
-      {/* Reopen Shift Modal (Manager / Admin) */}
-      {showReopenModal && (
-        <div style={{
-          position: 'fixed', inset: 0,
-          background: 'rgba(0,0,0,0.6)',
-          backdropFilter: 'blur(4px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 10000, padding: 20
-        }}>
-          <div className="card" style={{ maxWidth: 440, width: '100%', padding: 24, borderRadius: 14, background: 'var(--white)' }}>
-            <h3 style={{ fontSize: 18, fontWeight: 800, margin: '0 0 8px 0', color: '#b91c1c' }}>
-              Reopen Finalized Shift
-            </h3>
-            <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
-              Reopening will unlock this shift counting sheet for corrections. A mandatory reason is required for the audit trail.
-            </p>
-
-            <div style={{ marginBottom: 16 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
-                Reason for Reopening <span style={{ color: '#ef4444' }}>*</span>
-              </label>
-              <textarea
-                rows={3}
-                placeholder="e.g. In-hand quantity for Chicken was miscounted by staff..."
-                value={reopenReason}
-                onChange={e => setReopenReason(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: 10,
-                  borderRadius: 8,
-                  border: '1.5px solid var(--surface-2)',
-                  outline: 'none',
-                  fontSize: 13,
-                  boxSizing: 'border-box'
-                }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button
-                className="btn btn-secondary"
-                disabled={reopening}
-                onClick={() => setShowReopenModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn"
-                disabled={reopening || !reopenReason.trim()}
-                onClick={handleReopen}
-                style={{
-                  background: '#dc2626',
-                  color: '#ffffff',
-                  fontWeight: 700,
-                  borderRadius: 8,
-                  border: 'none',
-                  padding: '10px 16px'
-                }}
-              >
-                {reopening ? 'Reopening...' : 'Confirm Reopen'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {dialog === 'submit' && (
+        <SubmitShiftDialog
+          rows={rows} progress={categoryProgress(rows)} branchName={sheet?.store?.name || selectedBranch} shift={shift} date={dateText(entryDate)}
+          busy={busy} onClose={() => setDialog(null)} onSubmit={submit}
+        />
       )}
-      {/* Add New Item Requisition Modal (Stock Entry — no vendor auto-assigned) */}
-      <AddNewItemRequestModal
-        isOpen={showNewItemReqModal}
-        onClose={() => setShowNewItemReqModal(false)}
-        defaultBranch={selectedBranch}
-        source="Stock Entry"
-        attachedVendor={null}
-      />
+      {dialog === 'reopen' && <ReopenShiftDialog busy={busy} onClose={() => setDialog(null)} onReopen={reopen} />}
+      {dialog === 'addStock' && (
+        <AddStockModal
+          branch={selectedBranch} items={rows} canBackdate={isAdminOrDev}
+          onClose={() => setDialog(null)} onSaved={() => loadSheet({ keepEdits: true })}
+        />
+      )}
+      {/* A request from a count has no vendor attached */}
+      <AddNewItemRequestModal isOpen={dialog === 'newItem'} onClose={() => setDialog(null)} defaultBranch={selectedBranch} source="Stock Entry" attachedVendor={null} />
     </div>
   );
 }

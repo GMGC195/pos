@@ -228,9 +228,15 @@ router.delete('/categories/:id', authenticateToken, isAdmin, async (req, res) =>
 // -------------------------------------------------------------
 // STORE MEASUREMENT UNITS
 // -------------------------------------------------------------
+// The most used units come first in every unit list, the others follow by name.
+const COMMON_UNITS = ['KG', 'PCS', 'LTR', 'L', 'GM', 'G', 'ML', 'BOX', 'CTN', 'PACK', 'PKT', 'BAG', 'BTL', 'DOZEN', 'TRAY', 'CAN', 'TIN'];
+
 router.get('/units', authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM store_units ORDER BY name ASC');
+    const result = await pool.query(
+      'SELECT * FROM store_units ORDER BY array_position($1::text[], UPPER(short_code)::text) ASC NULLS LAST, name ASC',
+      [COMMON_UNITS]
+    );
     res.json(result.rows);
   } catch (err) {
     console.error('Error fetching units:', err);
@@ -325,7 +331,10 @@ router.delete('/units/:id', authenticateToken, isStoreAdminOrManager, async (req
     const uRes = await pool.query('SELECT short_code FROM store_units WHERE id = $1', [id]);
     if (uRes.rows.length === 0) return res.status(404).json({ error: 'Unit not found' });
     const shortCode = uRes.rows[0].short_code;
-    const itemCheck = await pool.query('SELECT COUNT(*) FROM store_items WHERE UPPER(primary_unit) = UPPER($1)', [shortCode]);
+    const itemCheck = await pool.query(`
+      SELECT COUNT(*) FROM store_items
+      WHERE UPPER($1) IN (UPPER(primary_unit), UPPER(consumption_unit))
+         OR (convert_purchases AND UPPER($1) IN (UPPER(secondary_unit), UPPER(pack_unit)))`, [shortCode]);
     if (parseInt(itemCheck.rows[0].count, 10) > 0) {
       return res.status(400).json({ error: 'Cannot delete unit that is assigned to existing store items.' });
     }

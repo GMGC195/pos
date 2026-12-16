@@ -80,6 +80,7 @@ router.get('/:id/items', authenticateToken, async (req, res) => {
         si.name AS item_name,
         si.arabic_name,
         si.primary_unit,
+        si.secondary_unit, si.unit_conversion_ratio, si.convert_purchases, si.pack_unit, si.pack_size,
         si.category_id,
         si.last_purchase_price,
         sc.name AS category_name,

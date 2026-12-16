@@ -35,6 +35,12 @@ export const SHIFT_OPTIONS = [
   { id: 'Night', label: '🌙 Night' }
 ];
 
+/** A key that is sent with one save, so that sending it again never records it twice. */
+export const newRequestKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
+/** A category's emoji. Icon names such as "Package" are not pictures, so they are not printed. */
+export const categoryEmoji = (icon) => (icon && !/^[\w\s-]+$/.test(icon) ? icon : '');
+
 /**
  * Units & Sub-Units: "1 KG = 1000 G" for a unit with a Sub-Unit, '' otherwise.
  */
@@ -46,11 +52,11 @@ export const subUnitText = (u) => (u?.sub_unit && Number(u.sub_unit_factor) > 0
 export const findUnit = (units, code) =>
   (units || []).find(u => String(u.short_code).toUpperCase() === String(code || '').toUpperCase()) || null;
 
-/** R1/R2/R3 labels for the canonical branches. */
+/** Short labels for the canonical branches. */
 export const BRANCH_CHOICES = [
-  { id: 'Branch 1', label: 'R1' },
-  { id: 'Branch 2', label: 'R2' },
-  { id: 'Branch 3', label: 'R3' }
+  { id: 'Branch 1', label: 'B1' },
+  { id: 'Branch 2', label: 'B2' },
+  { id: 'Branch 3', label: 'B3' }
 ];
 
 /** Branch list of a supplier / store item (all three when not set). */

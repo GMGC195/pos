@@ -3,7 +3,7 @@ import axios from '../../api';
 import toast from 'react-hot-toast';
 import { CalendarDays, RefreshCw, Search } from 'lucide-react';
 import { formatBranchLabel } from './storeUtils';
-import { fmtQty as fmt } from './stockMath';
+import { consumedText, fmtQty as fmt } from './stockMath';
 import useStockSync from './useStockSync';
 
 const monthLabel = (m) => {
@@ -144,7 +144,7 @@ export default function MonthlyStock({ branches, defaultBranch }) {
                 <td>{fmt(r.opening_stock)}</td>
                 <td className="is-in">{Number(r.purchased) > 0 ? `+${fmt(r.purchased)}` : '0'}</td>
                 <td><strong>{fmt(r.available)}</strong></td>
-                <td className="is-out">{Number(r.consumed) > 0 ? `−${fmt(r.consumed)}` : '0'}</td>
+                <td className="is-out">{Number(r.consumed) > 0 ? `−${fmt(r.consumed)}` : '0'}{consumedText(r.consumed, r) && <div style={{ fontSize: 11 }}>{consumedText(r.consumed, r)}</div>}</td>
                 {showAdjustment && <td>{Number(r.adjustment) > 0 ? '+' : ''}{fmt(r.adjustment)}</td>}
                 <td><strong>{fmt(r.remaining)}</strong> <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{r.primary_unit}</span></td>
               </tr>
@@ -174,7 +174,7 @@ export default function MonthlyStock({ branches, defaultBranch }) {
               <div><span>Opening</span><strong>{fmt(r.opening_stock)}</strong></div>
               <div><span>Received</span><strong className="is-in">+{fmt(r.purchased)}</strong></div>
               <div><span>Available</span><strong>{fmt(r.available)}</strong></div>
-              <div><span>Consumed</span><strong className="is-out">−{fmt(r.consumed)}</strong></div>
+              <div><span>Consumed</span><strong className="is-out">−{fmt(r.consumed)} <small>{consumedText(r.consumed, r)}</small></strong></div>
             </div>
             {Math.abs(Number(r.adjustment) || 0) > 0.0005 && (
               <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>

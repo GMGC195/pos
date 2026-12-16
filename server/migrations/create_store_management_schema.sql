@@ -158,6 +158,19 @@ CREATE TABLE IF NOT EXISTS store_stock_entry_items (
 CREATE INDEX IF NOT EXISTS idx_store_sei_entry ON store_stock_entry_items(entry_id);
 CREATE INDEX IF NOT EXISTS idx_store_sei_item ON store_stock_entry_items(item_id);
 
+-- 9b. UNSAVED ROWS OF A COUNTING SHEET (per user, to continue later)
+CREATE TABLE IF NOT EXISTS store_stock_entry_drafts (
+  id SERIAL PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES store_locations(id) ON DELETE CASCADE,
+  entry_date DATE NOT NULL,
+  shift VARCHAR(20) NOT NULL,
+  user_name VARCHAR(150) NOT NULL,
+  data JSONB NOT NULL,
+  unfinished BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (store_id, entry_date, shift, user_name)
+);
+
 -- 10. STORE STOCK HISTORY (Granular Movement & Audit Log)
 CREATE TABLE IF NOT EXISTS store_stock_history (
   id SERIAL PRIMARY KEY,
@@ -222,6 +235,19 @@ CREATE TABLE IF NOT EXISTS store_purchase_items (
 CREATE INDEX IF NOT EXISTS idx_store_pi_purchase ON store_purchase_items(purchase_id);
 CREATE INDEX IF NOT EXISTS idx_store_pi_item ON store_purchase_items(item_id);
 
+-- 12b. INVOICE PICTURES / PDFS OF A PURCHASE (files: server/uploads/store-invoices)
+CREATE TABLE IF NOT EXISTS store_purchase_attachments (
+  id SERIAL PRIMARY KEY,
+  purchase_id INTEGER NOT NULL REFERENCES store_purchases(id) ON DELETE CASCADE,
+  file_name VARCHAR(255) NOT NULL,
+  stored_name VARCHAR(120) UNIQUE NOT NULL,
+  mime_type VARCHAR(100) NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  uploaded_by_name VARCHAR(150),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_store_pa_purchase ON store_purchase_attachments(purchase_id);
+
 -- 13. INDEPENDENT VENDOR TRANSACTIONS LEDGER
 CREATE TABLE IF NOT EXISTS store_vendor_transactions (
   id SERIAL PRIMARY KEY,
@@ -285,28 +311,4 @@ CREATE TABLE IF NOT EXISTS store_settings (
 );
 
 -- SEED ESSENTIAL DEFAULT DATA (Idempotent)
-INSERT INTO store_categories (name, description, icon, sort_order) VALUES
-  ('Dairy', 'Milk, butter, cheeses, yogurts', 'Milk', 1),
-  ('Dry Goods', 'Flour, rice, sugar, pulses, grains', 'Boxes', 2),
-  ('Meat & Poultry', 'Mutton, beef, fresh chicken, mince', 'Beef', 3),
-  ('Beverages', 'Soft drinks, juices, syrups, tea, coffee', 'Coffee', 4),
-  ('Water', 'Bottled drinking water, mineral jugs', 'Droplet', 5),
-  ('Packaging', 'Pizza boxes, takeout containers, bags, foil', 'Package', 6),
-  ('Spices & Sauces', 'Masalas, cooking oil, sauces, pastes', 'Flame', 7),
-  ('Vegetables & Fresh', 'Onions, tomatoes, greens, herbs', 'Carrot', 8),
-  ('Cleaning & Chemical', 'Dishwash, sanitizers, floor cleaner', 'Sparkles', 9),
-  ('Other', 'Miscellaneous store supplies', 'MoreHorizontal', 10)
-ON CONFLICT (name) DO NOTHING;
-
-INSERT INTO store_units (name, short_code, conversion_factor) VALUES
-  ('Kilogram', 'KG', 1.0),
-  ('Gram', 'G', 0.001),
-  ('Liter', 'L', 1.0),
-  ('Milliliter', 'ML', 0.001),
-  ('Piece', 'PCS', 1.0),
-  ('Box', 'BOX', 1.0),
-  ('Carton', 'CTN', 1.0),
-  ('Tin', 'TIN', 1.0),
-  ('Bag', 'BAG', 1.0),
-  ('Packet', 'PKT', 1.0)
-ON CONFLICT (short_code) DO NOTHING;
+-- Standard categories and units come from routes/store/masterLists.js: npm run migrate:store-lists

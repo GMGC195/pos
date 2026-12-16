@@ -182,7 +182,7 @@ async function resolveBranchStoreId(db, branch) {
 }
 
 /**
- * Branch list for a supplier or store item (R1/R2/R3 = Branch 1/2/3). Missing means all
+ * Branch list for a supplier or store item (B1/B2/B3 = Branch 1/2/3). Missing means all
  * three (the default). Returns { branches } or { error } when nothing valid is selected.
  */
 function parseBranchList(raw) {
@@ -194,7 +194,7 @@ function parseBranchList(raw) {
   if (!Array.isArray(list)) return { error: 'Branches must be a list.' };
   const norm = Array.from(new Set(list.map(b => normalizeBranch(String(b).trim().replace(/^r(?=\d$)/i, 'b')))))
     .filter(b => CANONICAL_BRANCHES.includes(b));
-  if (norm.length === 0) return { error: 'Select at least one branch (R1, R2 or R3).' };
+  if (norm.length === 0) return { error: 'Select at least one branch (B1, B2 or B3).' };
   return { branches: CANONICAL_BRANCHES.filter(b => norm.includes(b)) };
 }
 

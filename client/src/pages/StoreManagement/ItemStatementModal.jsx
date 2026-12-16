@@ -1,90 +1,107 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
-import axios from '../../api';
+import React, { useState } from 'react';
+import { ChevronRight, X } from 'lucide-react';
 import { BRAND_CURRENCY } from '../../branding';
+import StockRecordModal from './StockRecordModal';
 import { formatBranchLabel } from './storeUtils';
+import { dateText, dateTimeText } from './stockPeriodText';
+import { changeTone, isBackdated, recordTitle, signedQty } from './stockRecordText';
 import { fmtMoney, fmtQty, num } from './stockMath';
+import StockPeriodSummary from './StockPeriodSummary';
+import useStockPeriod from './useStockPeriod';
 import useStockSync from './useStockSync';
 
-const TYPE_LABELS = { PURCHASE: 'Purchase', STOCK_ENTRY: 'Stock Entry', MANUAL_ADJUSTMENT: 'Manual Adjustment' };
-const typeLabel = (e) => `${TYPE_LABELS[e.type] || e.type.replace(/_/g, ' ')}${e.shift ? ` (${e.shift})` : ''}`;
-const signed = (v) => `${v > 0 ? '+' : ''}${fmtQty(v)}`;
+const monthText = (m) => new Date(`${m}-01T00:00:00Z`).toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+const monthBefore = (m) => {
+  const d = new Date(`${m}-01T00:00:00Z`);
+  d.setUTCMonth(d.getUTCMonth() - 1);
+  return d.toISOString().slice(0, 7);
+};
 
-// One item's history in order: Opening + Received − Consumed (± Adjustment) = Remaining.
+const NO_ROWS = [];
+
+// One item: its figures (Total / Today / Weekly / Monthly / Custom) and every movement behind
+// them. item: { item_id, store_id, item_name, primary_unit, store_branch }. A record opens its details.
 export default function ItemStatementModal({ item, onClose }) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  const load = useCallback(async () => {
-    try {
-      const res = await axios.get(`/api/store/inventory/${item.item_id}/statement`, { params: { store_id: item.store_id } });
-      setData(res.data);
-      setError('');
-    } catch (err) {
-      setError(err.response?.data?.error || 'Failed to load item history');
-    }
-  }, [item.item_id, item.store_id]);
-  useEffect(() => { load(); }, [load]);
-  useStockSync(load);
+  const stock = useStockPeriod({
+    url: `/api/store/inventory/${item.item_id}/ledger`, params: { store_id: item.store_id }, initialPeriod: 'month'
+  });
+  const [record, setRecord] = useState(null);
+  useStockSync(stock.reload);
 
-  const events = data?.events || [];
-  const showAdjustment = events.some(e => num(e.adjustment) !== 0);
+  const data = stock.current;
+  const known = stock.latest; // the item and its months stay on screen while a period loads
+  const current = known?.current_month;
+  const last = current && monthBefore(current);
+  const shown = stock.date.slice(0, 7);
+  const older = (known?.months || []).filter(m => m < last);
+  const inOlder = !!last && shown < last;
+  const setMonth = (m) => stock.pickDate(`${m}-01`);
+  const monthPicker = (
+    <div className="ih-months" role="group" aria-label="Month">
+      <button type="button" aria-pressed={!!current && shown === current} disabled={!current} onClick={() => setMonth(current)}>Current Month</button>
+      <button type="button" aria-pressed={!!last && shown === last} disabled={!last} onClick={() => setMonth(last)}>Last Month</button>
+      <select
+        aria-label="Previous Months" className={inOlder ? 'is-on' : ''} disabled={older.length === 0}
+        value={inOlder ? shown : ''} onChange={e => e.target.value && setMonth(e.target.value)}
+      >
+        <option value="">Previous Months</option>
+        {older.map(m => <option key={m} value={m}>{monthText(m)}</option>)}
+      </select>
+    </div>
+  );
+  const unit = known?.item.primary_unit || item.primary_unit;
+  const where = (r) => [r.reference_id, isBackdated(r) && `for ${dateText(r.stock_date)}`].filter(Boolean).join(' • ');
 
   let body;
-  if (error) body = <div className="monthly-empty">{error}</div>;
+  if (stock.error) body = null; // shown by the summary
   else if (!data) body = <div className="monthly-empty">Loading…</div>;
-  else if (events.length === 0) body = <div className="monthly-empty">No stock movements yet.</div>;
+  else if (data.rows.length === 0) body = <div className="monthly-empty">No stock movements in this period.</div>;
   else {
     body = (
       <>
         <div className="monthly-table-wrap">
-          <table className="monthly-table">
+          <table className="monthly-table ih-table">
             <thead>
               <tr>
-                <th style={{ textAlign: 'left' }}>Date</th>
-                <th style={{ textAlign: 'left' }}>Movement</th>
-                <th>Opening</th>
-                <th>Received</th>
-                <th>Consumed</th>
-                {showAdjustment && <th>Adjustment</th>}
-                <th>Remaining</th>
+                <th style={{ textAlign: 'left' }}>Date &amp; Time</th>
+                <th style={{ textAlign: 'left' }}>Record</th>
+                <th>Quantity</th>
+                <th>Stock After</th>
+                <th style={{ textAlign: 'left' }}>User</th>
+                <th aria-label="Open"></th>
               </tr>
             </thead>
             <tbody>
-              {events.map((e, i) => (
-                <tr key={`${e.reference}-${i}`}>
-                  <td style={{ textAlign: 'left', whiteSpace: 'nowrap' }}>{e.date}</td>
+              {data.rows.map(r => (
+                <tr key={r.id} className="pit-row" onClick={() => setRecord(r)}>
+                  <td style={{ textAlign: 'left', whiteSpace: 'nowrap' }}>{dateTimeText(r.created_at)}</td>
                   <td style={{ textAlign: 'left' }}>
-                    <div style={{ fontWeight: 700 }}>{typeLabel(e)}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {e.reference}
-                      {e.total_price !== null && ` • ${BRAND_CURRENCY}${fmtMoney(e.total_price)} (${fmtMoney(e.unit_price, 4)} each)`}
-                    </div>
+                    <button type="button" className="pit-name" onClick={(e) => { e.stopPropagation(); setRecord(r); }}>{recordTitle(r)}</button>
+                    <div className="pit-sub">{where(r)}</div>
                   </td>
-                  <td>{fmtQty(e.opening)}</td>
-                  <td className={e.received > 0 ? 'is-in' : ''}>{e.received > 0 ? signed(e.received) : '0'}</td>
-                  <td className={e.consumed > 0 ? 'is-out' : ''}>{fmtQty(e.consumed)}</td>
-                  {showAdjustment && <td>{signed(e.adjustment)}</td>}
-                  <td><strong>{fmtQty(e.remaining)}</strong></td>
+                  <td className={changeTone(r.change)}><strong>{signedQty(r.change)}</strong></td>
+                  <td>{fmtQty(r.stock_after)}</td>
+                  <td style={{ textAlign: 'left' }}>{r.performed_by_name || '—'}</td>
+                  <td><ChevronRight size={16} aria-hidden="true" /></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
         <div className="monthly-cards">
-          {events.map((e, i) => (
-            <div key={`c-${e.reference}-${i}`} className="monthly-card">
-              <div className="monthly-card-head">
-                <div style={{ fontWeight: 800 }}>{typeLabel(e)}</div>
-                <div style={{ fontSize: 12 }}>{e.date}</div>
-              </div>
-              <div className="monthly-card-grid">
-                <div><span>Opening</span><strong>{fmtQty(e.opening)}</strong></div>
-                <div><span>Received</span><strong className="is-in">{fmtQty(e.received)}</strong></div>
-                <div><span>Consumed</span><strong className="is-out">{fmtQty(e.consumed)}</strong></div>
-                <div><span>Remaining</span><strong>{fmtQty(e.remaining)}</strong></div>
-              </div>
-              {num(e.adjustment) !== 0 && <div style={{ fontSize: 12 }}>Adjustment: {signed(e.adjustment)}</div>}
-            </div>
+          {data.rows.map(r => (
+            <button type="button" key={r.id} className="monthly-card pit-card ih-card" onClick={() => setRecord(r)}>
+              <span className="ih-card-main">
+                <strong>{recordTitle(r)}</strong>
+                <span className="pit-sub">{dateTimeText(r.created_at)} • {r.performed_by_name || '—'}</span>
+                <span className="pit-sub">{where(r)}</span>
+              </span>
+              <span className="ih-card-qty">
+                <strong className={changeTone(r.change)}>{signedQty(r.change)} {unit}</strong>
+                <span className="pit-sub">After: {fmtQty(r.stock_after)}</span>
+              </span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
           ))}
         </div>
       </>
@@ -92,19 +109,27 @@ export default function ItemStatementModal({ item, onClose }) {
   }
 
   return (
-    <div className="store-modal-overlay" onClick={onClose}>
-      <div className="store-modal-dialog store-modal-dialog-lg" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">
-        <div className="store-modal-header">
-          <div style={{ minWidth: 0 }}>
-            <h3 className="store-modal-title">{item.item_name}</h3>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {formatBranchLabel(item.store_branch)} • Available now: <strong>{data ? fmtQty(data.current_stock) : '…'} {item.primary_unit}</strong>
+    <>
+      <div className="store-modal-overlay" onClick={onClose}>
+        <div className="store-modal-dialog store-modal-dialog-lg" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={`Stock history of ${item.item_name}`}>
+          <div className="store-modal-header">
+            <div style={{ minWidth: 0 }}>
+              <h3 className="store-modal-title">{item.item_name}</h3>
+              <div className="pit-sub">
+                {[formatBranchLabel(item.store_branch), `Unit: ${unit}`,
+                  num(known?.item.last_purchase_price) > 0 && `Cost price: ${BRAND_CURRENCY}${fmtMoney(known.item.last_purchase_price, 4)}`].filter(Boolean).join(' • ')}
+              </div>
             </div>
+            <button type="button" className="store-modal-close" onClick={onClose} title="Close"><X size={18} /></button>
           </div>
-          <button type="button" className="store-modal-close" onClick={onClose} title="Close"><X size={18} /></button>
+          <div className="store-modal-body" style={{ padding: 0 }}>
+            <StockPeriodSummary stock={stock} rows={data?.summary ? [data.summary] : NO_ROWS} monthPicker={monthPicker} />
+            {body}
+            {data?.has_more && <div className="monthly-empty">Only the newest {data.rows.length} records are shown. Choose a shorter period for the others.</div>}
+          </div>
         </div>
-        <div className="store-modal-body" style={{ padding: 0 }}>{body}</div>
       </div>
-    </div>
+      {record && <StockRecordModal record={record} onClose={() => setRecord(null)} />}
+    </>
   );
 }

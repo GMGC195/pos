@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import { 
   GitPullRequest, 
@@ -301,7 +302,7 @@ export default function ItemRequests({
       {/* Requests Table */}
       <div className="store-table-card">
         <div style={{ overflowX: 'auto' }}>
-          <table className="store-table">
+          <CardTable className="store-table">
             <thead>
               <tr>
                 <th style={{ width: 110 }}>Request #</th>
@@ -446,7 +447,7 @@ export default function ItemRequests({
                 ))
               )}
             </tbody>
-          </table>
+          </CardTable>
         </div>
       </div>
 

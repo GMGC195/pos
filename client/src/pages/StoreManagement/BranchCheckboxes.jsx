@@ -1,7 +1,7 @@
 import React from 'react';
 import { BRANCH_CHOICES } from './storeUtils';
 
-// R1 / R2 / R3 branch checkboxes (suppliers and store items). At least one stays selected.
+// B1 / B2 / B3 branch checkboxes (suppliers and store items). At least one stays selected.
 export default function BranchCheckboxes({ value, onChange, label = 'Available in Branches', disabled = false, required = true }) {
   const selected = Array.isArray(value) ? value : [];
   const toggle = (id) => {

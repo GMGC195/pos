@@ -1,6 +1,6 @@
 import React from 'react';
 import { BRAND_CURRENCY } from '../../branding';
-import { fmtMoney, fmtQty, num } from './stockMath';
+import { consumedText, fmtMoney, fmtQty, num } from './stockMath';
 
 // Saved stock-entry items with their quantities and the price of what was received.
 // Used for "Newly received items" (Stock Entry) and the sheet details (Stock History).
@@ -34,6 +34,7 @@ export default function EntryItemsTable({ rows, emptyText = 'No items.' }) {
                 <td><strong>{fmtQty(it.in_hand_stock)}</strong></td>
                 <td className={num(it.calculated_consumption) > 0 ? 'is-out' : ''}>
                   {fmtQty(it.calculated_consumption)}
+                  {consumedText(it.calculated_consumption, it) && <div style={{ fontSize: 11, fontWeight: 500 }}>{consumedText(it.calculated_consumption, it)}</div>}
                   {num(it.surplus_stock) > 0 && <div style={{ fontSize: 11, color: '#b45309' }}>+{fmtQty(it.surplus_stock)} surplus</div>}
                 </td>
                 <td>{price(it, it.purchase_total)}</td>
@@ -51,7 +52,7 @@ export default function EntryItemsTable({ rows, emptyText = 'No items.' }) {
               <div><span>Previous</span><strong>{fmtQty(it.previous_stock)}</strong></div>
               <div><span>Received</span><strong className="is-in">+{fmtQty(it.received_stock)}</strong></div>
               <div><span>In-Hand</span><strong>{fmtQty(it.in_hand_stock)}</strong></div>
-              <div><span>Consumed</span><strong className="is-out">{fmtQty(it.calculated_consumption)}</strong></div>
+              <div><span>Consumed</span><strong className="is-out">{fmtQty(it.calculated_consumption)} <small>{consumedText(it.calculated_consumption, it)}</small></strong></div>
             </div>
             {num(it.surplus_stock) > 0 && <div style={{ fontSize: 12, color: '#b45309' }}>+{fmtQty(it.surplus_stock)} surplus (stock adjustment)</div>}
             {num(it.received_stock) > 0 && (

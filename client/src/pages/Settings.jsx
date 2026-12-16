@@ -688,6 +688,10 @@ export default function Settings() {
   const role = user?.role?.toLowerCase()
   const isAdmin = role === 'admin' || role === 'developer'
 
+  // The content panel scrolls on its own, so every section (and the user form) opens at its top
+  const contentRef = useRef(null)
+  useEffect(() => { if (contentRef.current) contentRef.current.scrollTop = 0 }, [activeTab, isAddingUser])
+
   return (
     <div className="settings-container">
       <div className="settings-header">
@@ -745,7 +749,7 @@ export default function Settings() {
         </aside>
 
         {/* Content Area */}
-        <main className="settings-content">
+        <main className="settings-content" ref={contentRef}>
           {activeTab === 'hardware' && (
             <div className="settings-card fade-in" style={{ maxWidth: 840 }}>
               <div className="card-header" style={{ borderBottom: '1px solid var(--surface-2)', paddingBottom: '16px', marginBottom: '24px' }}>
@@ -762,7 +766,7 @@ export default function Settings() {
                 
                 {/* 1. Global POS / Kitchen Print Mode */}
                 <div style={{ background: 'var(--surface-1, #f8fafc)', border: '1px solid var(--surface-2, #e2e8f0)', borderRadius: '12px', padding: '20px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '12px' }}>
                     <label style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)', margin: 0, display: 'flex', alignItems: 'center', gap: '7px' }}>
                       <Wifi size={17} style={{ color: '#0284c7' }} />
                       Default Print Mode (POS & Kitchen)
@@ -797,7 +801,7 @@ export default function Settings() {
 
                 {/* 2. Network Thermal Printer Settings (IP, Port, Test Print) */}
                 <div style={{ background: 'var(--surface-1, #f8fafc)', border: '1px solid var(--surface-2, #e2e8f0)', borderRadius: '12px', padding: '20px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '14px' }}>
                     <label style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)', margin: 0, display: 'flex', alignItems: 'center', gap: '7px' }}>
                       <Printer size={17} style={{ color: '#d97706' }} />
                       Network Thermal Receipt Printer
@@ -927,7 +931,7 @@ export default function Settings() {
 
                 {/* 3. Dedicated Salary Slip Printing Options */}
                 <div style={{ background: '#ffffff', border: '1.5px solid #e2e8f0', borderRadius: '12px', padding: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '16px' }}>
                     <div>
                       <h3 style={{ fontSize: '15px', fontWeight: 700, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '7px' }}>
                         <Banknote size={18} style={{ color: '#059669' }} />
@@ -1040,7 +1044,7 @@ export default function Settings() {
 
                 {/* 4. Cloud Printing Infrastructure & Diagnostics */}
                 <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '16px 20px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '8px' }}>
                     <span style={{ fontSize: '13px', fontWeight: 700, color: '#334155', display: 'flex', alignItems: 'center', gap: '6px' }}>
                       <Wifi size={14} style={{ color: '#10b981' }} />
                       Cloud Print Agent Infrastructure
@@ -1306,7 +1310,7 @@ export default function Settings() {
                   Add New Recipient Email
                 </label>
                 <form onSubmit={handleAddEmail} style={{ display: 'flex', gap: '10px', alignItems: 'flex-start', flexWrap: 'wrap' }}>
-                  <div style={{ flex: '1', minWidth: '260px', position: 'relative' }}>
+                  <div style={{ flex: '1 1 260px', minWidth: 0, position: 'relative' }}>
                     <div className="input-with-icon">
                       <Mail size={16} />
                       <input 
@@ -1382,6 +1386,8 @@ export default function Settings() {
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: '10px',
                           padding: '12px 16px',
                           background: 'var(--surface)',
                           border: '1px solid var(--surface-2)',
@@ -1389,8 +1395,9 @@ export default function Settings() {
                           transition: 'all 0.2s ease'
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 200px', minWidth: 0 }}>
                           <div style={{
+                            flexShrink: 0,
                             width: '36px',
                             height: '36px',
                             borderRadius: '8px',
@@ -1417,7 +1424,7 @@ export default function Settings() {
                                     if (editingEmailError) setEditingEmailError('')
                                   }}
                                   onKeyDown={(e) => { if (e.key === 'Escape') cancelEditEmail() }}
-                                  style={{ padding: '6px 10px', fontSize: '14px', borderRadius: '8px', border: '1px solid var(--surface-2)', minWidth: '220px' }}
+                                  style={{ padding: '6px 10px', fontSize: '14px', borderRadius: '8px', border: '1px solid var(--surface-2)', flex: '1 1 180px', minWidth: 0 }}
                                 />
                                 <button type="submit" title="Save" disabled={savingSettings}
                                   style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '32px', height: '32px', borderRadius: '8px', background: 'var(--primary, #e31837)', border: 'none', color: '#fff', cursor: 'pointer' }}>
@@ -1433,7 +1440,7 @@ export default function Settings() {
                               )}
                             </form>
                           ) : (
-                          <div>
+                          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                             <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)' }}>
                               {email}
                             </div>
@@ -2042,12 +2049,12 @@ export default function Settings() {
                 </div>
               ) : (
                 <div className="settings-card">
-                  <div className="card-header settings-team-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div className="card-header settings-team-header">
                     <div>
                       <h2>Team Members</h2>
                       <p>Manage access levels and account status</p>
                     </div>
-                    <div className="settings-team-actions" style={{ display: 'flex', gap: 12 }}>
+                    <div className="settings-team-actions">
                       <button 
                         className="btn-cancel" 
                         onClick={fetchUsers} 
@@ -2075,50 +2082,24 @@ export default function Settings() {
                   </div>
                   
                   {/* System vs Employee Tabs */}
-                  <div className="users-filter-strip" style={{ display: 'flex', gap: '8px', padding: '16px 24px 0 24px', background: 'var(--surface-1)', overflowX: 'auto', whiteSpace: 'nowrap' }}>
+                  <div className="users-type-tabs">
                     <button 
                       onClick={() => { setUserTypeTab('system'); setUserRoleFilter('Admin'); setUserBranchFilter('All'); }}
-                      style={{
-                        padding: '10px 20px',
-                        border: 'none',
-                        background: userTypeTab === 'system' ? 'var(--primary)' : 'var(--surface-2)',
-                        color: userTypeTab === 'system' ? 'white' : 'var(--text-muted)',
-                        borderRadius: '8px 8px 0 0',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        flexShrink: 0
-                      }}
+                      className={`users-type-tab ${userTypeTab === 'system' ? 'active' : ''}`}
                     >
                       System Users
                     </button>
                     <button 
                       onClick={() => { setUserTypeTab('employee'); setUserRoleFilter('Employee'); setUserBranchFilter('All'); }}
-                      style={{
-                        padding: '10px 20px',
-                        border: 'none',
-                        background: userTypeTab === 'employee' ? 'var(--primary)' : 'var(--surface-2)',
-                        color: userTypeTab === 'employee' ? 'white' : 'var(--text-muted)',
-                        borderRadius: '8px 8px 0 0',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        flexShrink: 0
-                      }}
+                      className={`users-type-tab ${userTypeTab === 'employee' ? 'active' : ''}`}
                     >
                       Employees
                     </button>
                   </div>
                   
                   {/* Filters Bar */}
-                  <div className="users-filter-strip" style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '12px',
-                    padding: '16px 24px',
-                    borderBottom: '1px solid var(--surface-2)',
-                    background: 'var(--surface-1)',
-                    alignItems: 'center'
-                  }}>
-                    <div style={{ flex: '1 1 200px', minWidth: 0, position: 'relative' }}>
+                  <div className="users-search-bar">
+                    <div style={{ position: 'relative' }}>
                       <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', display: 'flex', alignItems: 'center' }}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
                           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
@@ -2145,29 +2126,12 @@ export default function Settings() {
 
                   {/* Role Filters Row for System Users */}
                   {userTypeTab === 'system' && (
-                    <div className="users-filter-strip" style={{
-                      display: 'flex',
-                      gap: '8px',
-                      padding: '12px 24px 0',
-                      background: 'var(--surface-1)',
-                      overflowX: 'auto'
-                    }}>
+                    <div className="users-role-grid">
                       {['Admin', 'Management', 'Management Store', 'Store Man', 'Data Entry', 'Operator', 'Salary Pay Operator', 'Cashier', 'Order Taker'].map(r => (
                         <button
                           key={r}
                           onClick={() => setUserRoleFilter(r)}
-                          style={{
-                            padding: '6px 16px',
-                            border: '1px solid var(--surface-2)',
-                            background: userRoleFilter === r ? 'var(--primary)' : 'white',
-                            color: userRoleFilter === r ? 'white' : 'var(--text)',
-                            borderRadius: '20px',
-                            fontSize: '13px',
-                            cursor: 'pointer',
-                            fontWeight: 500,
-                            whiteSpace: 'nowrap',
-                            flexShrink: 0
-                          }}
+                          className={`users-filter-pill ${userRoleFilter === r ? 'active' : ''}`}
                         >
                           {r}
                         </button>
@@ -2176,29 +2140,12 @@ export default function Settings() {
                   )}
                   
                   {/* Branch Filters Row */}
-                  <div className="users-filter-strip" style={{
-                    display: 'flex',
-                    gap: '8px',
-                    padding: '12px 24px',
-                    background: 'var(--surface-1)',
-                    borderBottom: '1.5px solid var(--surface-2)',
-                    overflowX: 'auto'
-                  }}>
+                  <div className="users-branch-row">
                     {['All', '1', '2', '3'].map(b => (
                       <button
                         key={b}
                         onClick={() => setUserBranchFilter(b)}
-                        style={{
-                          padding: '6px 16px',
-                          border: '1px solid var(--surface-2)',
-                          background: userBranchFilter === b ? 'var(--primary)' : 'white',
-                          color: userBranchFilter === b ? 'white' : 'var(--text)',
-                          borderRadius: '20px',
-                          fontSize: '13px',
-                          cursor: 'pointer',
-                          fontWeight: 500,
-                          whiteSpace: 'nowrap'
-                        }}
+                        className={`users-filter-pill ${userBranchFilter === b ? 'active' : ''}`}
                       >
                         {b === 'All' ? 'All Branches' : `Branch ${b} (R${b})`}
                       </button>
@@ -2206,18 +2153,17 @@ export default function Settings() {
                   </div>
 
                   {/* Desktop Table View */}
-                  <div className="users-table-wrap desktop-table-view" style={{ overflowX: 'auto', width: '100%' }}>
-                    <div style={{ minWidth: '720px' }}>
-                      <table className="users-table" style={{ width: '100%' }}>
+                  <div className="users-table-wrap">
+                      <table className="users-table">
                         <thead>
                           <tr>
-                            <th style={{ width: '50px' }}>#</th>
+                            <th style={{ width: 44 }}>#</th>
                             <th>User</th>
-                            <th>Role</th>
-                            <th>Branch</th>
-                            <th>Shift</th>
-                            <th>Date Joined</th>
-                            <th style={{ textAlign: 'right' }}>Actions</th>
+                            <th style={{ width: '20%' }}>Role</th>
+                            <th style={{ width: '14%' }}>Branch</th>
+                            <th style={{ width: '14%' }}>Shift</th>
+                            <th style={{ width: 104 }}>Date Joined</th>
+                            <th style={{ width: 96, textAlign: 'right' }}>Actions</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2241,7 +2187,7 @@ export default function Settings() {
                                   {u.role}
                                 </span>
                               </td>
-                              <td style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', maxWidth: 180 }}>
+                              <td style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
                                 {userBranchText(u)}
                               </td>
                               <td style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
@@ -2282,11 +2228,10 @@ export default function Settings() {
                           ))}
                         </tbody>
                       </table>
-                    </div>
                   </div>
 
-                  {/* Mobile Card Grid View */}
-                  <div className="users-mobile-grid" style={{ display: 'none', flexDirection: 'column', gap: '12px', marginTop: '16px' }}>
+                  {/* Card view, when the panel is too narrow for the table */}
+                  <div className="users-mobile-grid">
                     {filteredUsers.map(u => (
                       <UserMobileCard 
                         key={u.id} 
@@ -2364,11 +2309,12 @@ export default function Settings() {
                                 transition: 'all 0.15s ease'
                               }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
-                                <span style={{ fontWeight: 800, fontSize: '13px', color: '#1e293b' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center', gap: '8px' }}>
+                                <span style={{ fontWeight: 800, fontSize: '13px', color: '#1e293b', minWidth: 0, overflowWrap: 'anywhere' }}>
                                   {u.username}
                                 </span>
                                 <span style={{
+                                  flexShrink: 0,
                                   fontSize: '10px',
                                   fontWeight: 800,
                                   padding: '2px 6px',
@@ -2723,14 +2669,26 @@ export default function Settings() {
       </div>
 
       <style>{`
+        /* The page fills the space under the top bar and does not scroll itself: the header and
+           the settings sidebar stay in place, only .settings-content scrolls. */
+        .page-content:has(> .settings-container) {
+          padding: 0 !important;
+        }
+
         .settings-container {
-          padding: 24px;
-          max-width: 1200px;
+          display: flex;
+          flex-direction: column;
+          height: calc(100vh - var(--topbar-height));
+          height: calc(100dvh - var(--topbar-height));
+          width: 100%;
+          max-width: 1280px;
           margin: 0 auto;
+          padding: 24px 24px 0;
         }
 
         .settings-header {
-          margin-bottom: 32px;
+          flex-shrink: 0;
+          margin-bottom: 20px;
         }
 
         .settings-header h1 {
@@ -2747,10 +2705,12 @@ export default function Settings() {
         }
 
         .settings-layout {
+          flex: 1;
+          min-height: 0;
           display: grid;
-          grid-template-columns: 240px 1fr;
-          gap: 32px;
-          align-items: start;
+          grid-template-columns: 240px minmax(0, 1fr);
+          grid-template-rows: minmax(0, 1fr);
+          gap: 24px;
         }
 
         /* Nav Sidebar */
@@ -2758,6 +2718,21 @@ export default function Settings() {
           display: flex;
           flex-direction: column;
           gap: 8px;
+          min-height: 0;
+          overflow-y: auto;
+          padding-bottom: 16px;
+        }
+
+        /* The only scrolling area. Its own width (not the window's) decides the layouts inside,
+           because the app sidebar also widens on hover. */
+        .settings-content {
+          container: settings / inline-size;
+          min-width: 0;
+          min-height: 0;
+          overflow-y: auto;
+          overscroll-behavior: contain;
+          scrollbar-gutter: stable;
+          padding: 0 8px 24px 4px;
         }
 
         .settings-nav-item {
@@ -2774,6 +2749,10 @@ export default function Settings() {
           text-align: left;
           cursor: pointer;
           transition: all 0.2s;
+        }
+
+        .settings-nav-item svg {
+          flex-shrink: 0;
         }
 
         .settings-nav-item:hover {
@@ -2793,7 +2772,7 @@ export default function Settings() {
           border: 1px solid var(--surface-2);
           border-radius: 20px;
           padding: 24px;
-          box-shadow: var(--shadow);
+          box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
         }
 
         .card-header {
@@ -2821,7 +2800,7 @@ export default function Settings() {
 
         .form-grid {
           display: grid;
-          grid-template-columns: 1fr 1fr;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
           gap: 20px;
         }
 
@@ -2981,29 +2960,112 @@ export default function Settings() {
           color: white;
         }
 
-        /* Users Table */
+        /* User Management */
+        .settings-team-header {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+        }
+
+        .settings-team-actions {
+          display: flex;
+          gap: 12px;
+        }
+
+        .users-type-tabs {
+          display: flex;
+          gap: 8px;
+        }
+
+        .users-type-tab {
+          padding: 10px 20px;
+          border: none;
+          border-radius: 8px 8px 0 0;
+          background: var(--surface-2);
+          color: var(--text-muted);
+          font-weight: 600;
+          cursor: pointer;
+        }
+
+        .users-type-tab.active {
+          background: var(--primary);
+          color: white;
+        }
+
+        .users-search-bar {
+          padding: 16px 0;
+          border-bottom: 1px solid var(--surface-2);
+        }
+
+        /* 9 roles in two rows: 5 + 4 */
+        .users-role-grid {
+          display: grid;
+          grid-template-columns: repeat(5, auto);
+          gap: 8px;
+          padding-top: 12px;
+        }
+
+        .users-branch-row {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 12px 0;
+          border-bottom: 1.5px solid var(--surface-2);
+        }
+
+        .users-filter-pill {
+          padding: 6px 12px;
+          border: 1px solid var(--surface-2);
+          border-radius: 20px;
+          background: white;
+          color: var(--text-primary);
+          font-size: 13px;
+          font-weight: 500;
+          text-align: center;
+          cursor: pointer;
+        }
+
+        .users-filter-pill.active {
+          background: var(--primary);
+          color: white;
+        }
+
         .users-table-wrap {
           margin-top: 16px;
-          overflow-x: auto;
         }
 
         .users-table {
           width: 100%;
+          min-width: 0;
+          table-layout: fixed;
           border-collapse: collapse;
+        }
+
+        .users-table td {
+          overflow-wrap: anywhere;
+        }
+
+        .users-mobile-grid {
+          display: none;
+          grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+          gap: 12px;
+          margin-top: 16px;
         }
 
         .users-table th {
           text-align: left;
-          padding: 12px 16px;
+          padding: 12px 8px;
           font-size: 12px;
           text-transform: uppercase;
-          letter-spacing: 1px;
+          letter-spacing: 0.5px;
           color: var(--text-muted);
           border-bottom: 2px solid var(--surface-2);
         }
 
         .users-table td {
-          padding: 16px;
+          padding: 14px 8px;
           border-bottom: 1px solid var(--surface-2);
           color: var(--text-primary);
         }
@@ -3014,7 +3076,18 @@ export default function Settings() {
           gap: 12px;
         }
 
+        .user-info-cell > div:last-child {
+          min-width: 0;
+        }
+
+        /* The app sidebar uses the same class names with no-wrap text */
+        .users-table .user-name,
+        .users-table .user-email {
+          white-space: normal;
+        }
+
         .user-avatar-sm {
+          flex-shrink: 0;
           width: 32px;
           height: 32px;
           border-radius: 10px;
@@ -3114,8 +3187,14 @@ export default function Settings() {
 
         .salary-slip-prefs-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
           gap: 16px;
+        }
+
+        .pos-stock-grid {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 10px;
         }
 
         .pos-save-bar {
@@ -3135,19 +3214,20 @@ export default function Settings() {
 
         .salary-perms-grid {
           display: grid;
-          grid-template-columns: 260px 1fr;
+          grid-template-columns: 240px minmax(0, 1fr);
           gap: 24px;
           margin-top: 16px;
         }
 
         .salary-perms-sidebar {
+          min-width: 0;
           border-right: 1px solid var(--border, #e2e8f0);
           padding-right: 16px;
         }
 
         .salary-month-summary-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+          grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
           gap: 8px;
         }
 
@@ -3178,41 +3258,31 @@ export default function Settings() {
           margin-top: 32px;
         }
 
-        @media (max-width: 1000px) {
+        @media (max-width: 1200px) {
           .settings-layout {
-            grid-template-columns: 1fr;
+            grid-template-columns: 200px minmax(0, 1fr);
             gap: 16px;
           }
-          
-          .settings-nav {
-            flex-direction: row;
-            flex-wrap: nowrap;
-            overflow-x: auto;
-            padding-bottom: 8px;
-            width: 100%;
-            -webkit-overflow-scrolling: touch;
-            gap: 6px;
-          }
-          
           .settings-nav-item {
-            flex-shrink: 0;
-            white-space: nowrap;
-            padding: 9px 14px;
+            padding: 11px 12px;
+            gap: 10px;
             font-size: 13px;
-          }
-          
-          .form-grid {
-            grid-template-columns: 1fr;
-          }
-
-          .full-width-field {
-            grid-column: 1 / -1;
           }
         }
 
-        @media (max-width: 900px) {
+        /* Layouts inside the panel follow the panel's width */
+        @container settings (max-width: 820px) {
+          .users-table-wrap {
+            display: none;
+          }
+          .users-mobile-grid {
+            display: grid;
+          }
+        }
+
+        @container settings (max-width: 760px) {
           .salary-perms-grid {
-            grid-template-columns: 1fr;
+            grid-template-columns: minmax(0, 1fr);
             gap: 16px;
           }
           .salary-perms-sidebar {
@@ -3221,51 +3291,98 @@ export default function Settings() {
             padding-right: 0;
             padding-bottom: 16px;
           }
+          .pos-stock-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+        }
+
+        @container settings (max-width: 600px) {
+          .form-grid,
+          .printer-ip-grid {
+            grid-template-columns: minmax(0, 1fr);
+          }
+          .full-width-field {
+            grid-column: 1 / -1;
+          }
+          .printer-ip-grid button#btn-save-printer-ip {
+            width: 100%;
+            height: 44px;
+            font-size: 14px;
+            margin-top: 4px;
+          }
+          .users-role-grid {
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+          }
+          .users-role-grid .users-filter-pill {
+            padding: 6px;
+            font-size: 12px;
+            line-height: 1.3;
+          }
+        }
+
+        @container settings (max-width: 480px) {
+          .pos-stock-grid {
+            grid-template-columns: minmax(0, 1fr);
+          }
+          /* Phones: the names stay readable at 3 per row */
+          .users-role-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+          }
+          .users-type-tab,
+          .users-branch-row .users-filter-pill {
+            flex: 1 1 auto;
+          }
+          .settings-team-actions {
+            width: 100%;
+          }
+          .settings-team-actions button {
+            flex: 1;
+            min-height: 40px;
+          }
+        }
+
+        /* Low screens (phones held sideways): keep the room for the content */
+        @media (max-height: 480px) {
+          .settings-header {
+            display: none;
+          }
         }
 
         @media (max-width: 768px) {
-          .desktop-table-view {
-            display: none !important;
+          /* Sections move to a fixed strip above the content */
+          .settings-layout {
+            grid-template-columns: minmax(0, 1fr);
+            grid-template-rows: auto minmax(0, 1fr);
+            gap: 8px;
           }
-          .users-mobile-grid {
-            display: flex !important;
+          .settings-nav {
+            flex-direction: row;
+            overflow-x: auto;
+            overflow-y: hidden;
+            padding-bottom: 6px;
+            gap: 6px;
           }
-          .settings-team-header {
-            flex-direction: column !important;
-            align-items: flex-start !important;
-            gap: 12px !important;
-          }
-          .settings-team-actions {
-            width: 100% !important;
-            gap: 8px !important;
-          }
-          .settings-team-actions button {
-            flex: 1 !important;
-            min-height: 40px !important;
-          }
-          .settings-team-actions {
-            flex-wrap: wrap !important;
-          }
-          .users-filter-strip {
-            padding-left: 4px !important;
-            padding-right: 4px !important;
-            -webkit-overflow-scrolling: touch;
+          .settings-nav-item {
+            flex-shrink: 0;
+            white-space: nowrap;
+            padding: 9px 14px;
           }
           .form-actions-bar {
             z-index: 5;
           }
-          .settings-content, .settings-card, .settings-form {
-            max-width: 100%;
-            overflow-x: hidden;
-            box-sizing: border-box;
+          .settings-content {
+            scrollbar-gutter: auto;
+            padding: 0 2px;
+          }
+          /* Space below the card, not panel padding: save bars then stick to the very bottom */
+          .settings-content > * {
+            margin-bottom: 16px;
           }
           .settings-container {
-            overflow-x: hidden;
-            width: 100%;
-            padding: 10px 8px !important;
+            padding: 10px 8px 0;
           }
           .settings-header {
-            margin-bottom: 16px;
+            margin-bottom: 10px;
           }
           .settings-header h1 {
             font-size: 20px;
@@ -3292,22 +3409,8 @@ export default function Settings() {
           }
         }
 
-        @media (max-width: 680px) {
-          .printer-ip-grid {
-            grid-template-columns: 1fr;
-            gap: 12px;
-          }
-          .printer-ip-grid button#btn-save-printer-ip {
-            width: 100%;
-            height: 44px;
-            font-size: 14px;
-            margin-top: 4px;
-          }
-        }
-
         @media (max-width: 640px) {
           .form-actions-bar {
-            flex-direction: column;
             gap: 10px;
             width: 100%;
             margin-top: 20px;
@@ -3322,7 +3425,7 @@ export default function Settings() {
           }
           .form-actions-bar .btn-save,
           .form-actions-bar .btn-cancel {
-            width: 100%;
+            flex: 1;
             min-height: 46px;
             font-size: 15px;
             justify-content: center;
@@ -3331,7 +3434,7 @@ export default function Settings() {
           .pos-save-bar {
             flex-direction: column;
             align-items: stretch;
-            gap: 10px;
+            gap: 6px;
             position: sticky;
             bottom: 0;
             background: rgba(255, 255, 255, 0.96);
@@ -3349,6 +3452,8 @@ export default function Settings() {
             font-size: 15px;
           }
           .pos-save-bar span {
+            font-size: 11px !important;
+            line-height: 1.35;
             text-align: center;
           }
 
@@ -3374,6 +3479,8 @@ export default function Settings() {
             z-index: 40;
           }
           .salary-perms-save-bar button {
+            white-space: normal;
+            overflow-wrap: anywhere;
             width: 100%;
             min-height: 46px;
             justify-content: center;
@@ -3382,6 +3489,7 @@ export default function Settings() {
           .report-emails-save-bar {
             flex-direction: column;
             align-items: stretch;
+            gap: 6px;
             position: sticky;
             bottom: 0;
             background: rgba(255, 255, 255, 0.96);
@@ -3397,6 +3505,8 @@ export default function Settings() {
             justify-content: center;
           }
           .report-emails-save-bar span {
+            font-size: 11px !important;
+            line-height: 1.35;
             text-align: center;
           }
 
@@ -3424,9 +3534,6 @@ export default function Settings() {
         }
 
         @media (max-width: 480px) {
-          .settings-container {
-            padding: 6px 4px !important;
-          }
           .settings-card {
             padding: 14px 10px !important;
             border-radius: 12px !important;
@@ -3445,24 +3552,6 @@ export default function Settings() {
         }
 
         /* POS Options Custom Styles */
-        .pos-stock-grid {
-          display: grid;
-          grid-template-columns: repeat(3, 1fr);
-          gap: 10px;
-        }
-
-        @media (max-width: 900px) {
-          .pos-stock-grid {
-            grid-template-columns: repeat(2, 1fr);
-          }
-        }
-
-        @media (max-width: 580px) {
-          .pos-stock-grid {
-            grid-template-columns: 1fr;
-          }
-        }
-
         .pos-stock-card {
           display: flex;
           align-items: flex-start;
@@ -3584,9 +3673,10 @@ function UserMobileCard({ u, currentUser, onEdit, onDelete }) {
       position: 'relative',
       boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
     }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
         <div style={{
           width: '40px',
+          flexShrink: 0,
           height: '40px',
           borderRadius: '12px',
           background: 'linear-gradient(135deg, var(--red), var(--orange))',
@@ -3599,7 +3689,7 @@ function UserMobileCard({ u, currentUser, onEdit, onDelete }) {
         }}>
           {u.username[0].toUpperCase()}
         </div>
-        <div>
+        <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '2px' }}>{u.username}</div>
           <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '6px' }}>{u.email}</div>
           <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -3625,7 +3715,7 @@ function UserMobileCard({ u, currentUser, onEdit, onDelete }) {
         </div>
       </div>
 
-      <div style={{ position: 'relative' }}>
+      <div style={{ position: 'relative', flexShrink: 0 }}>
         <button
           onClick={(e) => {
             e.stopPropagation()

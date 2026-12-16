@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import { 
   BarChart3, 
@@ -21,7 +22,7 @@ import * as XLSX from 'xlsx';
 import { BRAND_CURRENCY } from '../../branding';
 import { getSaudiTodayDate } from '../../utils/timezone';
 import { useStore } from '../../contexts/StoreContext';
-import { formatBranchLabel, SHIFT_OPTIONS } from './storeUtils';
+import { categoryEmoji, formatBranchLabel, SHIFT_OPTIONS } from './storeUtils';
 
 export default function ConsumptionReports({ 
   selectedBranch: propBranch
@@ -368,7 +369,7 @@ export default function ConsumptionReports({
                   onClick={() => setCategoryFilter(cat.id.toString())}
                   className={`store-category-pill ${categoryFilter === cat.id.toString() ? 'active' : ''}`}
                 >
-                  {cat.icon && <span style={{ marginRight: 4 }}>{cat.icon}</span>}
+                  {categoryEmoji(cat.icon) && <span style={{ marginRight: 4 }}>{categoryEmoji(cat.icon)}</span>}
                   <span>{cat.name}</span>
                 </button>
               ))}
@@ -474,7 +475,7 @@ export default function ConsumptionReports({
           <div style={{ overflowX: 'auto' }}>
             {viewMode === 'detailed' ? (
               /* DETAILED SHIFT-BY-SHIFT LOG */
-              <table className="store-table">
+              <CardTable className="store-table">
                 <thead>
                   <tr>
                     <th>Date</th>
@@ -555,10 +556,10 @@ export default function ConsumptionReports({
                     ))
                   )}
                 </tbody>
-              </table>
+              </CardTable>
             ) : (
               /* GROUPED BY ITEM SUMMARY */
-              <table className="store-table">
+              <CardTable className="store-table">
                 <thead>
                   <tr>
                     <th>Item Code</th>
@@ -618,7 +619,7 @@ export default function ConsumptionReports({
                     ))
                   )}
                 </tbody>
-              </table>
+              </CardTable>
             )}
           </div>
         </div>

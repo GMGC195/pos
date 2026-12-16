@@ -25,10 +25,17 @@ import {
 import * as XLSX from 'xlsx';
 import { BRAND_CURRENCY } from '../../branding';
 import BranchCheckboxes from './BranchCheckboxes';
-import { CANONICAL_BRANCHES, branchesOf, findUnit, subUnitText } from './storeUtils';
+import ItemUnitFields, { NO_UNIT_CONVERSION, purchaseUnitOf, unitFieldsOf } from './ItemUnitFields';
+import RowMenu from './RowMenu';
+import { CANONICAL_BRANCHES, branchesOf, categoryEmoji, findUnit, formatBranchLabel, subUnitText } from './storeUtils';
 
 // Name fields and their language codes (automatic translation)
 const NAME_FIELDS = { name: 'en', urdu_name: 'ur', arabic_name: 'ar' };
+
+// Optional numbers: empty (null) stays empty, it is never shown or saved as 0
+const isEmpty = (v) => v === null || v === undefined || String(v).trim() === '';
+const optionalValue = (v) => (isEmpty(v) ? '' : String(Number(v)));
+const optionalCell = (v) => (isEmpty(v) || !Number.isFinite(Number(v)) ? null : Number(v));
 
 export default function InventoryItems({ user }) {
   const [items, setItems] = useState([]);
@@ -36,7 +43,6 @@ export default function InventoryItems({ user }) {
   const [units, setUnits] = useState([]);
   const [vendors, setVendors] = useState([]);
   const [menuItems, setMenuItems] = useState([]);
-  const [vendorError, setVendorError] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Filters
@@ -54,15 +60,15 @@ export default function InventoryItems({ user }) {
     urdu_name: '',
     arabic_name: '',
     category_id: '',
-    primary_unit: 'kg',
+    primary_unit: 'KG',
     secondary_unit: '',
     unit_conversion_ratio: 1,
+    ...NO_UNIT_CONVERSION,
     default_vendor_id: '',
     branches: [...CANONICAL_BRANCHES],
     menu_item_ids: [],
-    min_stock_level: 5,
+    min_stock_level: '',
     reorder_quantity: 10,
-    last_purchase_price: 0,
     notes: '',
     status: 'Active'
   });
@@ -159,7 +165,7 @@ export default function InventoryItems({ user }) {
       const updates = { branches: next };
       if (prev.default_vendor_id && !stillOk(prev.default_vendor_id)) {
         updates.default_vendor_id = '';
-        toast('The selected vendor does not serve these branches; please select a vendor again.', { icon: 'ℹ️' });
+        toast('The selected supplier does not serve these branches, so it was removed from the item.', { icon: 'ℹ️' });
       }
       if (Array.isArray(prev.vendor_ids)) updates.vendor_ids = prev.vendor_ids.filter(stillOk);
       return { ...prev, ...updates };
@@ -238,7 +244,6 @@ export default function InventoryItems({ user }) {
   // Open modal for new item
   const handleAddNew = async () => {
     setEditingItem(null);
-    setVendorError('');
     setMenuSearch('');
     resetNameTracking(null);
     try {
@@ -249,17 +254,17 @@ export default function InventoryItems({ user }) {
         urdu_name: '',
         arabic_name: '',
         category_id: categories.length > 0 ? categories[0].id : '',
-        primary_unit: units.length > 0 ? units[0].short_code : 'kg',
+        primary_unit: findUnit(units, 'KG')?.short_code || units[0]?.short_code || 'KG',
         secondary_unit: '',
         unit_conversion_ratio: 1,
+        ...NO_UNIT_CONVERSION,
         default_vendor_id: '',
         vendor_ids: [],
         branches: [...CANONICAL_BRANCHES],
-        menu_item_ids: menuItems.map(m => m.id),
-        min_stock_level: 5,
+        menu_item_ids: [],
+        min_stock_level: '',
         reorder_quantity: 10,
-        last_purchase_price: 0,
-        notes: '',
+            notes: '',
         status: 'Active'
       });
     } catch {
@@ -269,17 +274,17 @@ export default function InventoryItems({ user }) {
         urdu_name: '',
         arabic_name: '',
         category_id: categories.length > 0 ? categories[0].id : '',
-        primary_unit: 'kg',
+        primary_unit: 'KG',
         secondary_unit: '',
         unit_conversion_ratio: 1,
+        ...NO_UNIT_CONVERSION,
         default_vendor_id: '',
         vendor_ids: [],
         branches: [...CANONICAL_BRANCHES],
-        menu_item_ids: menuItems.map(m => m.id),
-        min_stock_level: 5,
+        menu_item_ids: [],
+        min_stock_level: '',
         reorder_quantity: 10,
-        last_purchase_price: 0,
-        notes: '',
+            notes: '',
         status: 'Active'
       });
     }
@@ -289,7 +294,6 @@ export default function InventoryItems({ user }) {
   // Open modal for editing item
   const handleEdit = (item) => {
     setEditingItem(item);
-    setVendorError('');
     setMenuSearch('');
     resetNameTracking(item);
     setFormData({
@@ -301,14 +305,14 @@ export default function InventoryItems({ user }) {
       primary_unit: item.primary_unit || 'kg',
       secondary_unit: item.secondary_unit || '',
       unit_conversion_ratio: item.unit_conversion_ratio || 1,
+      ...unitFieldsOf(item),
       default_vendor_id: item.default_vendor_id || '',
       vendor_ids: Array.isArray(item.vendor_ids) ? item.vendor_ids : (item.default_vendor_id ? [item.default_vendor_id] : []),
       branches: branchesOf(item),
       menu_item_ids: Array.isArray(item.menu_item_ids) ? item.menu_item_ids : [],
-      min_stock_level: item.min_stock_level || 0,
+      min_stock_level: optionalValue(item.min_stock_level),
       reorder_quantity: item.reorder_quantity || 0,
-      last_purchase_price: item.last_purchase_price || 0,
-      notes: item.notes || '',
+        notes: item.notes || '',
       status: item.status || 'Active'
     });
     setShowModal(true);
@@ -326,12 +330,7 @@ export default function InventoryItems({ user }) {
       return;
     }
     if (!Array.isArray(formData.branches) || formData.branches.length === 0) {
-      toast.error('Select at least one branch (R1, R2 or R3)');
-      return;
-    }
-    if (!formData.default_vendor_id) {
-      setVendorError('Please select a vendor for this item.');
-      toast.error('Vendor is required');
+      toast.error('Select at least one branch (B1, B2 or B3)');
       return;
     }
 
@@ -387,10 +386,10 @@ export default function InventoryItems({ user }) {
       'Primary Unit': it.primary_unit,
       'Secondary Unit': it.secondary_unit || '',
       'Conversion Ratio': it.unit_conversion_ratio || 1,
-      'Default Vendor': it.default_vendor_name || '',
-      'Min Stock': Number(it.min_stock_level || 0),
+      'Supplier': it.default_vendor_name || '',
+      'Min Stock': optionalCell(it.min_stock_level) ?? '',
       'Reorder Qty': Number(it.reorder_quantity || 0),
-      [`Cost Price (${BRAND_CURRENCY})`]: Number(it.last_purchase_price || 0),
+      [`Cost Price (${BRAND_CURRENCY})`]: optionalCell(it.last_purchase_price) ?? '',
       'Status': it.status
     }));
 
@@ -431,9 +430,9 @@ export default function InventoryItems({ user }) {
           primary_unit: row['Primary Unit'] || row['primary_unit'] || 'kg',
           secondary_unit: row['Secondary Unit'] || row['secondary_unit'] || null,
           unit_conversion_ratio: parseFloat(row['Conversion Ratio'] || row['unit_conversion_ratio']) || 1,
-          min_stock_level: parseFloat(row['Min Stock'] || row['min_stock_level']) || 5,
+          min_stock_level: optionalCell(row['Min Stock'] ?? row['min_stock_level']),
           reorder_quantity: parseFloat(row['Reorder Qty'] || row['reorder_quantity']) || 10,
-          last_purchase_price: parseFloat(row[`Cost Price (${BRAND_CURRENCY})`] || row['last_purchase_price']) || 0
+          last_purchase_price: optionalCell(row[`Cost Price (${BRAND_CURRENCY})`] ?? row['last_purchase_price'])
         })).filter(it => it.name && it.name.trim());
 
         if (parsedItems.length === 0) {
@@ -470,6 +469,20 @@ export default function InventoryItems({ user }) {
       );
     });
   }, [items, search]);
+
+  const branchTags = (item) => (
+    <span className="branch-tags">{branchesOf(item).map(b => <span key={b}>{formatBranchLabel(b)}</span>)}</span>
+  );
+  const inactiveTag = (item) => (item.status === 'Active' ? null : <span className="items-inactive">{item.status}</span>);
+  const rowMenu = (item) => (
+    <RowMenu
+      label={`Actions for ${item.name}`}
+      items={[
+        { label: 'Edit', icon: <Edit3 size={15} />, onClick: () => handleEdit(item) },
+        { label: 'Delete', icon: <Trash2 size={15} />, danger: true, onClick: () => setDeletingItem(item) }
+      ]}
+    />
+  );
 
   return (
     <div className="store-module-wrap">
@@ -513,22 +526,22 @@ export default function InventoryItems({ user }) {
               <span>Export</span>
             </button>
 
-            <button
+            {isAdminOrDev && <button
               onClick={() => setShowImportModal(true)}
               className="store-btn store-btn-outline"
               title="Import from Excel"
             >
               <Upload size={15} />
               <span>Import</span>
-            </button>
+            </button>}
 
-            <button
+            {isAdminOrDev && <button
               onClick={handleAddNew}
               className="store-btn store-btn-primary"
             >
               <Plus size={16} />
               <span>New Store Item</span>
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -607,7 +620,7 @@ export default function InventoryItems({ user }) {
                     onClick={() => setSelectedCategory(cat.id)}
                     className={`store-category-pill ${String(selectedCategory) === String(cat.id) ? 'active' : ''}`}
                   >
-                    <span>{cat.icon || '📦'}</span>
+                    {categoryEmoji(cat.icon) && <span>{categoryEmoji(cat.icon)}</span>}
                     <span>{cat.name}</span>
                     <span style={{ opacity: 0.7, fontSize: 10 }}>({count})</span>
                   </button>
@@ -619,34 +632,32 @@ export default function InventoryItems({ user }) {
       </div>
 
       {/* Items Table */}
-      <div className="store-table-card">
+      <div className="store-table-card isl-table-wrap">
         <div style={{ overflowX: 'auto' }}>
           <table className="store-table">
             <thead>
               <tr>
-                <th style={{ width: 100 }}>Code</th>
-                <th>Item Name</th>
+                <th style={{ width: 100 }}>Store Code</th>
+                <th>Name</th>
                 <th>Category</th>
-                <th style={{ textAlign: 'center' }}>Primary Unit</th>
-                <th style={{ textAlign: 'center' }}>Secondary Unit</th>
-                <th>Default Supplier</th>
-                <th style={{ textAlign: 'right' }}>Min Stock</th>
-                <th style={{ textAlign: 'right' }}>Cost Price</th>
-                <th style={{ textAlign: 'center' }}>Status</th>
-                <th style={{ textAlign: 'right' }}>Actions</th>
+                <th style={{ textAlign: 'center' }}>Unit</th>
+                <th style={{ textAlign: 'center' }}>Purchase Unit</th>
+                <th>Supplier</th>
+                <th>Assigned Branches</th>
+                {isAdminOrDev && <th style={{ textAlign: 'right' }}>Actions</th>}
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="10" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
+                  <td colSpan="8" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
                     <RefreshCw size={24} className="spin" style={{ margin: '0 auto 8px', color: 'var(--primary, #F4B400)' }} />
                     <div>Loading store items catalog...</div>
                   </td>
                 </tr>
               ) : filteredItems.length === 0 ? (
                 <tr>
-                  <td colSpan="10" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
+                  <td colSpan="8" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
                     <Package size={36} style={{ margin: '0 auto 8px', opacity: 0.4 }} />
                     <div>No items found matching the current search & filters.</div>
                   </td>
@@ -661,7 +672,7 @@ export default function InventoryItems({ user }) {
 
                     {/* Name & Arabic */}
                     <td>
-                      <div style={{ fontWeight: 600, color: 'var(--text-primary, #111827)' }}>{item.name}</div>
+                      <div style={{ fontWeight: 600, color: 'var(--text-primary, #111827)' }}>{item.name}{inactiveTag(item)}</div>
                       {item.urdu_name && (
                         <div lang="ur" style={{ fontSize: 11, color: 'var(--text-secondary, #6b7280)', direction: 'rtl' }}>
                           {item.urdu_name}
@@ -688,7 +699,7 @@ export default function InventoryItems({ user }) {
                         fontWeight: 600,
                         color: 'var(--secondary, #103C43)'
                       }}>
-                        {item.category_icon && <span>{item.category_icon}</span>}
+                        {categoryEmoji(item.category_icon) && <span>{categoryEmoji(item.category_icon)}</span>}
                         <span>{item.category_name || 'Unassigned'}</span>
                       </span>
                     </td>
@@ -710,16 +721,17 @@ export default function InventoryItems({ user }) {
 
                     {/* Secondary Unit */}
                     <td style={{ textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
-                      {item.secondary_unit ? (
+                      {purchaseUnitOf(item) ? (
                         <span style={{ fontSize: 12 }}>
-                          {item.secondary_unit} <span style={{ opacity: 0.6 }}>({item.unit_conversion_ratio || 1}x)</span>
+                          {purchaseUnitOf(item)}
+                          {item.convert_purchases && <span style={{ opacity: 0.6 }}> ({Number(item.unit_conversion_ratio) || 1}x)</span>}
                         </span>
                       ) : (
                         <span style={{ opacity: 0.4 }}>-</span>
                       )}
                     </td>
 
-                    {/* Default Vendor */}
+                    {/* Supplier */}
                     <td>
                       {item.default_vendor_name ? (
                         <span style={{ fontSize: 12, fontWeight: 500 }} title={item.default_vendor_name}>
@@ -730,52 +742,37 @@ export default function InventoryItems({ user }) {
                       )}
                     </td>
 
-                    {/* Min Stock */}
-                    <td style={{ textAlign: 'right', fontWeight: 600, fontSize: 12 }}>
-                      {Number(item.min_stock_level || 0).toLocaleString()} <span style={{ fontSize: 10, color: 'var(--text-secondary, #6b7280)' }}>{item.primary_unit}</span>
-                    </td>
-
-                    {/* Cost Price */}
-                    <td style={{ textAlign: 'right', fontWeight: 700, fontSize: 12, color: 'var(--text-primary, #111827)' }}>
-                      {Number(item.last_purchase_price || 0).toFixed(2)} <span style={{ fontSize: 10, color: 'var(--text-secondary, #6b7280)' }}>{BRAND_CURRENCY}</span>
-                    </td>
-
-                    {/* Status */}
-                    <td style={{ textAlign: 'center' }}>
-                      <span className={`store-status-badge ${item.status === 'Active' ? 'active' : 'inactive'}`}>
-                        {item.status}
-                      </span>
-                    </td>
-
-                    {/* Actions */}
-                    <td style={{ textAlign: 'right' }}>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}>
-                        <button
-                          type="button"
-                          onClick={() => handleEdit(item)}
-                          className="store-action-btn"
-                          title="Edit Item"
-                        >
-                          <Edit3 size={14} />
-                        </button>
-                        {isAdminOrDev && (
-                          <button
-                            type="button"
-                            onClick={() => setDeletingItem(item)}
-                            className="store-action-btn delete"
-                            title="Delete or Archive Item"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        )}
-                      </div>
-                    </td>
+                    <td>{branchTags(item)}</td>
+                    {isAdminOrDev && <td style={{ textAlign: 'right' }}>{rowMenu(item)}</td>}
                   </tr>
                 ))
               )}
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Phones: one card per item */}
+      <div className="isl-cards items-cards">
+        {loading && items.length === 0 && <div className="monthly-empty">Loading store items…</div>}
+        {!loading && filteredItems.length === 0 && <div className="monthly-empty">No items match.</div>}
+        {filteredItems.map(item => (
+          <div key={item.id} className="monthly-card">
+            <div className="monthly-card-head">
+              <div style={{ minWidth: 0 }}>
+                <strong>{item.name}</strong>{inactiveTag(item)}
+                <div className="pit-sub">{[item.item_code, item.category_name || 'Unassigned'].join(' • ')}</div>
+              </div>
+              {isAdminOrDev && rowMenu(item)}
+            </div>
+            <div className="items-card-facts">
+              <span><small>Unit</small><strong>{item.primary_unit}</strong></span>
+              <span><small>Purchase Unit</small><strong>{purchaseUnitOf(item) || '—'}</strong></span>
+              <span><small>Supplier</small><strong>{item.default_vendor_name || '—'}</strong></span>
+              <span><small>Branches</small>{branchTags(item)}</span>
+            </div>
+          </div>
+        ))}
       </div>
 
       {/* ADD / EDIT MODAL */}
@@ -792,7 +789,7 @@ export default function InventoryItems({ user }) {
                     {editingItem ? 'Edit Store Item' : 'Create New Store Item'}
                   </h3>
                   <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary, #6b7280)' }}>
-                    Configure stock tracking, units, and vendor reorder levels.
+                    The cost price is taken from the purchases and shown in In Stock.
                   </p>
                 </div>
               </div>
@@ -873,11 +870,17 @@ export default function InventoryItems({ user }) {
 
                   <div className="store-form-group">
                     <label className="store-form-label">
-                      Primary Unit <span style={{ color: 'var(--red, #ef4444)' }}>*</span>
+                      Stock Unit (Primary) <span style={{ color: 'var(--red, #ef4444)' }}>*</span>
                     </label>
                     <select
                       value={formData.primary_unit}
-                      onChange={(e) => setFormData({ ...formData, primary_unit: e.target.value })}
+                      onChange={(e) => setFormData({
+                        ...formData,
+                        primary_unit: e.target.value,
+                        // The purchase unit became the stock unit: back to "Same as stock unit"
+                        ...(formData.convert_purchases && formData.secondary_unit === e.target.value
+                          ? { ...NO_UNIT_CONVERSION, secondary_unit: '', unit_conversion_ratio: 1 } : {})
+                      })}
                       className="store-form-select"
                     >
                       {units.map(u => (
@@ -913,50 +916,19 @@ export default function InventoryItems({ user }) {
                     </select>
                   </div>
 
-                  <div className="store-form-group">
-                    <label className="store-form-label">Secondary Unit (Optional)</label>
-                    <input
-                      type="text"
-                      value={formData.secondary_unit}
-                      onChange={(e) => setFormData({ ...formData, secondary_unit: e.target.value })}
-                      placeholder="e.g. Box, Carton, Pack"
-                      className="store-form-input"
-                    />
-                  </div>
+                  <ItemUnitFields units={units} formData={formData} setFormData={setFormData} />
 
-                  <div className="store-form-group">
-                    <label className="store-form-label">Conversion Ratio (1 Sec = X Pri)</label>
-                    <input
-                      type="number"
-                      step="0.001"
-                      min="0.001"
-                      value={formData.unit_conversion_ratio}
-                      onChange={(e) => setFormData({ ...formData, unit_conversion_ratio: parseFloat(e.target.value) || 1 })}
-                      className="store-form-input"
-                    />
-                  </div>
-
-                  {/* Stock & price */}
-                  <div className="store-form-group">
-                    <label className="store-form-label">Cost Price ({BRAND_CURRENCY})</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={formData.last_purchase_price}
-                      onChange={(e) => setFormData({ ...formData, last_purchase_price: parseFloat(e.target.value) || 0 })}
-                      className="store-form-input"
-                    />
-                  </div>
-
+                  {/* Stock alert (the cost price comes from the purchases) */}
                   <div className="store-form-group">
                     <label className="store-form-label">Min Stock Reorder Level</label>
                     <input
                       type="number"
-                      step="0.1"
+                      step="any"
                       min="0"
+                      placeholder="Optional"
+                      aria-label="Minimum Stock"
                       value={formData.min_stock_level}
-                      onChange={(e) => setFormData({ ...formData, min_stock_level: parseFloat(e.target.value) || 0 })}
+                      onChange={(e) => setFormData({ ...formData, min_stock_level: e.target.value })}
                       className="store-form-input"
                     />
                   </div>
@@ -978,35 +950,31 @@ export default function InventoryItems({ user }) {
                     <BranchCheckboxes value={formBranches} onChange={handleBranchesChange} label="Available in Branches" />
                   </div>
 
-                  {/* Vendor: mandatory, chosen by hand, only vendors of these branches */}
+                  {/* Vendor: optional, never preselected, only vendors of these branches */}
                   <div className="store-form-group">
-                    <label className="store-form-label">
-                      Vendor <span style={{ color: 'var(--red, #ef4444)' }}>*</span>
-                    </label>
+                    <label className="store-form-label">Supplier (Optional)</label>
                     <select
+                      aria-label="Supplier"
                       value={formData.default_vendor_id || ''}
                       onChange={(e) => {
                         const vid = e.target.value;
                         const parsed = vid ? parseInt(vid, 10) : null;
-                        const curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
+                        let curr = Array.isArray(formData.vendor_ids) ? formData.vendor_ids : [];
+                        // "No vendor" also removes the vendor that was assigned
+                        if (!parsed) curr = curr.filter(v => String(v) !== String(formData.default_vendor_id));
                         const nextIds = parsed && !curr.includes(parsed) ? [...curr, parsed] : curr;
                         setFormData({ ...formData, default_vendor_id: vid, vendor_ids: nextIds });
-                        if (vid) setVendorError('');
                       }}
                       className="store-form-select"
-                      aria-invalid={!!vendorError}
-                      style={vendorError ? { borderColor: '#ef4444' } : undefined}
                     >
-                      <option value="">Select vendor…</option>
+                      <option value="">No supplier</option>
                       {vendorsForBranches.map(v => (
                         <option key={v.id} value={v.id}>{v.name}</option>
                       ))}
                     </select>
-                    {vendorError ? (
-                      <span style={{ fontSize: 11, color: '#dc2626' }}>{vendorError}</span>
-                    ) : vendorsForBranches.length === 0 ? (
-                      <span style={{ fontSize: 11, color: '#b45309' }}>No vendor serves the selected branches yet.</span>
-                    ) : null}
+                    {vendorsForBranches.length === 0 && (
+                      <span style={{ fontSize: 11, color: 'var(--text-secondary, #6b7280)' }}>No supplier serves the selected branches yet.</span>
+                    )}
                   </div>
 
                   <div className="store-form-group col-full">
@@ -1034,11 +1002,11 @@ export default function InventoryItems({ user }) {
                     </div>
                   </div>
 
-                  {/* Menu items that use this store item (all selected for a new item) */}
+                  {/* Menu items that use this store item (none selected for a new item) */}
                   <div className="store-form-group col-full">
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                       <label className="store-form-label" style={{ margin: 0 }}>
-                        Menu Items ({(formData.menu_item_ids || []).length} of {menuItems.length} selected)
+                        Used in Menu Items (Optional — {(formData.menu_item_ids || []).length} of {menuItems.length} selected)
                       </label>
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                         <input

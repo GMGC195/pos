@@ -548,6 +548,17 @@ async function runMigration() {
     }
 
     await client.query('COMMIT');
+
+    // 15. Store Management: tables, standard categories, units and conversions (only what is missing)
+    console.log('📌 [15/15] Store Management tables, categories, units and conversions...');
+    try {
+      const { migrateStore, describeMasterLists } = require('./routes/store/schema');
+      console.log(describeMasterLists(await migrateStore()).map(l => `   ${l}`).join('\n'));
+    } catch (err) {
+      err.message = `Store Management step: ${err.message} (steps 1-14 are saved; fix this and run the script again)`;
+      throw err;
+    }
+
     console.log('\x1b[32m%s\x1b[0m', '==================================================');
     console.log('\x1b[32m%s\x1b[0m', '✅ SUCCESS: ALL DATABASE MIGRATIONS COMPLETED!');
     console.log('\x1b[32m%s\x1b[0m', '==================================================');
@@ -558,6 +569,7 @@ async function runMigration() {
   } finally {
     client.release();
     await pool.end();
+    await require('./db').end();
   }
 }
 

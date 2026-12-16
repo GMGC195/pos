@@ -28,6 +28,8 @@ router.use('/locations', require('./locations'));
 router.use('/items', require('./items'));
 router.use('/inventory', require('./inventory'));
 router.use('/entries', require('./stockEntries'));
+router.use('/receipts', require('./receipts'));
+router.use('/purchases', require('./purchaseFiles').router);
 router.use('/purchases', require('./purchases'));
 router.use('/vendors', require('./vendors'));
 router.use('/requests', require('./requests'));

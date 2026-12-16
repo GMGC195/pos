@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import { 
   TrendingUp, 
@@ -330,7 +331,7 @@ export default function PriceComparison() {
         /* TABLE VIEW */
         <div className="store-table-card">
           <div style={{ overflowX: 'auto' }}>
-            <table className="store-table">
+            <CardTable className="store-table">
               <thead>
                 <tr>
                   <th>Item Code</th>
@@ -439,7 +440,7 @@ export default function PriceComparison() {
                   })
                 )}
               </tbody>
-            </table>
+            </CardTable>
           </div>
         </div>
       )}

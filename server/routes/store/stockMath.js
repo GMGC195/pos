@@ -48,4 +48,58 @@ function priceLine({ quantity, total, unit, source }) {
   return { quantity: qty, unitPrice: qty > 0 ? r4(totalPrice / qty) : 0, totalPrice };
 }
 
-module.exports = { num, r2, r3, r4, stockMath, priceLine };
+const sameUnit = (a, b) => String(a || '').trim().toUpperCase() === String(b || '').trim().toUpperCase();
+
+// How many `to` make one `from`, through the fixed Sub-Units (TON → KG → GM), or null when the
+// two units have no fixed relation (a carton, a bag, a bottle).
+function fixedFactor(units, from, to) {
+  if (!from || !to) return null;
+  const list = (units || []).filter(u => u.sub_unit && num(u.sub_unit_factor) > 0);
+  const seen = new Set();
+  let edge = [[String(from).trim().toUpperCase(), 1]];
+  while (edge.length > 0) {
+    const next = [];
+    for (const [code, factor] of edge) {
+      if (sameUnit(code, to)) return Number(factor.toPrecision(12));
+      if (seen.has(code)) continue;
+      seen.add(code);
+      for (const u of list) {
+        if (sameUnit(u.short_code, code)) next.push([String(u.sub_unit).trim().toUpperCase(), factor * num(u.sub_unit_factor)]);
+        if (sameUnit(u.sub_unit, code)) next.push([String(u.short_code).trim().toUpperCase(), factor / num(u.sub_unit_factor)]);
+      }
+    }
+    edge = next;
+  }
+  return null;
+}
+
+// The units an item can be bought in, and how many stock units each one adds:
+// [{ unit, factor }], the normal purchase unit first, the stock unit last.
+function purchaseUnits(item) {
+  const options = [];
+  const ratio = r4(item?.unit_conversion_ratio);
+  if (item?.convert_purchases && item.secondary_unit && ratio > 0) {
+    options.push({ unit: item.secondary_unit, factor: ratio });
+    if (item.pack_unit && r4(item.pack_size) > 0 && !sameUnit(item.pack_unit, item.primary_unit)) {
+      options.push({ unit: item.pack_unit, factor: r4(item.pack_size) });
+    }
+  }
+  options.push({ unit: item?.primary_unit || 'KG', factor: 1 });
+  return options;
+}
+
+// A line bought in another unit: 5 CTN × 12 = 60 LTR. The price is per purchase unit; the
+// stock keeps the price per stock unit. The total is never changed by the conversion.
+function convertLine({ purchaseQuantity, factor, total, unit, source }) {
+  const p = priceLine({ quantity: purchaseQuantity, total, unit, source });
+  const quantity = r3(p.quantity * num(factor));
+  return {
+    purchaseQuantity: p.quantity,
+    purchaseUnitPrice: p.unitPrice,
+    quantity,
+    unitPrice: quantity > 0 ? r4(p.totalPrice / quantity) : 0,
+    totalPrice: p.totalPrice
+  };
+}
+
+module.exports = { num, r2, r3, r4, stockMath, priceLine, sameUnit, fixedFactor, purchaseUnits, convertLine };

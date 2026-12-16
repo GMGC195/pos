@@ -276,7 +276,7 @@ export default function StoreDashboard({
       </div>
 
       {/* Two-Column Activity & Low Stock Panels */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 20 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 20 }}>
         {/* Recent Stock Movements */}
         <div className="card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--surface-2)', background: 'var(--white)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>

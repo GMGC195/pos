@@ -10,6 +10,7 @@ const pool = require('../../db');
 const { requireStoreRoles, isFullAccessRole } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
 const { DEFAULT_STORES_SQL, DEFAULTS_CLEARED_KEY } = require('./schema');
+const { removeFiles } = require('./purchaseFiles');
 
 const AUDIT_ACTIONS = {
   'reset-all': 'DEV_RESET_ALL_STORE_RECORDS',
@@ -20,8 +21,8 @@ const AUDIT_ACTIONS = {
 
 // Every Store Management table, children before parents.
 const STORE_TABLES = [
-  'store_purchase_items', 'store_vendor_transactions', 'store_purchases',
-  'store_stock_entry_items', 'store_stock_entries', 'store_stock_history',
+  'store_purchase_attachments', 'store_purchase_items', 'store_vendor_transactions', 'store_purchases',
+  'store_stock_entry_drafts', 'store_stock_entry_items', 'store_stock_entries', 'store_stock_history',
   'store_inventory', 'store_item_requests', 'store_item_menu_items',
   'store_external_item_mappings', 'store_vendor_items', 'store_items',
   'store_vendors', 'store_categories', 'store_units', 'store_locations', 'store_settings'
@@ -67,7 +68,7 @@ const OPERATIONS = {
       `);
       await client.query(`UPDATE store_purchases SET subtotal = 0, tax_amount = 0, total_amount = 0, updated_at = NOW() WHERE status = 'Draft'`);
       const deleted = await wipe(client, [
-        'store_stock_entry_items', 'store_stock_entries', 'store_stock_history', 'store_inventory',
+        'store_stock_entry_drafts', 'store_stock_entry_items', 'store_stock_entries', 'store_stock_history', 'store_inventory',
         'store_item_menu_items', 'store_external_item_mappings', 'store_vendor_items', 'store_items'
       ]);
       return { ...deleted, draft_purchase_lines: draftLines.rowCount };
@@ -95,8 +96,8 @@ const OPERATIONS = {
     label: 'Clear All Store Data',
     async run(client) {
       const deleted = await wipe(client, [
-        'store_purchase_items', 'store_vendor_transactions', 'store_purchases',
-        'store_stock_entry_items', 'store_stock_entries', 'store_stock_history'
+        'store_purchase_attachments', 'store_purchase_items', 'store_vendor_transactions', 'store_purchases',
+        'store_stock_entry_drafts', 'store_stock_entry_items', 'store_stock_entries', 'store_stock_history'
       ]);
       const reset = await client.query(`
         UPDATE store_inventory
@@ -196,6 +197,7 @@ router.post('/:operation', async (req, res) => {
       return res.status(403).json({ error: 'Access denied: only an Admin or Developer account can use Developer Settings.' });
     }
 
+    const files = (await client.query('SELECT stored_name FROM store_purchase_attachments')).rows.map(r => r.stored_name);
     const deleted = await op.run(client);
 
     // No audit record, no reset
@@ -212,6 +214,7 @@ router.post('/:operation', async (req, res) => {
     if (!logged) throw new Error('The audit record could not be written');
 
     await client.query('COMMIT');
+    if (deleted.store_purchase_attachments !== undefined) removeFiles(files);
     res.json({ success: true, message: `${op.label}: completed.`, deleted });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});

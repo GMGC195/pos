@@ -1,6 +1,8 @@
 const pool = require('../../db');
+const { addMasterLists } = require('./masterLists');
 
 let schemaEnsured = false;
+let schemaError = null;
 
 // Units with a Sub-Unit (1 KG = 1000 G), branch assignments for suppliers and store items
 // (all three branches by default, so existing rows stay visible everywhere), Urdu names,
@@ -74,6 +76,8 @@ const STORE_STOCK_ENGINE_SQL = `
   ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS manual_received NUMERIC(12,3) NOT NULL DEFAULT 0;
   ALTER TABLE store_stock_entry_items ADD COLUMN IF NOT EXISTS previous_manual BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS previous_quantity NUMERIC(12,3);
+  -- An edit / delete of a receipt is a row of its own that points to the receipt's row.
+  ALTER TABLE store_stock_history ADD COLUMN IF NOT EXISTS origin_id BIGINT;
 
   -- Existing counts included everything recorded up to the moment they were saved.
   UPDATE store_stock_entry_items sei
@@ -125,6 +129,8 @@ const DEFAULT_STORES_SQL = `
 
 // Set by a full reset (developer.js): the default categories and units are not added again.
 const DEFAULTS_CLEARED_KEY = 'defaults_cleared';
+// Set once the standard categories and units have been added to this database.
+const MASTER_LISTS_KEY = 'standard_lists_2026_12';
 
 // Developer Settings: suppliers and items can be deleted while received purchases keep their
 // names. Adds columns and allows an empty link only.
@@ -138,6 +144,67 @@ const STORE_DEVELOPER_SQL = `
   ALTER TABLE store_purchase_items ALTER COLUMN item_id DROP NOT NULL;
 `;
 
+// Item-wise unit conversions. Items: secondary_unit × unit_conversion_ratio (existing columns)
+// is the purchase unit, used only when convert_purchases is on (off for every existing item);
+// pack_* is the optional step in between (1 CTN = 12 BTL, 1 BTL = 1 LTR).
+// purchase_unit_none: the item has no purchase unit to show (otherwise: same as the stock unit).
+// Purchase lines: quantity stays in the stock unit, purchase_* keeps what was bought.
+// Minimum stock and cost price are optional: empty is NULL, never an assumed 5 or 0. Only the
+// column defaults are dropped, saved values are not changed.
+// Invoice pictures and PDFs of a purchase (the files are in server/uploads/store-invoices), and
+// the key that stops one save from being recorded twice when it is sent again.
+const STORE_PURCHASE_FILES_SQL = `
+  CREATE TABLE IF NOT EXISTS store_purchase_attachments (
+    id SERIAL PRIMARY KEY,
+    purchase_id INTEGER NOT NULL REFERENCES store_purchases(id) ON DELETE CASCADE,
+    file_name VARCHAR(255) NOT NULL,
+    stored_name VARCHAR(120) UNIQUE NOT NULL,
+    mime_type VARCHAR(100) NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    uploaded_by_name VARCHAR(150),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_store_pa_purchase ON store_purchase_attachments(purchase_id);
+  ALTER TABLE store_purchases ADD COLUMN IF NOT EXISTS request_key VARCHAR(80);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_store_pur_request_key ON store_purchases(request_key) WHERE request_key IS NOT NULL;
+  ALTER TABLE store_stock_history ADD COLUMN IF NOT EXISTS request_key VARCHAR(80);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_store_sh_request_key ON store_stock_history(request_key) WHERE request_key IS NOT NULL;
+`;
+
+// What a user typed on a counting sheet and has not saved yet, and where they stopped. It never
+// counts as stock; saved rows are in store_stock_entry_items.
+const STORE_COUNT_DRAFTS_SQL = `
+  CREATE TABLE IF NOT EXISTS store_stock_entry_drafts (
+    id SERIAL PRIMARY KEY,
+    store_id INTEGER NOT NULL REFERENCES store_locations(id) ON DELETE CASCADE,
+    entry_date DATE NOT NULL,
+    shift VARCHAR(20) NOT NULL,
+    user_name VARCHAR(150) NOT NULL,
+    data JSONB NOT NULL,
+    unfinished BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (store_id, entry_date, shift, user_name)
+  );
+`;
+
+const STORE_UNIT_CONVERSION_SQL = `
+  ALTER TABLE store_units ADD COLUMN IF NOT EXISTS sub_unit VARCHAR(50);
+  ALTER TABLE store_units ADD COLUMN IF NOT EXISTS sub_unit_factor NUMERIC(14,4);
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS convert_purchases BOOLEAN NOT NULL DEFAULT FALSE;
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS purchase_unit_none BOOLEAN NOT NULL DEFAULT FALSE;
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS pack_unit VARCHAR(50);
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS pack_quantity NUMERIC(12,4);
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS pack_size NUMERIC(12,4);
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS consumption_unit VARCHAR(50);
+  ALTER TABLE store_items ADD COLUMN IF NOT EXISTS consumption_factor NUMERIC(16,4);
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS purchase_unit VARCHAR(50);
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS purchase_quantity NUMERIC(14,4);
+  ALTER TABLE store_purchase_items ADD COLUMN IF NOT EXISTS purchase_factor NUMERIC(12,4);
+  ALTER TABLE store_items ALTER COLUMN min_stock_level DROP DEFAULT;
+  ALTER TABLE store_items ALTER COLUMN last_purchase_price DROP DEFAULT;
+  ALTER TABLE store_inventory ALTER COLUMN min_stock_level DROP DEFAULT;
+`;
+
 // One check at a time: the start-up call and the first requests share it, so two runs can
 // never deadlock each other. A failed check is tried again on the next request.
 let running = null;
@@ -147,7 +214,56 @@ function ensureStoreManagementSchema() {
   return running;
 }
 
-async function verifySchema() {
+// Adds the missing standard categories, units and conversions in one transaction, and notes it.
+// The server start does this once per database (onlyOnce), so a record that is deleted later is
+// not added again by a restart, and never after a full reset. The migrations always check.
+async function addMissingMasterLists({ onlyOnce = false } = {}) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (onlyOnce) {
+      const done = await client.query('SELECT 1 FROM store_settings WHERE key = ANY($1::text[])', [[DEFAULTS_CLEARED_KEY, MASTER_LISTS_KEY]]);
+      if (done.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+    }
+    const plan = await addMasterLists(client);
+    await client.query(
+      `INSERT INTO store_settings (key, value, description) VALUES ($1, 'true'::jsonb, 'Standard categories, units and conversions were added')
+       ON CONFLICT (key) DO NOTHING`,
+      [MASTER_LISTS_KEY]
+    );
+    await client.query('COMMIT');
+    return plan;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// For the migration scripts: create / update the Store Management tables, add the missing
+// records, and stop with the real error if anything fails.
+async function migrateStore() {
+  schemaError = null;
+  await verifySchema({ addLists: false });
+  if (schemaError) throw schemaError;
+  return addMissingMasterLists();
+}
+
+/** Lines that describe what addMissingMasterLists did (or would do). */
+function describeMasterLists(plan, verb = 'added') {
+  const lines = ['categories', 'units'].flatMap(kind => [
+    `${kind}: ${plan[kind].add.length} ${verb}, ${plan[kind].skip.length} already there, ${plan[kind].flag.length} to review`,
+    ...plan[kind].flag.map(f => `  review: "${f.name}" was not added, the store already has "${f.existing}"`)
+  ]);
+  if (plan.conversions) lines.push(`conversions: ${plan.conversions.length} added`, ...plan.conversions.map(c => `  ${c}`));
+  return lines;
+}
+
+async function verifySchema({ addLists = true } = {}) {
   try {
     // 1. Core Tables
     await pool.query(`
@@ -410,39 +526,13 @@ async function verifySchema() {
       ALTER TABLE store_purchases ADD COLUMN IF NOT EXISTS last_active_category VARCHAR(150) DEFAULT 'All';
     `);
 
-    // 2. Default categories seed (not after a full reset from Developer Settings)
-    const cleared = await pool.query('SELECT 1 FROM store_settings WHERE key = $1', [DEFAULTS_CLEARED_KEY]);
-    const addDefaults = cleared.rows.length === 0;
-    if (addDefaults) await pool.query(`
-      INSERT INTO store_categories (name, description, icon, sort_order) VALUES
-        ('Dairy', 'Milk, butter, cheeses, yogurts', 'Milk', 1),
-        ('Dry Goods', 'Flour, rice, sugar, pulses, grains', 'Boxes', 2),
-        ('Meat & Poultry', 'Mutton, beef, fresh chicken, mince', 'Beef', 3),
-        ('Beverages', 'Soft drinks, juices, syrups, tea, coffee', 'Coffee', 4),
-        ('Water', 'Bottled drinking water, mineral jugs', 'Droplet', 5),
-        ('Packaging', 'Pizza boxes, takeout containers, bags, foil', 'Package', 6),
-        ('Spices & Sauces', 'Masalas, cooking oil, sauces, pastes', 'Flame', 7),
-        ('Vegetables & Fresh', 'Onions, tomatoes, greens, herbs', 'Carrot', 8),
-        ('Cleaning & Chemical', 'Dishwash, sanitizers, floor cleaner', 'Sparkles', 9),
-        ('Other', 'Miscellaneous store supplies', 'MoreHorizontal', 10)
-      ON CONFLICT (name) DO NOTHING;
-    `);
+    await pool.query(STORE_UNIT_CONVERSION_SQL);
 
-    // 3. Default units seed
-    if (addDefaults) await pool.query(`
-      INSERT INTO store_units (name, short_code, conversion_factor) VALUES
-        ('Kilogram', 'KG', 1.0),
-        ('Gram', 'G', 0.001),
-        ('Liter', 'L', 1.0),
-        ('Milliliter', 'ML', 0.001),
-        ('Piece', 'PCS', 1.0),
-        ('Box', 'BOX', 1.0),
-        ('Carton', 'CTN', 1.0),
-        ('Tin', 'TIN', 1.0),
-        ('Bag', 'BAG', 1.0),
-        ('Packet', 'PKT', 1.0)
-      ON CONFLICT (short_code) DO NOTHING;
-    `);
+    // 2. Standard categories, units and conversions: only what is missing, once per database
+    if (addLists) {
+      const plan = await addMissingMasterLists({ onlyOnce: true });
+      if (plan) console.log(`Store standard lists:\n${describeMasterLists(plan).join('\n')}`);
+    }
 
     // 4. Default Store Locations per known branch if empty
     const locCheck = await pool.query('SELECT COUNT(*) FROM store_locations');
@@ -463,19 +553,27 @@ async function verifySchema() {
     await pool.query(STORE_UPDATE_2026_12_SQL);
     await pool.query(STORE_STOCK_ENGINE_SQL);
     await pool.query(STORE_DEVELOPER_SQL);
+    await pool.query(STORE_PURCHASE_FILES_SQL);
+    await pool.query(STORE_COUNT_DRAFTS_SQL);
 
     schemaEnsured = true;
     console.log('✅ Store Management independent schema verified and ready.');
   } catch (err) {
+    schemaError = err;
     console.warn('⚠️ Store Management schema verification note:', err.message);
   }
 }
 
 module.exports = {
   ensureStoreManagementSchema,
+  migrateStore,
+  describeMasterLists,
   STORE_UPDATE_2026_12_SQL,
   STORE_STOCK_ENGINE_SQL,
   STORE_DEVELOPER_SQL,
+  STORE_UNIT_CONVERSION_SQL,
+  STORE_PURCHASE_FILES_SQL,
+  STORE_COUNT_DRAFTS_SQL,
   DEFAULT_STORES_SQL,
   DEFAULTS_CLEARED_KEY
 };

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import { 
   History, 
@@ -26,7 +27,9 @@ import { getSaudiTodayDate } from '../../utils/timezone';
 import { useStore } from '../../contexts/StoreContext';
 import { formatBranchLabel, SHIFT_OPTIONS } from './storeUtils';
 import ItemStockList from './ItemStockList';
+import PeriodStock from './PeriodStock';
 import MonthlyStock from './MonthlyStock';
+import StockTransactions from './StockTransactions';
 import EntryItemsTable from './EntryItemsTable';
 import useStockSync from './useStockSync';
 
@@ -39,7 +42,7 @@ export default function StockHistory({
   const branches = storeContext?.branches || ['Branch 1', 'Branch 2', 'Branch 3'];
   const setSelectedBranch = storeContext?.setSelectedBranch || (() => {});
 
-  // 'items' = per-item stock listing, 'sheets' = shift entry sheets (existing view)
+  // 'items' = every store item (default), 'transactions' = every stock movement, 'sheets' = shift entry sheets
   const [historyView, setHistoryView] = useState('items');
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -219,8 +222,8 @@ export default function StockHistory({
   }, [entries, searchQuery]);
 
   const viewToggle = (
-    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-      {[['items', 'Item Stock'], ['monthly', 'Monthly Stock'], ['sheets', 'Shift Entry Sheets']].map(([key, label]) => (
+    <div className="ih-views">
+      {[['items', 'Items'], ['period', 'Period Summary'], ['transactions', 'All Transactions'], ['monthly', 'Monthly Stock'], ['sheets', 'Shift Entry Sheets']].map(([key, label]) => (
         <button
           key={key}
           type="button"
@@ -243,6 +246,48 @@ export default function StockHistory({
   );
 
   const viewBranches = storeContext?.allowedBranches ? branches.filter(b => storeContext.allowedBranches.includes(b)) : branches;
+
+  if (historyView === 'transactions') {
+    return (
+      <div className="store-module-wrap">
+        <div className="store-card">
+          <div className="store-header-row">
+            <div className="store-header-left">
+              <div className="store-header-icon"><History size={20} /></div>
+              <div className="store-header-info">
+                <h2 className="store-header-title">All Transactions</h2>
+                <p className="store-header-desc">
+                  Every receiving, consumption, adjustment, edit and deletion, with the stock before and after.
+                </p>
+              </div>
+            </div>
+            <div className="store-header-actions">{viewToggle}</div>
+          </div>
+        </div>
+        <StockTransactions branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} />
+      </div>
+    );
+  }
+
+  if (historyView === 'period') {
+    return (
+      <div className="store-module-wrap">
+        <div className="store-card">
+          <div className="store-header-row">
+            <div className="store-header-left">
+              <div className="store-header-icon"><History size={20} /></div>
+              <div className="store-header-info">
+                <h2 className="store-header-title">Period Summary</h2>
+                <p className="store-header-desc">Every item of a branch by day, week, month or any dates.</p>
+              </div>
+            </div>
+            <div className="store-header-actions">{viewToggle}</div>
+          </div>
+        </div>
+        <PeriodStock branches={viewBranches} defaultBranch={selectedBranch !== 'All' ? selectedBranch : null} />
+      </div>
+    );
+  }
 
   if (historyView === 'monthly') {
     return (
@@ -274,9 +319,9 @@ export default function StockHistory({
             <div className="store-header-left">
               <div className="store-header-icon"><History size={20} /></div>
               <div className="store-header-info">
-                <h2 className="store-header-title">Stock History — Items</h2>
+                <h2 className="store-header-title">In Stock</h2>
                 <p className="store-header-desc">
-                  Purchased, consumed and remaining stock of every item. Open History for each movement with its running balance.
+                  Every store item with its cost price. Tap an item for its stock and complete history.
                 </p>
               </div>
             </div>
@@ -435,7 +480,7 @@ export default function StockHistory({
       {/* History Table */}
       <div className="store-table-card">
         <div style={{ overflowX: 'auto' }}>
-          <table className="store-table">
+          <CardTable className="store-table">
             <thead>
               <tr>
                 <th style={{ width: 110 }}>Entry #</th>
@@ -536,7 +581,7 @@ export default function StockHistory({
                 ))
               )}
             </tbody>
-          </table>
+          </CardTable>
         </div>
       </div>
 

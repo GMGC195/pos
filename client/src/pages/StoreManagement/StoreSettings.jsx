@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import axios from '../../api';
+import CardTable from './CardTable';
 import toast from 'react-hot-toast';
 import {
   Settings,
@@ -347,7 +348,7 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
           </div>
 
           <div className="store-table-card">
-            <table className="store-table">
+            <CardTable className="store-table">
               <thead>
                 <tr>
                   <th style={{ width: 60 }}>Order</th>
@@ -387,7 +388,7 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </CardTable>
           </div>
         </div>
       )}
@@ -412,7 +413,7 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
           </div>
 
           <div className="store-table-card">
-            <table className="store-table">
+            <CardTable className="store-table">
               <thead>
                 <tr>
                   <th>Unit Name</th>
@@ -467,7 +468,7 @@ export default function StoreSettings({ user, realIsAdmin = false }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </CardTable>
           </div>
         </div>
       )}

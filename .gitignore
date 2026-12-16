@@ -52,3 +52,6 @@ test_temp.js
 .settings/
 *.sublime-project
 *.sublime-workspace
+
+# Invoice files of store purchases
+server/uploads/store-invoices/
