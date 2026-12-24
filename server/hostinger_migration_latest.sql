@@ -229,6 +229,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS shift VARCHAR(50);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS branch VARCHAR(100);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id INTEGER REFERENCES employees(id) ON DELETE SET NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN DEFAULT TRUE;
+-- "Allow User to Add Items": NULL = role default (Admin / Developer yes)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS can_add_items BOOLEAN;
 CREATE INDEX IF NOT EXISTS idx_users_employee_id ON users(employee_id);
 
 -- 12. CENTRAL ACTIVITY LOGS TABLE

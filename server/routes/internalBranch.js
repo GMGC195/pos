@@ -186,6 +186,22 @@ async function logTransferActivity(client, { transferId, action, fromBranch, toB
   }
 }
 
+// Receipt history per item. received_qty on an item is the running total, so each receive also
+// writes { item_id, before, after } for every item whose total changed into the activity log
+// (metadata.receipts). That keeps who received how much, and when, after the next receive.
+async function snapshotReceived(db, transferId) {
+  const r = await db.query('SELECT id, dish_name, uom, received_qty FROM internal_branch_transfer_items WHERE transfer_id = $1', [transferId]);
+  return new Map(r.rows.map(row => [Number(row.id), { dish_name: row.dish_name, uom: row.uom, qty: Number(row.received_qty || 0) }]));
+}
+function receiptChanges(before, after) {
+  const out = [];
+  for (const [id, now] of after) {
+    const was = before.get(id)?.qty || 0;
+    if (Math.abs(now.qty - was) > 0.0001) out.push({ item_id: id, dish_name: now.dish_name, uom: now.uom, before: was, after: now.qty, qty: Math.round((now.qty - was) * 1000) / 1000 });
+  }
+  return out;
+}
+
 // System notification helper
 async function createBranchNotification(client, { targetBranch, message, type = 'INTERNAL_TRANSFER' }) {
   try {
@@ -772,33 +788,33 @@ router.put('/transfers/:id/admin-status', authenticateToken, async (req, res) =>
 
     await client.query(`
       UPDATE internal_branch_transfer_items
-      SET item_status = $1,
-          accepted_qty = CASE WHEN $2 = 'Pending' THEN NULL WHEN $2 IN ('Accepted', 'Ready to Process') THEN COALESCE(accepted_qty, requested_qty) ELSE accepted_qty END,
-          confirmed_qty = CASE WHEN $2 = 'Pending' THEN NULL WHEN $2 IN ('Accepted', 'Ready to Process') THEN COALESCE(confirmed_qty, accepted_qty, requested_qty) ELSE confirmed_qty END,
-          rejected_qty = CASE WHEN $2 = 'Pending' THEN 0 ELSE rejected_qty END,
-              sent_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE sent_qty END,
-              dispatched_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE dispatched_qty END,
-              pending_dispatch_qty = CASE WHEN $3 THEN NULL WHEN $2 IN ('Dispatched', 'Received', 'Completed') THEN 0 ELSE pending_dispatch_qty END,
-              received_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN 0 WHEN $2 IN ('Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE received_qty END,
-              pending_receive_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) WHEN $2 IN ('Received', 'Completed') THEN 0 ELSE pending_receive_qty END,
-          variance_qty = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' OR $2 IN ('Received', 'Completed') THEN 0 ELSE variance_qty END,
+      SET item_status = $1::text,
+          accepted_qty = CASE WHEN $2::text = 'Pending' THEN NULL WHEN $2::text IN ('Accepted', 'Ready to Process') THEN COALESCE(accepted_qty, requested_qty) ELSE accepted_qty END,
+          confirmed_qty = CASE WHEN $2::text = 'Pending' THEN NULL WHEN $2::text IN ('Accepted', 'Ready to Process') THEN COALESCE(confirmed_qty, accepted_qty, requested_qty) ELSE confirmed_qty END,
+          rejected_qty = CASE WHEN $2::text = 'Pending' THEN 0 ELSE rejected_qty END,
+              sent_qty = CASE WHEN $3 THEN NULL WHEN $2::text IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE sent_qty END,
+              dispatched_qty = CASE WHEN $3 THEN NULL WHEN $2::text IN ('Dispatched', 'Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE dispatched_qty END,
+              pending_dispatch_qty = CASE WHEN $3 THEN NULL WHEN $2::text IN ('Dispatched', 'Received', 'Completed') THEN 0 ELSE pending_dispatch_qty END,
+              received_qty = CASE WHEN $3 THEN NULL WHEN $2::text = 'Dispatched' THEN 0 WHEN $2::text IN ('Received', 'Completed') THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) ELSE received_qty END,
+              pending_receive_qty = CASE WHEN $3 THEN NULL WHEN $2::text = 'Dispatched' THEN COALESCE(dispatched_qty, sent_qty, confirmed_qty, accepted_qty, requested_qty) WHEN $2::text IN ('Received', 'Completed') THEN 0 ELSE pending_receive_qty END,
+          variance_qty = CASE WHEN $3 THEN NULL WHEN $2::text = 'Dispatched' OR $2::text IN ('Received', 'Completed') THEN 0 ELSE variance_qty END,
               rejected_receive_qty = CASE WHEN $3 THEN NULL ELSE rejected_receive_qty END,
-              dispatched_by_name = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
-              dispatched_at = CASE WHEN $3 THEN NULL WHEN $2 = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
-              received_by_name = CASE WHEN $3 OR $2 = 'Dispatched' THEN NULL WHEN $2 IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
-              received_at = CASE WHEN $3 OR $2 = 'Dispatched' THEN NULL WHEN $2 IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END
+              dispatched_by_name = CASE WHEN $3 THEN NULL WHEN $2::text = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
+              dispatched_at = CASE WHEN $3 THEN NULL WHEN $2::text = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
+              received_by_name = CASE WHEN $3 OR $2::text = 'Dispatched' THEN NULL WHEN $2::text IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
+              received_at = CASE WHEN $3 OR $2::text = 'Dispatched' THEN NULL WHEN $2::text IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END
       WHERE transfer_id = $4
             `, [itemStatus, status, beforeDispatch, transfer.id, editorName]);
 
     const updatedRes = await client.query(`
       UPDATE internal_branch_transfers
-      SET status = $1,
-          dispatched_at = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
-          received_at = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END,
-              dispatched_by_user_id = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_by_user_id, $4) ELSE dispatched_by_user_id END,
-              dispatched_by_name = CASE WHEN $2 THEN NULL WHEN $1 = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
-              received_by_user_id = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_by_user_id, $4) ELSE received_by_user_id END,
-              received_by_name = CASE WHEN $2 OR $1 = 'Dispatched' THEN NULL WHEN $1 IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
+      SET status = $1::text,
+          dispatched_at = CASE WHEN $2 THEN NULL WHEN $1::text = 'Dispatched' THEN COALESCE(dispatched_at, CURRENT_TIMESTAMP) ELSE dispatched_at END,
+          received_at = CASE WHEN $2 OR $1::text = 'Dispatched' THEN NULL WHEN $1::text IN ('Received', 'Completed') THEN COALESCE(received_at, CURRENT_TIMESTAMP) ELSE received_at END,
+              dispatched_by_user_id = CASE WHEN $2 THEN NULL WHEN $1::text = 'Dispatched' THEN COALESCE(dispatched_by_user_id, $4) ELSE dispatched_by_user_id END,
+              dispatched_by_name = CASE WHEN $2 THEN NULL WHEN $1::text = 'Dispatched' THEN COALESCE(dispatched_by_name, $5) ELSE dispatched_by_name END,
+              received_by_user_id = CASE WHEN $2 OR $1::text = 'Dispatched' THEN NULL WHEN $1::text IN ('Received', 'Completed') THEN COALESCE(received_by_user_id, $4) ELSE received_by_user_id END,
+              received_by_name = CASE WHEN $2 OR $1::text = 'Dispatched' THEN NULL WHEN $1::text IN ('Received', 'Completed') THEN COALESCE(received_by_name, $5) ELSE received_by_name END,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = $3 RETURNING *
             `, [status, beforeDispatch, transfer.id, req.user.id || null, editorName]);
@@ -1504,6 +1520,62 @@ router.get('/transfers/:id', authenticateToken, async (req, res) => {
 });
 
 // GET /api/internal-branch/transfers/:id/activity-logs - Get activity logs for a transfer
+// GET /api/internal-branch/transfers/:id/receipt-history
+// Per item: each time it was received (quantity this time, running total, who, role, when).
+// From the activity log: metadata.receipts (exact); older receives are rebuilt from the totals
+// those log lines carry; a total the log cannot explain is shown as one earlier receipt.
+router.get('/transfers/:id/receipt-history', authenticateToken, async (req, res) => {
+  try {
+    const t = (await pool.query('SELECT id, from_branch, to_branch, received_by_name, received_at FROM internal_branch_transfers WHERE id = $1', [req.params.id])).rows[0];
+    if (!t) return res.status(404).json({ error: 'Transfer not found' });
+    const branch = String(req.user.branch || '').toLowerCase();
+    if (!isSuperUser(req.user) && branch && branch !== 'all' && ![t.from_branch, t.to_branch].some(b => String(b || '').toLowerCase() === branch)) {
+      return res.status(403).json({ error: 'Not allowed for your branch' });
+    }
+    const items = (await pool.query(`SELECT id, dish_name, uom, received_qty, received_by_name, received_at FROM internal_branch_transfer_items WHERE transfer_id = $1`, [t.id])).rows;
+    const logs = (await pool.query(`
+      SELECT action, performed_by_name, COALESCE(user_role, 'Staff') AS user_role, metadata, created_at
+      FROM internal_branch_activity_logs
+      WHERE transfer_id = $1 AND action IN ('PARCEL_RECEIVED', 'ITEM_RECEIVED')
+      ORDER BY created_at ASC, id ASC`, [t.id])).rows;
+    const byName = new Map(items.map(i => [String(i.dish_name || '').trim().toLowerCase(), i]));
+    const totals = new Map(); // item id -> [{ after, by, role, at, exact, before }]
+    const push = (id, e) => { if (!totals.has(id)) totals.set(id, []); totals.get(id).push(e); };
+    for (const l of logs) {
+      const m = l.metadata || {};
+      const base = { by: l.performed_by_name, role: l.user_role, at: l.created_at };
+      if (Array.isArray(m.receipts)) {
+        m.receipts.forEach(rc => push(Number(rc.item_id), { ...base, after: Number(rc.after), before: Number(rc.before), exact: true }));
+      } else if (l.action === 'ITEM_RECEIVED' && m.itemId) {
+        push(Number(m.itemId), { ...base, after: Number(m.received_qty || 0) });
+      } else if (Array.isArray(m.discrepancies)) {
+        m.discrepancies.forEach(d => { const it = byName.get(String(d.dish_name || '').trim().toLowerCase()); if (it) push(Number(it.id), { ...base, after: Number(d.received_qty || 0) }); });
+      }
+    }
+    const result = {};
+    for (const it of items) {
+      const events = totals.get(Number(it.id)) || [];
+      const out = []; let last = 0;
+      for (const e of events) {
+        const before = e.exact ? e.before : last;
+        const qty = Math.round((e.after - before) * 1000) / 1000;
+        if (Math.abs(qty) > 0.0001) out.push({ qty, total: e.after, by: e.by, role: e.role, at: e.at });
+        last = e.after;
+      }
+      const current = Number(it.received_qty || 0);
+      if (current - last > 0.0001) {
+        // received before these log lines existed (or not logged per item)
+        out.unshift({ qty: Math.round((current - last) * 1000) / 1000, total: current - last, by: it.received_by_name || t.received_by_name || null, role: null, at: it.received_at || t.received_at || null, approximate: true });
+      }
+      result[it.id] = { dish_name: it.dish_name, uom: it.uom, received_total: current, receipts: out };
+    }
+    res.json(result);
+  } catch (err) {
+    console.error('Error reading receipt history:', err);
+    res.status(500).json({ error: 'Failed to read receipt history' });
+  }
+});
+
 router.get('/transfers/:id/activity-logs', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -7922,6 +7994,7 @@ router.put('/transfers/:id/receive', authenticateToken, async (req, res) => {
     }
 
     const receiverName = req.user.name || req.user.username || 'Staff Receiver';
+    const receivedBefore = await snapshotReceived(client, transfer.id);
     let hasDiscrepancy = false;
     let anyReceived = false;
     let anyPending = false;
@@ -8118,7 +8191,7 @@ router.put('/transfers/:id/receive', authenticateToken, async (req, res) => {
       newValue: finalTransferStatus,
       reason: discrepancy_reason || null,
       details: `Received by ${receiverName}. Status: ${finalTransferStatus}. ${discrepancySummary}`,
-      metadata: { status: finalTransferStatus, discrepancies: itemDiscrepancies, reason: discrepancy_reason }
+      metadata: { status: finalTransferStatus, discrepancies: itemDiscrepancies, reason: discrepancy_reason, receipts: receiptChanges(receivedBefore, await snapshotReceived(client, transfer.id)) }
     });
 
     await createBranchNotification(client, {
@@ -8491,6 +8564,7 @@ router.put('/transfers/:id/items/:itemId/receive', authenticateToken, async (req
     }
 
     const receiverName = req.user.name || req.user.username || 'Staff Receiver';
+    const receivedBefore = await snapshotReceived(client, transfer.id);
     let itemStatus = 'Received';
     let finalRecQty = baseDispatched;
     let hasVariance = false;
@@ -8597,7 +8671,7 @@ router.put('/transfers/:id/items/:itemId/receive', authenticateToken, async (req
       newValue: newTransferStatus,
       reason: discrepancy_reason || null,
       details: `Item "${currentItem.dish_name}" received (${finalRecQty} ${currentItem.uom}) by ${receiverName}. Overall Transfer Status: ${newTransferStatus}.`,
-      metadata: { itemId: currentItem.id, dish_name: currentItem.dish_name, received_qty: finalRecQty, status: newTransferStatus }
+      metadata: { itemId: currentItem.id, dish_name: currentItem.dish_name, received_qty: finalRecQty, status: newTransferStatus, receipts: receiptChanges(receivedBefore, await snapshotReceived(client, transfer.id)) }
     });
 
     await client.query('COMMIT');

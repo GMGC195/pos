@@ -1848,3 +1848,29 @@
   .scan-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .imp-row .store-btn, .imp-sources .store-btn { min-height: 42px; }
 }
+
+/* Store Items: selection for bulk delete, and the row that has the focus after a delete */
+.items-select-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  padding: 8px 12px; margin: 10px 0 8px; border-radius: 10px;
+  background: var(--surface-2, #f3f4f6); border: 1px solid var(--border, #e5e7eb); font-size: 13px;
+}
+.items-select-bar.has-selection { background: rgba(239, 68, 68, 0.06); border-color: rgba(239, 68, 68, 0.3); }
+.items-select-all { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; }
+.items-select-all input, .store-table input[type="checkbox"], .items-card-check { width: 16px; height: 16px; cursor: pointer; accent-color: var(--primary, #F4B400); }
+.items-select-count { margin-right: auto; }
+.items-select-delete { background: var(--red, #ef4444); color: #fff; font-weight: 700; }
+.items-select-clear { height: 30px; }
+.items-row-selected, .items-row-selected td { background: rgba(244, 180, 0, 0.08); }
+.items-row-focus { outline: 2px solid var(--primary, #F4B400); outline-offset: -2px; }
+.store-table tr:focus { outline: 2px solid var(--primary, #F4B400); outline-offset: -2px; }
+.items-card-check { margin-top: 2px; flex: 0 0 auto; }
+.items-bulk-result { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 50vh; overflow-y: auto; }
+.items-bulk-result li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border, #e5e7eb); font-size: 12px; }
+.items-bulk-result li small { grid-column: 1 / -1; color: var(--text-secondary, #6b7280); }
+.items-bulk-tag { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: #fef3c7; color: #92400e; align-self: start; }
+.items-bulk-result li.is-failed .items-bulk-tag, .items-bulk-result li.is-not_found .items-bulk-tag { background: #fee2e2; color: #991b1b; }
+@media (max-width: 600px) {
+  .items-select-bar { position: sticky; top: 0; z-index: 5; }
+  .items-select-count { flex-basis: 100%; order: 3; margin-right: 0; }
+}

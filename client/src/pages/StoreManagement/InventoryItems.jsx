@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import axios from '../../api';
 import toast from 'react-hot-toast';
 import {
@@ -21,7 +22,10 @@ import { purchaseUnitOf } from './ItemUnitFields';
 import useItemLists from './useItemLists';
 import RowMenu from './RowMenu';
 import Pager from './Pager';
-import usePagedList, { useDebounced } from './usePagedList';
+import { useDebounced } from './usePagedList';
+
+const PAGE_SIZE = 20;
+const ITEMS_KEY = 'storeItems';
 import { branchesOf, categoryEmoji, formatBranchLabel } from './storeUtils';
 
 // Optional numbers: empty (null) stays empty, it is never shown or saved as 0
@@ -53,12 +57,21 @@ export default function InventoryItems({ user }) {
 
   // Delete modal state
   const [deletingItem, setDeletingItem] = useState(null);
-  const [isDeleting, setIsDeleting] = useState(false);
 
   const isAdminOrDev = useMemo(() => {
     const role = (user?.role || '').toLowerCase();
     return ['admin', 'developer'].includes(role);
   }, [user]);
+
+  // "Allow User to Add Items" is read from the server (the account's setting); the server checks
+  // it again on every save, so a hidden button is never the only protection.
+  const { data: perms } = useQuery({
+    queryKey: [ITEMS_KEY, 'permissions', user?.id],
+    queryFn: () => axios.get('/api/store/items/permissions').then(r => r.data),
+    staleTime: 60 * 1000
+  });
+  const canAddItems = perms ? !!perms.can_add_items : isAdminOrDev;
+  const canDeleteItems = isAdminOrDev;
 
   // Store items in pages of 20: search and filters run on the server
   const settledSearch = useDebounced(search.trim());
@@ -66,8 +79,123 @@ export default function InventoryItems({ user }) {
     category_id: selectedCategory, vendor_id: selectedVendor, status: statusFilter,
     ...(settledSearch ? { search: settledSearch } : {})
   };
-  const { list, loading, setPage, reload: fetchItems } = usePagedList('/api/store/items', filters);
+  // One page of 20 through React Query: a delete updates this cached page in place (no reload,
+  // the scroll position stays), and a change of filters goes back to page 1.
+  const queryClient = useQueryClient();
+  const filtersKey = JSON.stringify(filters);
+  const [pageAt, setPageAt] = useState({ key: filtersKey, page: 1 });
+  const page = pageAt.key === filtersKey ? pageAt.page : 1;
+  const listKey = [ITEMS_KEY, 'list', filters, page];
+  const { data: list, isFetching: loading, error: listError } = useQuery({
+    queryKey: listKey,
+    queryFn: () => axios.get('/api/store/items', { params: { ...filters, page, limit: PAGE_SIZE } }).then(r => r.data),
+    placeholderData: keepPreviousData,
+    staleTime: 0
+  });
+  useEffect(() => {
+    if (listError) toast.error(listError.response?.data?.error || 'Failed to load the list');
+  }, [listError]);
+  const setPage = (next) => setPageAt({ key: filtersKey, page: next });
+  const fetchItems = () => queryClient.invalidateQueries({ queryKey: [ITEMS_KEY, 'list'] });
   const items = list?.rows || [];
+
+  // Selection for bulk delete (ids, kept while the filters stay the same)
+  const [selection, setSelection] = useState({ key: filtersKey, ids: new Set() });
+  const selectedIds = selection.key === filtersKey ? selection.ids : new Set();
+  const setSelectedIds = (fn) => setSelection(prev => ({ key: filtersKey, ids: fn(prev.key === filtersKey ? prev.ids : new Set()) }));
+  const toggleSelected = (id) => setSelectedIds(ids => { const n = new Set(ids); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const pageIds = items.map(i => i.id);
+  const allOnPageSelected = pageIds.length > 0 && pageIds.every(id => selectedIds.has(id));
+  const toggleAllOnPage = () => setSelectedIds(ids => {
+    const n = new Set(ids);
+    if (allOnPageSelected) pageIds.forEach(id => n.delete(id)); else pageIds.forEach(id => n.add(id));
+    return n;
+  });
+  const [bulkConfirm, setBulkConfirm] = useState(false);
+  const [bulkResult, setBulkResult] = useState(null);
+
+  // The row that gets the focus after a delete (the next one, or the one before the last)
+  const [focusId, setFocusId] = useState(null);
+  const rowRefs = useRef(new Map());
+  useEffect(() => {
+    if (focusId == null) return;
+    // The table row on wide screens, the card on phones (whichever is shown)
+    const el = [rowRefs.current.get(focusId), rowRefs.current.get(`card-${focusId}`)].find(e => e && e.offsetParent !== null);
+    if (el) {
+      el.focus({ preventScroll: true });
+      const box = el.getBoundingClientRect();
+      if (box.top < 0 || box.bottom > window.innerHeight) el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [focusId, list]);
+
+  // Take items out of every cached page (counts too) without fetching the list again
+  const dropFromCache = (removed) => {
+    const gone = new Map(removed.map(r => [r.id, r]));
+    queryClient.setQueriesData({ queryKey: [ITEMS_KEY, 'list'] }, (old) => {
+      if (!old?.rows) return old;
+      const leaving = old.rows.filter(r => gone.has(r.id));
+      if (leaving.length === 0) return old;
+      const category_counts = { ...(old.category_counts || {}) };
+      leaving.forEach(r => { if (r.category_id != null && category_counts[r.category_id]) category_counts[r.category_id] -= 1; });
+      return {
+        ...old,
+        rows: old.rows.filter(r => !gone.has(r.id)),
+        total: Math.max(0, (old.total || 0) - leaving.length),
+        all_count: old.all_count != null ? Math.max(0, old.all_count - leaving.length) : old.all_count,
+        category_counts
+      };
+    });
+  };
+  const neighbourOf = (id, without) => {
+    const idx = items.findIndex(i => i.id === id);
+    const rest = items.filter(i => !without.has(i.id));
+    if (rest.length === 0) return null;
+    const after = items.slice(idx + 1).find(i => !without.has(i.id));
+    return (after || rest[rest.length - 1]).id;
+  };
+
+  const deleteMutation = useMutation({
+    mutationFn: (item) => axios.delete(`/api/store/items/${item.id}`).then(r => r.data),
+    onMutate: async (item) => {
+      await queryClient.cancelQueries({ queryKey: [ITEMS_KEY, 'list'] });
+      const snapshot = queryClient.getQueriesData({ queryKey: [ITEMS_KEY, 'list'] });
+      setFocusId(neighbourOf(item.id, new Set([item.id])));
+      dropFromCache([item]);
+      setSelectedIds(ids => { const n = new Set(ids); n.delete(item.id); return n; });
+      setDeletingItem(null);
+      return { snapshot };
+    },
+    onError: (err, item, ctx) => {
+      ctx?.snapshot?.forEach(([key, data]) => queryClient.setQueryData(key, data));
+      setFocusId(item.id);
+      toast.error(err.response?.data?.error || 'Failed to delete item');
+    },
+    onSuccess: (data) => {
+      if (data?.result === 'archived') toast.success(`Archived instead of deleted: ${data.reason || 'it has history.'}`, { duration: 6000 });
+      else toast.success(data?.message || 'Item removed');
+    },
+    // Refill the page in the background (the 21st item moves up; counts from the server)
+    onSettled: () => queryClient.invalidateQueries({ queryKey: [ITEMS_KEY, 'list'] })
+  });
+  const isDeleting = deleteMutation.isPending;
+
+  const bulkMutation = useMutation({
+    mutationFn: (ids) => axios.post('/api/store/items/bulk-delete', { ids }).then(r => r.data),
+    onSuccess: (data, ids) => {
+      const removed = data.results.filter(r => r.result === 'deleted' || r.result === 'archived' || r.result === 'not_found');
+      const removedIds = new Set(removed.map(r => r.id));
+      const firstId = ids.find(id => items.some(i => i.id === id));
+      if (firstId != null) setFocusId(neighbourOf(firstId, removedIds));
+      dropFromCache(removed);
+      setSelectedIds(sel => { const n = new Set(sel); removedIds.forEach(id => n.delete(id)); return n; });
+      setBulkConfirm(false);
+      const problems = data.results.filter(r => r.result !== 'deleted');
+      if (problems.length > 0) setBulkResult(data);
+      else toast.success(`${data.deleted} item${data.deleted === 1 ? '' : 's'} deleted`);
+    },
+    onError: (err) => toast.error(err.response?.data?.error || 'Failed to delete the selected items'),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: [ITEMS_KEY, 'list'] })
+  });
   const listTopRef = useRef(null);
   const openPage = (page) => {
     setPage(page);
@@ -79,21 +207,10 @@ export default function InventoryItems({ user }) {
     fetchItems();
   };
 
-  // Delete / Archive item
-  const confirmDelete = async () => {
-    if (!deletingItem) return;
-    setIsDeleting(true);
-    try {
-      const res = await axios.delete(`/api/store/items/${deletingItem.id}`);
-      toast.success(res.data.message || 'Item removed');
-      setDeletingItem(null);
-      fetchItems();
-    } catch (err) {
-      console.error('Error deleting item:', err);
-      toast.error(err.response?.data?.error || 'Failed to delete item');
-    } finally {
-      setIsDeleting(false);
-    }
+  // Delete / Archive item (once: the button is off while it runs)
+  const confirmDelete = () => {
+    if (!deletingItem || isDeleting) return;
+    deleteMutation.mutate(deletingItem);
   };
 
   // Export to Excel: every item of the current filters, not only this page
@@ -193,7 +310,7 @@ export default function InventoryItems({ user }) {
               <span>Export</span>
             </button>
 
-            {isAdminOrDev && <button
+            {canAddItems && <button
               onClick={() => setShowImportModal(true)}
               className="store-btn store-btn-outline"
               title="Import from Excel, CSV, pictures or PDF"
@@ -203,7 +320,7 @@ export default function InventoryItems({ user }) {
               <span>Import</span>
             </button>}
 
-            {isAdminOrDev && <button
+            {canAddItems && <button
               onClick={() => setForm({ key: 'new', item: null })}
               disabled={!lists.ready}
               className="store-btn store-btn-primary"
@@ -300,12 +417,42 @@ export default function InventoryItems({ user }) {
         </div>
       </div>
 
+      {/* Bulk selection bar */}
+      {canDeleteItems && items.length > 0 && (
+        <div className={`items-select-bar${selectedIds.size > 0 ? ' has-selection' : ''}`}>
+          <label className="items-select-all">
+            <input type="checkbox" checked={allOnPageSelected} onChange={toggleAllOnPage} aria-label="Select all items on this page" />
+            <span>Select All</span>
+          </label>
+          {selectedIds.size > 0 && (
+            <>
+              <strong className="items-select-count">Selected: {selectedIds.size} Item{selectedIds.size === 1 ? '' : 's'}</strong>
+              <button type="button" className="store-btn store-btn-secondary items-select-clear" onClick={() => setSelectedIds(() => new Set())}>Clear</button>
+              <button
+                type="button"
+                className="store-btn items-select-delete"
+                onClick={() => setBulkConfirm(true)}
+                disabled={bulkMutation.isPending}
+              >
+                <Trash2 size={14} />
+                <span>Delete Selected</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Items Table */}
       <div ref={listTopRef} className={`store-table-card isl-table-wrap${loading ? ' is-loading' : ''}`}>
         <div style={{ overflowX: 'auto' }}>
           <table className="store-table">
             <thead>
               <tr>
+                {canDeleteItems && (
+                  <th style={{ width: 36 }}>
+                    <input type="checkbox" checked={allOnPageSelected} onChange={toggleAllOnPage} disabled={items.length === 0} aria-label="Select all items on this page" />
+                  </th>
+                )}
                 <th style={{ width: 100 }}>Store Code</th>
                 <th>Name</th>
                 <th>Category</th>
@@ -319,21 +466,31 @@ export default function InventoryItems({ user }) {
             <tbody>
               {!list ? (
                 <tr>
-                  <td colSpan="8" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
+                  <td colSpan="9" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
                     <RefreshCw size={24} className="spin" style={{ margin: '0 auto 8px', color: 'var(--primary, #F4B400)' }} />
                     <div>Loading store items catalog...</div>
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan="8" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
+                  <td colSpan="9" style={{ padding: '36px 16px', textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
                     <Package size={36} style={{ margin: '0 auto 8px', opacity: 0.4 }} />
                     <div>No items found matching the current search & filters.</div>
                   </td>
                 </tr>
               ) : (
                 items.map(item => (
-                  <tr key={item.id}>
+                  <tr
+                    key={item.id}
+                    ref={el => { if (el) rowRefs.current.set(item.id, el); else rowRefs.current.delete(item.id); }}
+                    tabIndex={-1}
+                    className={`${focusId === item.id ? 'items-row-focus' : ''}${selectedIds.has(item.id) ? ' items-row-selected' : ''}`}
+                  >
+                    {canDeleteItems && (
+                      <td>
+                        <input type="checkbox" checked={selectedIds.has(item.id)} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} />
+                      </td>
+                    )}
                     {/* Item Code */}
                     <td style={{ fontFamily: 'monospace', fontWeight: 700, color: 'var(--primary-dark, #d97706)' }}>
                       {item.item_code}
@@ -426,9 +583,17 @@ export default function InventoryItems({ user }) {
         {!list && <div className="monthly-empty">Loading store items…</div>}
         {list && items.length === 0 && <div className="monthly-empty">No items match.</div>}
         {items.map(item => (
-          <div key={item.id} className="monthly-card">
+          <div
+            key={item.id}
+            ref={el => { if (el) rowRefs.current.set(`card-${item.id}`, el); else rowRefs.current.delete(`card-${item.id}`); }}
+            tabIndex={-1}
+            className={`monthly-card${focusId === item.id ? ' items-row-focus' : ''}${selectedIds.has(item.id) ? ' items-row-selected' : ''}`}
+          >
             <div className="monthly-card-head">
-              <div style={{ minWidth: 0 }}>
+              {canDeleteItems && (
+                <input type="checkbox" className="items-card-check" checked={selectedIds.has(item.id)} onChange={() => toggleSelected(item.id)} aria-label={`Select ${item.name}`} />
+              )}
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <strong>{item.name}</strong>{inactiveTag(item)}
                 <div className="pit-sub">{[item.item_code, item.category_name || 'Unassigned'].join(' • ')}</div>
               </div>
@@ -445,6 +610,73 @@ export default function InventoryItems({ user }) {
       </div>
 
       <Pager list={list} loading={loading} noun="items" onPage={openPage} />
+
+      {/* CONFIRM BULK DELETE */}
+      {bulkConfirm && (
+        <div className="store-modal-overlay" onClick={() => !bulkMutation.isPending && setBulkConfirm(false)}>
+          <div className="store-modal-dialog" onClick={e => e.stopPropagation()}>
+            <div className="store-modal-header">
+              <h3 className="store-modal-title" style={{ color: 'var(--red, #ef4444)' }}>
+                <AlertTriangle size={20} />
+                Delete {selectedIds.size} Item{selectedIds.size === 1 ? '' : 's'}
+              </h3>
+              <button onClick={() => setBulkConfirm(false)} className="store-modal-close" disabled={bulkMutation.isPending}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="store-modal-body">
+              <p style={{ fontSize: 13, margin: '0 0 12px 0', lineHeight: 1.5 }}>
+                Are you sure you want to remove the <strong>{selectedIds.size} selected item{selectedIds.size === 1 ? '' : 's'}</strong>?
+              </p>
+              <p style={{ fontSize: 12, color: 'var(--text-secondary, #6b7280)', background: 'var(--surface-2, #f3f4f6)', padding: 12, borderRadius: 8, border: '1px solid #d1d5db', margin: 0 }}>
+                <ShieldCheck size={14} style={{ display: 'inline', marginRight: 4, color: '#059669' }} />
+                Items with purchases, stock counts, stock movements or item requests are <strong>Archived</strong> instead of deleted, so no history is lost. You will see which ones and why.
+              </p>
+            </div>
+            <div className="store-modal-footer">
+              <button onClick={() => setBulkConfirm(false)} className="store-btn store-btn-secondary" disabled={bulkMutation.isPending}>Cancel</button>
+              <button
+                onClick={() => !bulkMutation.isPending && bulkMutation.mutate([...selectedIds])}
+                disabled={bulkMutation.isPending}
+                className="store-btn"
+                style={{ background: 'var(--red, #ef4444)', color: '#ffffff', fontWeight: 700 }}
+              >
+                {bulkMutation.isPending && <RefreshCw size={14} className="spin" />}
+                Delete {selectedIds.size} Item{selectedIds.size === 1 ? '' : 's'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BULK DELETE RESULT: what was not deleted, and why */}
+      {bulkResult && (
+        <div className="store-modal-overlay" onClick={() => setBulkResult(null)}>
+          <div className="store-modal-dialog" onClick={e => e.stopPropagation()}>
+            <div className="store-modal-header">
+              <h3 className="store-modal-title">Delete Selected: Result</h3>
+              <button onClick={() => setBulkResult(null)} className="store-modal-close"><X size={18} /></button>
+            </div>
+            <div className="store-modal-body">
+              <p style={{ fontSize: 13, margin: '0 0 10px 0' }}>
+                <strong>{bulkResult.deleted}</strong> deleted, <strong>{bulkResult.archived}</strong> archived, <strong>{bulkResult.failed}</strong> not removed.
+              </p>
+              <ul className="items-bulk-result">
+                {bulkResult.results.filter(r => r.result !== 'deleted').map(r => (
+                  <li key={r.id} className={`is-${r.result}`}>
+                    <strong>{r.name ? `${r.item_code} ${r.name}` : `Item #${r.id}`}</strong>
+                    <span className="items-bulk-tag">{r.result === 'archived' ? 'Archived' : r.result === 'not_found' ? 'Not found' : 'Not deleted'}</span>
+                    <small>{r.reason}</small>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="store-modal-footer">
+              <button onClick={() => setBulkResult(null)} className="store-btn store-btn-primary">OK</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {form && <ItemFormModal key={form.key} item={form.item} lists={lists} onClose={() => setForm(null)} onSaved={handleSaved} />}
 

@@ -16,6 +16,10 @@ const transporter = nodemailer.createTransport({
 
 const { authenticateToken, isAdmin } = require('../middleware/auth');
 const { recordActivityLog } = require('./activityLogs');
+const { USERS_ADD_ITEMS_SQL } = require('./store/itemPermission');
+
+// "Allow User to Add Items" from the form: true / false, or null = the role's default
+const addItemsValue = (v) => (v === true || v === 'true' ? true : v === false || v === 'false' ? false : null);
 
 const VALID_STORE_BRANCHES = ['Branch 1', 'Branch 2', 'Branch 3'];
 
@@ -123,9 +127,10 @@ router.get('/users', authenticateToken, isAdmin, async (req, res) => {
   try {
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id INTEGER').catch(() => {});
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS assigned_branches JSONB DEFAULT '[]'::jsonb").catch(() => {});
+    await pool.query(USERS_ADD_ITEMS_SQL).catch(() => {});
     const result = await pool.query(`
       SELECT 
-        u.id, u.username, u.email, u.role, u.shift, u.branch, u.assigned_branches, u.created_at, u.employee_id,
+        u.id, u.username, u.email, u.role, u.shift, u.branch, u.assigned_branches, u.created_at, u.employee_id, u.can_add_items,
         e.name AS employee_name, e.employee_id AS employee_code, e.role AS employee_role, e.branch AS employee_branch, e.department AS employee_department
       FROM users u
       LEFT JOIN employees e ON u.employee_id = e.id
@@ -160,11 +165,12 @@ router.get('/employee-options', authenticateToken, isAdmin, async (req, res) => 
 // POST /api/auth/users (Admin only)
 // -------------------------------------------------------------
 router.post('/users', authenticateToken, isAdmin, async (req, res) => {
-  const { username, email, password, role, shift, branch, assigned_branches, employee_id } = req.body;
+  const { username, email, password, role, shift, branch, assigned_branches, employee_id, can_add_items } = req.body;
 
   try {
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id INTEGER').catch(() => {});
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS assigned_branches JSONB DEFAULT '[]'::jsonb").catch(() => {});
+    await pool.query(USERS_ADD_ITEMS_SQL).catch(() => {});
 
     // Check if user exists
     const check = await pool.query('SELECT * FROM users WHERE username = $1 OR email = $2', [username, email]);
@@ -193,8 +199,8 @@ router.post('/users', authenticateToken, isAdmin, async (req, res) => {
     if (role === 'Operator' && (!finalBranch || finalBranch.trim() === '')) finalBranch = 'Restaurant 1';
 
     const result = await pool.query(
-      'INSERT INTO users (username, email, password_hash, role, shift, branch, assigned_branches, employee_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, username, email, role, shift, branch, assigned_branches, employee_id',
-      [username, email, password_hash, role || 'Operator', shift || null, finalBranch || null, JSON.stringify(branchNorm.finalAssignedBranches), parsedEmpId]
+      'INSERT INTO users (username, email, password_hash, role, shift, branch, assigned_branches, employee_id, can_add_items) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, username, email, role, shift, branch, assigned_branches, employee_id, can_add_items',
+      [username, email, password_hash, role || 'Operator', shift || null, finalBranch || null, JSON.stringify(branchNorm.finalAssignedBranches), parsedEmpId, addItemsValue(can_add_items)]
     );
 
     await recordActivityLog(pool, {
@@ -203,7 +209,7 @@ router.post('/users', authenticateToken, isAdmin, async (req, res) => {
       entity_id: result.rows[0].id,
       entity_name: result.rows[0].username,
       description: `Created user '${result.rows[0].username}' with role '${result.rows[0].role}'`,
-      new_data: { role: result.rows[0].role, branch: result.rows[0].branch, assigned_branches: result.rows[0].assigned_branches },
+      new_data: { role: result.rows[0].role, branch: result.rows[0].branch, assigned_branches: result.rows[0].assigned_branches, can_add_items: result.rows[0].can_add_items },
       performed_by: req.user?.username || 'Admin',
       branch: result.rows[0].branch || 'All'
     });
@@ -221,13 +227,16 @@ router.post('/users', authenticateToken, isAdmin, async (req, res) => {
 router.put('/users/:id', authenticateToken, isAdmin, async (req, res) => {
   const { username, email, password, role, shift, branch, assigned_branches, employee_id } = req.body;
   const { id } = req.params;
+  // Left out of the request (an older page): keep the saved value
+  const keepAddItems = !Object.prototype.hasOwnProperty.call(req.body, 'can_add_items');
 
   try {
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id INTEGER').catch(() => {});
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS assigned_branches JSONB DEFAULT '[]'::jsonb").catch(() => {});
+    await pool.query(USERS_ADD_ITEMS_SQL).catch(() => {});
 
     // Protection: Cannot edit a Developer user
-    const role_check = await pool.query('SELECT role, branch, assigned_branches, username FROM users WHERE id = $1', [id]);
+    const role_check = await pool.query('SELECT role, branch, assigned_branches, username, can_add_items FROM users WHERE id = $1', [id]);
     if (role_check.rows[0]?.role?.toLowerCase() === 'developer' && req.user.role?.toLowerCase() !== 'developer') {
       return res.status(403).json({ error: 'Only Developers can modify Developer accounts' });
     }
@@ -251,18 +260,19 @@ router.put('/users/:id', authenticateToken, isAdmin, async (req, res) => {
     if (['Order Taker', 'Cashier'].includes(role) && (!finalBranch || finalBranch.trim() === '')) finalBranch = 'Branch 1';
     if (role === 'Operator' && (!finalBranch || finalBranch.trim() === '')) finalBranch = 'Restaurant 1';
 
-    let query = 'UPDATE users SET username = $1, email = $2, role = $3, shift = $4, branch = $5, assigned_branches = $6, employee_id = $7';
-    const params = [username, email, role, shift || null, finalBranch || null, JSON.stringify(branchNorm.finalAssignedBranches), parsedEmpId, id];
+    const addItems = keepAddItems ? (role_check.rows[0]?.can_add_items ?? null) : addItemsValue(req.body.can_add_items);
+    let query = 'UPDATE users SET username = $1, email = $2, role = $3, shift = $4, branch = $5, assigned_branches = $6, employee_id = $7, can_add_items = $9';
+    const params = [username, email, role, shift || null, finalBranch || null, JSON.stringify(branchNorm.finalAssignedBranches), parsedEmpId, id, addItems];
 
     if (password) {
       const password_hash = await bcrypt.hash(password, 10);
-      query += ', password_hash = $9 WHERE id = $8';
+      query += ', password_hash = $10 WHERE id = $8';
       params.push(password_hash);
     } else {
       query += ' WHERE id = $8';
     }
 
-    const result = await pool.query(query + ' RETURNING id, username, email, role, shift, branch, assigned_branches, employee_id', params);
+    const result = await pool.query(query + ' RETURNING id, username, email, role, shift, branch, assigned_branches, employee_id, can_add_items', params);
 
     await recordActivityLog(pool, {
       module: 'Store',
@@ -271,7 +281,7 @@ router.put('/users/:id', authenticateToken, isAdmin, async (req, res) => {
       entity_name: username,
       description: `Updated user '${username}' role/branch assignment`,
       old_data: role_check.rows[0] || null,
-      new_data: { role, branch: finalBranch, assigned_branches: branchNorm.finalAssignedBranches },
+      new_data: { role, branch: finalBranch, assigned_branches: branchNorm.finalAssignedBranches, can_add_items: addItems },
       performed_by: req.user?.username || 'Admin',
       branch: finalBranch || 'All'
     });

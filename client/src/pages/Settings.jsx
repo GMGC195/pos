@@ -672,7 +672,8 @@ export default function Settings() {
       shift: u.shift || '',
       branch: u.branch || '',
       assigned_branches: parsedAssigned,
-      employee_id: u.employee_id || ''
+      employee_id: u.employee_id || '',
+      can_add_items: u.can_add_items ?? null
     })
     setIsAddingUser(true)
     setShowShiftDropdown(false)
@@ -2009,6 +2010,35 @@ export default function Settings() {
                           )}
                         </div>
                       )}
+                      {(() => {
+                        // "Allow User to Add Items": empty = the role's default (Admin / Developer yes)
+                        const roleLower = (userForm.role || '').toLowerCase();
+                        const isDev = roleLower === 'developer';
+                        const roleDefault = isDev || roleLower === 'admin';
+                        const checked = isDev || (userForm.can_add_items ?? roleDefault);
+                        return (
+                          <div className="form-group">
+                            <label>Item Permissions</label>
+                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 500, cursor: isDev ? 'default' : 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={isDev}
+                                onChange={e => setUserForm({ ...userForm, can_add_items: e.target.checked })}
+                                style={{ width: 16, height: 16, marginTop: 2, flex: '0 0 auto' }}
+                              />
+                              <span>
+                                Allow User to Add Items
+                                <small style={{ display: 'block', color: 'var(--text-muted)', fontWeight: 400 }}>
+                                  {isDev ? 'Developers can always add items.'
+                                    : userForm.can_add_items == null ? `Role default: ${roleDefault ? 'allowed' : 'not allowed'} for ${userForm.role}.`
+                                      : 'New Store Item, Import and approving item requests.'}
+                                </small>
+                              </span>
+                            </label>
+                          </div>
+                        );
+                      })()}
                       <div className="form-group">
                         <label>{editingUser ? 'New Password (Optional)' : 'Password'}</label>
                         <div className="input-with-icon">

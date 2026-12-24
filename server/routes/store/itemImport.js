@@ -5,12 +5,14 @@ const express = require('express');
 const pool = require('../../db');
 const { requireStoreRoles, normalizeBranch, CANONICAL_BRANCHES } = require('../../middleware/storeAuth');
 const { recordActivityLog } = require('../activityLogs');
+const { requireAddItems } = require('./itemPermission');
 const { CATEGORIES, sameMeaningUnit } = require('./masterLists');
 const { num, r3, r4, sameUnit, fixedFactor } = require('./stockMath');
 const { MAX_NAME, MAX_CODE, checkItemUnits, unitList, nameKey, codeKey, lastNumber, lockItemCreation, createItems } = require('./itemRecords');
 
 const router = express.Router();
-const ADMIN = requireStoreRoles(['admin', 'developer']);
+// Importing creates items: the "Allow User to Add Items" permission (Admin / Developer by default).
+const ADMIN = requireAddItems;
 const MAX_ROWS = 5000;
 const NAMES = ['name', 'urdu_name', 'arabic_name'];
 

@@ -1,5 +1,6 @@
 const pool = require('../../db');
 const { addMasterLists } = require('./masterLists');
+const { USERS_ADD_ITEMS_SQL } = require('./itemPermission');
 
 let schemaEnsured = false;
 let schemaError = null;
@@ -560,6 +561,8 @@ async function verifySchema({ addLists = true } = {}) {
       ALTER TABLE store_item_requests ADD COLUMN IF NOT EXISTS assigned_vendor_id INTEGER REFERENCES store_vendors(id) ON DELETE SET NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS assigned_branches JSONB DEFAULT '[]'::jsonb;
     `);
+    // "Allow User to Add Items" (routes/store/itemPermission.js): NULL = role default
+    await pool.query(USERS_ADD_ITEMS_SQL);
 
     // 6. Store Management update (Dec 2026) — additive only; same as
     //    migrations/20261215_store_management_updates.js

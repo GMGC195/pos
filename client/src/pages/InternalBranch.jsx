@@ -8,6 +8,8 @@ import { useAuth } from '../contexts/AuthContext';
 import { usePOS } from '../contexts/POSContext';
 import { getMenuItems as getCachedMenuItems } from '../utils/db';
 import { onlyInternalBranchItems } from '../utils/menuBranches';
+import ModifyTransferStatusModal from '../components/ModifyTransferStatusModal';
+import { markIncomingViewed, matchesAlertFilter, ALERT_FILTER_LABEL } from '../utils/internalBranchAlerts';
 import { socket } from '../socket';
 import { 
   playIncomingTransferAlert, 
@@ -1358,7 +1360,16 @@ export default function InternalBranch() {
   );
 
   // Active Tab - default to new request screen on opening
-  const [activeTab, setActiveTab] = useState('new'); // 'new' | 'transfer_request' | 'incoming' | 'receivals' | 'logs'
+  const [activeTab, setActiveTab] = useState(() => (['incoming', 'receivals', 'transfer_request', 'today', 'logs', 'new'].includes(location.state?.ibTab) ? location.state.ibTab : 'new')); // 'new' | 'transfer_request' | 'incoming' | 'receivals' | 'logs'
+  // Opened from a top bar / sidebar alert: that screen, and on Incoming an optional quick filter
+  // ('to_send' = accepted / ready, not sent yet; 'overdue' = NEED BY passed or close, not dispatched).
+  const [alertFilter, setAlertFilter] = useState(() => location.state?.ibFilter || null);
+  useEffect(() => {
+    const tab = location.state?.ibTab;
+    if (!location.state?.ibAt || !tab) return;
+    setActiveTab(tab);
+    setAlertFilter(location.state?.ibFilter || null);
+  }, [location.state?.ibAt]); // eslint-disable-line react-hooks/exhaustive-deps
   const [openDropdownRowId, setOpenDropdownRowId] = useState(null);
 
   // Branches & Menu Items
@@ -1500,6 +1511,8 @@ export default function InternalBranch() {
   const [activityLogs, setActivityLogs] = useState([]);
   const [loadingActivityLogs, setLoadingActivityLogs] = useState(false);
   const [adminStatusDraft, setAdminStatusDraft] = useState('');
+  // "Modify Status" from a request's actions (Admin / Developer)
+  const [statusModalTransfer, setStatusModalTransfer] = useState(null);
   const [adminStatusReason, setAdminStatusReason] = useState('');
   const [savingAdminStatus, setSavingAdminStatus] = useState(false);
   const [cancellingId, setCancellingId] = useState(null);
@@ -2076,6 +2089,13 @@ export default function InternalBranch() {
   }, [activeTab, todayQuery, incomingQuery, receivalQuery, sentQuery, logsQuery]);
 
   const transfers = activeQuery.data || [];
+
+  // What the Incoming Requests screen has shown counts as seen (the "new" alert count)
+  useEffect(() => {
+    if (activeTab !== 'incoming' || !incomingQuery.isSuccess) return;
+    const ids = (incomingQuery.data || []).filter(t => t && t.id && t.status === 'Pending').map(t => t.id);
+    if (ids.length > 0) markIncomingViewed(ids);
+  }, [activeTab, incomingQuery.isSuccess, incomingQuery.data]);
   const loadingTransfers = activeQuery.isLoading;
   const isFetchingTransfers = activeQuery.isFetching;
   const isErrorTransfers = activeQuery.isError;
@@ -3163,6 +3183,15 @@ export default function InternalBranch() {
   };
 
   // 6. Open Receive Modal (Supports opening for entire transfer or targeting a single item)
+  // Earlier receipts of each item (who received how much, when), shown in the Receive window
+  const receiptHistoryQuery = useQuery({
+    queryKey: ['receiptHistory', receiveModalTransfer?.id],
+    queryFn: () => axios.get(`/api/internal-branch/transfers/${receiveModalTransfer.id}/receipt-history`).then(r => r.data),
+    enabled: Boolean(receiveModalTransfer?.id),
+    staleTime: 0
+  });
+  const receiptHistory = receiptHistoryQuery.data || {};
+
   const openReceiveModal = (t, targetItemId = null) => {
     if (receiving || isReceivingRef.current) return;
     setReceiveModalTransfer(t);
@@ -4188,6 +4217,16 @@ export default function InternalBranch() {
 
           {/* Right Action buttons */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {isSuperUser && (
+              <button
+                type="button"
+                className="ibt-modify-status-btn"
+                onClick={() => setStatusModalTransfer(t)}
+                title="Admin / Developer: change this request's status (logged)"
+              >
+                <Edit3 size={13} /> Modify Status
+              </button>
+            )}
             {isReceival ? (
               <>
                 <button
@@ -4449,28 +4488,28 @@ export default function InternalBranch() {
         )}
 
         {/* ROW 2: Dish Items Table */}
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5, textAlign: 'left' }}>
+        <div className={`ibt-items-wrap${isReceival ? ' is-receival' : ''}`}>
+          <table className="ibt-items" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5, textAlign: 'left' }}>
             <thead>
               <tr style={{ background: '#f1f5f9', borderBottom: '1px solid #e2e8f0' }}>
-                <th style={{ padding: '8px 12px', width: 32, color: '#64748b', fontWeight: 700 }}>#</th>
-                <th style={{ padding: '8px 12px', color: '#475569', fontWeight: 700 }}>Dish Name</th>
-                <th style={{ padding: '8px 12px', width: 65, color: '#475569', fontWeight: 700, textAlign: 'center' }}>Unit</th>
-                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}>Requested</th>
-                <th style={{ padding: '8px 10px', width: 90, color: '#475569', fontWeight: 700, textAlign: 'right' }}>Accepted</th>
-                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}>Dispatched</th>
-                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}>Received</th>
-                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}>Remaining</th>
-                <th style={{ padding: '8px 10px', width: 105, color: '#475569', fontWeight: 700, textAlign: 'center' }}>Need By</th>
-                <th style={{ padding: '8px 10px', width: 95, color: '#475569', fontWeight: 700, textAlign: 'center' }}>Status</th>
-                <th style={{ padding: '8px 12px', color: '#475569', fontWeight: 700 }}>Reason / Remarks</th>
-                <th style={{ padding: '8px 12px', width: 155, color: '#475569', fontWeight: 700, textAlign: 'center' }}>Actions</th>
+                <th style={{ padding: '8px 12px', width: 32, color: '#64748b', fontWeight: 700 }} className="ibt-h-no">#</th>
+                <th className="ibt-h-dish" style={{ padding: '8px 12px', color: '#475569', fontWeight: 700 }}>Dish Name</th>
+                {isReceival && <th style={{ padding: '8px 12px', width: 155, color: '#475569', fontWeight: 700, textAlign: 'center' }}><span className="ibt-full">Actions</span><span className="ibt-short">ACT</span></th>}
+                <th style={{ padding: '8px 10px', width: 90, color: '#475569', fontWeight: 700, textAlign: 'right' }}><span className="ibt-full">Req / Unit</span><span className="ibt-short">REQ</span></th>
+                <th style={{ padding: '8px 10px', width: 90, color: '#475569', fontWeight: 700, textAlign: 'right' }}><span className="ibt-full">Accepted</span><span className="ibt-short">ACC</span></th>
+                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}><span className="ibt-full">Dispatched</span><span className="ibt-short">DISP</span></th>
+                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}><span className="ibt-full">Received</span><span className="ibt-short">REC</span></th>
+                <th style={{ padding: '8px 10px', width: 75, color: '#475569', fontWeight: 700, textAlign: 'right' }}><span className="ibt-full">Remaining</span><span className="ibt-short">REM</span></th>
+                <th style={{ padding: '8px 10px', width: 105, color: '#475569', fontWeight: 700, textAlign: 'center' }}><span className="ibt-full">Need By</span><span className="ibt-short">NEED BY</span></th>
+                {!isReceival && <th style={{ padding: '8px 12px', width: 155, color: '#475569', fontWeight: 700, textAlign: 'center' }}><span className="ibt-full">Actions</span><span className="ibt-short">ACT</span></th>}
+                <th style={{ padding: '8px 10px', width: 95, color: '#475569', fontWeight: 700, textAlign: 'center' }}><span className="ibt-full">Status</span><span className="ibt-short">STATUS</span></th>
+                <th style={{ padding: '8px 12px', color: '#475569', fontWeight: 700 }}><span className="ibt-full">Reason / Remarks</span><span className="ibt-short">REMARKS</span></th>
               </tr>
             </thead>
             <tbody>
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={12} style={{ padding: 16, textAlign: 'center', color: '#94a3b8' }}>No dishes listed in this request.</td>
+                  <td colSpan={11} style={{ padding: 16, textAlign: 'center', color: '#94a3b8' }}>No dishes listed in this request.</td>
                 </tr>
               ) : (
                 items.map((it, idx) => {
@@ -4488,16 +4527,352 @@ export default function InternalBranch() {
                   const isRejected = itemStatus === 'Rejected';
                   const isQtyModified = (accQty !== null && Math.abs(accQty - reqQty) > 0.0001) || (it.modification_reason && it.modification_reason.trim() !== '') || (it.quantity_change_reason && it.quantity_change_reason.trim() !== '');
 
+                  const actionsCell = (
+                        <td data-label="Actions" className="ibt-c-actions" style={{ padding: '10px 12px', textAlign: 'center' }}>
+                          {isReceival ? (
+                            // RECEIVALS VIEW: Show item receiving status / Receive buttons
+                            dispQty > 0 ? (
+                              (recQty >= dispQty || it.item_status === 'Received' || it.item_status === 'Fully Received') ? (
+                                <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                  <CheckCheck size={12} /> Received
+                                </span>
+                              ) : (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => openReceiveModal(t, it.id)}
+                                    disabled={Boolean(receivingItemIds[it.id])}
+                                    style={{
+                                      background: '#16a34a',
+                                      color: '#fff',
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      padding: '4px 9px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      whiteSpace: 'nowrap',
+                                      boxShadow: '0 1px 2px rgba(22, 163, 74, 0.25)'
+                                    }}
+                                    title="Verify and receive this menu item"
+                                  >
+                                    <PackageCheck size={12} /> Verify & Receive
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleItemReceive(t, it, true)}
+                                    disabled={Boolean(receivingItemIds[it.id])}
+                                    style={{
+                                      background: '#0284c7',
+                                      color: '#fff',
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      padding: '4px 9px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: receivingItemIds[it.id] ? 'not-allowed' : 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      whiteSpace: 'nowrap',
+                                      boxShadow: '0 1px 2px rgba(2, 132, 199, 0.25)'
+                                    }}
+                                    title="Verify, receive and print receiving voucher for this item"
+                                  >
+                                    {receivingItemIds[it.id] ? <Loader2 size={11} className="spin" /> : <Printer size={12} />} Verify, Rec & Print
+                                  </button>
+                                </div>
+                              )
+                            ) : (
+                              <span style={{ fontSize: 11, color: '#94a3b8' }}>Not Dispatched</span>
+                            )
+                          ) : !isIncoming ? (
+                            // SENDING BRANCH VIEW (Transfer Requests):
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                              {isReceived ? (
+                                <span style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '3px 8px',
+                                  borderRadius: 4,
+                                  background: '#ecfdf5',
+                                  color: '#047857',
+                                  border: '1px solid #a7f3d0',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3
+                                }}>
+                                  <CheckCheck size={11} /> Received
+                                </span>
+                              ) : isDispatched ? (
+                                <span style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '3px 8px',
+                                  borderRadius: 4,
+                                  background: '#eff6ff',
+                                  color: '#1d4ed8',
+                                  border: '1px solid #bfdbfe',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3
+                                }}>
+                                  <Truck size={11} /> Dispatched
+                                </span>
+                              ) : isReadyToProcess ? (
+                                <span style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '3px 8px',
+                                  borderRadius: 4,
+                                  background: '#f5f3ff',
+                                  color: '#6d28d9',
+                                  border: '1px solid #ddd6fe',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3
+                                }}>
+                                  <Play size={11} /> Ready to Process
+                                </span>
+                              ) : isAccepted ? (
+                                <span style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '3px 8px',
+                                  borderRadius: 4,
+                                  background: '#dcfce7',
+                                  color: '#166534',
+                                  border: '1px solid #bbf7d0',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3
+                                }}>
+                                  <Lock size={11} /> Acc - Locked
+                                </span>
+                              ) : isRejected ? (
+                                <span style={{
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  padding: '3px 8px',
+                                  borderRadius: 4,
+                                  background: '#fee2e2',
+                                  color: '#991b1b',
+                                  border: '1px solid #fca5a5'
+                                }}>
+                                  Rej
+                                </span>
+                              ) : (
+                                <>
+                                  <span style={{
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    padding: '3px 8px',
+                                    borderRadius: 4,
+                                    background: '#fef3c7',
+                                    color: '#92400e',
+                                    border: '1px solid #fde68a'
+                                  }}>
+                                    Pen
+                                  </span>
+                                  {canModify && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEditRequestModal(t)}
+                                      style={{
+                                        background: '#fff',
+                                        color: '#2563eb',
+                                        border: '1px solid #bfdbfe',
+                                        borderRadius: 4,
+                                        fontSize: 11,
+                                        fontWeight: 700,
+                                        padding: '2px 7px',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 3
+                                      }}
+                                      title="Modify pending item"
+                                    >
+                                      <Edit3 size={11} /> Modify
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            // INCOMING REQUEST: Accept & Reject / Ready to Process buttons for supplying branch!
+                            isItemPending ? (
+                              canAcceptReject ? (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const chosenQty = parseFloat(itemAcceptedQtys[it.id] !== undefined ? itemAcceptedQtys[it.id] : reqQty);
+                                      if (Math.abs(chosenQty - reqQty) < 0.0001) {
+                                        // Fast Accept (No modal!)
+                                        handleFastAcceptItem(t.id, it, chosenQty);
+                                      } else {
+                                        // Modified Quantity confirmation modal
+                                        setAcceptItemModal({
+                                          transferId: t.id,
+                                          item: it,
+                                          acceptedQty: chosenQty,
+                                          reason: '',
+                                          saving: false
+                                        });
+                                      }
+                                    }}
+                                    style={{
+                                      background: '#16a34a',
+                                      color: '#fff',
+                                      fontSize: 11.5,
+                                      fontWeight: 700,
+                                      padding: '4px 10px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4
+                                    }}
+                                    title="Accept item (Fast accept if unchanged, modal if modified)"
+                                  >
+                                    <CheckCircle2 size={13} /> Accept
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenRejectItemModal(t.id, it)}
+                                    style={{
+                                      background: '#dc2626',
+                                      color: '#fff',
+                                      fontSize: 11.5,
+                                      fontWeight: 700,
+                                      padding: '4px 10px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4
+                                    }}
+                                    title="Reject item (requires mandatory reason)"
+                                  >
+                                    <XCircle size={13} /> Reject
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11, color: '#94a3b8' }}>Awaiting Supply Branch</span>
+                              )
+                            ) : isAccepted ? (
+                              // STAGE 2 ACTION: Mark individual accepted item as Ready to Process!
+                              canAcceptReject ? (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleItemReadyToProcess(t.id, it)}
+                                    style={{
+                                      background: '#7c3aed',
+                                      color: '#fff',
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      padding: '4px 9px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      boxShadow: '0 1px 2px rgba(124, 58, 237, 0.2)'
+                                    }}
+                                    title="Mark this accepted item as Ready to Process"
+                                  >
+                                    <Play size={12} /> Ready to Process
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a' }}>Accepted</span>
+                              )
+                            ) : isReadyToProcess ? (
+                              // STAGE 3 ACTION: Item is Ready to Process -> Action button changes to "Dispatch"!
+                              canAcceptReject ? (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => openDispatchModal(t, it.id)}
+                                    disabled={dispatching}
+                                    style={{
+                                      background: '#16a34a',
+                                      color: '#fff',
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      padding: '4px 10px',
+                                      borderRadius: 5,
+                                      border: 'none',
+                                      cursor: dispatching ? 'not-allowed' : 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      boxShadow: '0 1px 2px rgba(22, 163, 74, 0.25)'
+                                    }}
+                                    title="Dispatch this ready item"
+                                  >
+                                    <Truck size={12} /> Dispatch
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11, fontWeight: 700, color: '#6d28d9' }}>Ready to Process</span>
+                              )
+                            ) : isDispatched ? (
+                              <span style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                <Truck size={12} /> Dispatched
+                              </span>
+                            ) : isReceived ? (
+                              <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                <CheckCheck size={12} /> Received
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 11, fontWeight: 700, color: '#dc2626', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                <XCircle size={12} /> Item Rejected
+                              </span>
+                            )
+                          )}
+                        </td>
+                  );
+
+                  // The dish name gets its own row above the figures: always on small screens,
+                  // and on wide screens when the name is long (see .ibt-name-row in index.css)
+                  const longName = String(it.dish_name || '').length > 28;
+                  const rowBg = isRejected ? '#fef2f2' : (isReadyToProcess ? '#f5f3ff' : (isAccepted ? '#f0fdf4' : (idx % 2 === 0 ? '#fff' : '#fafafa')));
                   return (
+                    <React.Fragment key={`item-${t.id}-${it.id || idx}`}>
+                    <tr className={`ibt-name-row${longName ? ' is-long' : ''}`} style={{ background: rowBg }}>
+                      <td colSpan={11}>
+                        <div className="ibt-name-cell">
+                          <span className="ibt-name-no">{idx + 1}.</span>
+                          <span className="ibt-name-img">
+                            {it.image_url ? (
+                              <img src={it.image_url} alt="" onError={e => { e.target.style.display = 'none'; }} />
+                            ) : (
+                              <Utensils size={12} color="#94a3b8" />
+                            )}
+                          </span>
+                          <strong>{it.dish_name}</strong>
+                          {it.sku && <span className="ibt-name-sku">SKU: {it.sku}</span>}
+                        </div>
+                      </td>
+                    </tr>
                     <tr
-                      key={`item-${t.id}-${it.id || idx}`}
+                      className={`ibt-item-row${longName ? ' has-long-name' : ''}`}
                       style={{
                         borderBottom: '1px solid #f1f5f9',
-                        background: isRejected ? '#fef2f2' : (isReadyToProcess ? '#f5f3ff' : (isAccepted ? '#f0fdf4' : (idx % 2 === 0 ? '#fff' : '#fafafa')))
+                        background: rowBg
                       }}
                     >
-                      <td style={{ padding: '10px 12px', color: '#94a3b8', fontWeight: 600 }}>{idx + 1}</td>
-                      <td style={{ padding: '10px 12px' }}>
+                      <td className="ibt-c-no" style={{ padding: '10px 12px', color: '#94a3b8', fontWeight: 600 }}>{idx + 1}</td>
+                      <td className="ibt-c-dish" style={{ padding: '10px 12px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <div style={{ width: 28, height: 28, borderRadius: 4, background: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
                             {it.image_url ? (
@@ -4506,19 +4881,17 @@ export default function InternalBranch() {
                               <Utensils size={14} color="#94a3b8" />
                             )}
                           </div>
-                          <div>
+                          <div className="ibt-dish-text">
                             <div style={{ fontWeight: 700, color: '#0f172a' }}>{it.dish_name}</div>
                             {it.sku && <span style={{ fontSize: 10.5, color: '#64748b', fontFamily: 'monospace' }}>SKU: {it.sku}</span>}
                           </div>
                         </div>
                       </td>
-                      <td style={{ padding: '10px 12px', textAlign: 'center', fontWeight: 600, color: '#334155' }}>
-                        {it.uom || 'Pices'}
+                      {isReceival && actionsCell}
+                      <td data-label="Req / Unit" style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap' }}>
+                        {reqQty} <span style={{ fontWeight: 600, color: '#334155' }}>{it.uom || 'Pices'}</span>
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 800, color: '#0f172a' }}>
-                        {reqQty}
-                      </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'right' }}>
+                      <td data-label="Accepted" style={{ padding: '10px 10px', textAlign: 'right' }}>
                         {isIncoming && isItemPending && canAcceptReject ? (
                           <input
                             type="number"
@@ -4539,20 +4912,21 @@ export default function InternalBranch() {
                           <span style={{ color: '#94a3b8' }}>—</span>
                         )}
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
+                      <td data-label="Dispatched" style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
                         {dispQty > 0 ? <strong style={{ color: '#d97706' }}>{dispQty}</strong> : <span style={{ color: '#94a3b8' }}>0</span>}
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
+                      <td data-label="Received" style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
                         {recQty > 0 ? <strong style={{ color: '#16a34a' }}>{recQty}</strong> : <span style={{ color: '#94a3b8' }}>0</span>}
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
+                      <td data-label="Remaining" style={{ padding: '10px 10px', textAlign: 'right', fontWeight: 700 }}>
                         {remQty > 0 ? <span style={{ color: '#dc2626' }}>{remQty}</span> : <span style={{ color: '#16a34a' }}>0</span>}
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'center', fontSize: 11.5, color: '#64748b' }}>
+                      <td data-label="Need By" style={{ padding: '10px 10px', textAlign: 'center', fontSize: 11.5, color: '#64748b' }}>
                         <div style={{ fontWeight: 700, color: '#0f172a' }}>{it.needed_by_time || t.needed_by_time || 'ASAP'}</div>
                         {it.needed_by_date && <div style={{ fontSize: 10, color: '#64748b' }}>{it.needed_by_date}</div>}
                       </td>
-                      <td style={{ padding: '10px 10px', textAlign: 'center' }}>
+                      {!isReceival && actionsCell}
+                      <td data-label="Status" className="ibt-c-status" style={{ padding: '10px 10px', textAlign: 'center' }}>
                         {isReceived && (
                           <span title="Received" style={{ background: '#ecfdf5', color: '#047857', fontWeight: 700, padding: '3px 8px', borderRadius: 4, fontSize: 11, border: '1px solid #a7f3d0', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                             <CheckCheck size={12} /> Rec
@@ -4584,7 +4958,7 @@ export default function InternalBranch() {
                           </span>
                         )}
                       </td>
-                      <td style={{ padding: '10px 12px', fontSize: 11.5, color: '#475569', minWidth: 155 }}>
+                      <td data-label="Reason / Remarks" className="ibt-c-remarks" style={{ padding: '10px 12px', fontSize: 11.5, color: '#475569', minWidth: 155 }}>
                         {(() => {
                           const acceptedUser = it.accepted_by_name || t.accepted_by_name;
                           const rejectedUser = it.rejected_by_name || t.rejected_by_name;
@@ -4656,319 +5030,8 @@ export default function InternalBranch() {
                           );
                         })()}
                       </td>
-                      <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                        {isReceival ? (
-                          // RECEIVALS VIEW: Show item receiving status / Receive buttons
-                          dispQty > 0 ? (
-                            (recQty >= dispQty || it.item_status === 'Received' || it.item_status === 'Fully Received') ? (
-                              <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                                <CheckCheck size={12} /> Received
-                              </span>
-                            ) : (
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, flexWrap: 'wrap' }}>
-                                <button
-                                  type="button"
-                                  onClick={() => openReceiveModal(t, it.id)}
-                                  disabled={Boolean(receivingItemIds[it.id])}
-                                  style={{
-                                    background: '#16a34a',
-                                    color: '#fff',
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    padding: '4px 9px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    whiteSpace: 'nowrap',
-                                    boxShadow: '0 1px 2px rgba(22, 163, 74, 0.25)'
-                                  }}
-                                  title="Verify and receive this menu item"
-                                >
-                                  <PackageCheck size={12} /> Verify & Receive
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleItemReceive(t, it, true)}
-                                  disabled={Boolean(receivingItemIds[it.id])}
-                                  style={{
-                                    background: '#0284c7',
-                                    color: '#fff',
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    padding: '4px 9px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: receivingItemIds[it.id] ? 'not-allowed' : 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    whiteSpace: 'nowrap',
-                                    boxShadow: '0 1px 2px rgba(2, 132, 199, 0.25)'
-                                  }}
-                                  title="Verify, receive and print receiving voucher for this item"
-                                >
-                                  {receivingItemIds[it.id] ? <Loader2 size={11} className="spin" /> : <Printer size={12} />} Verify, Rec & Print
-                                </button>
-                              </div>
-                            )
-                          ) : (
-                            <span style={{ fontSize: 11, color: '#94a3b8' }}>Not Dispatched</span>
-                          )
-                        ) : !isIncoming ? (
-                          // SENDING BRANCH VIEW (Transfer Requests):
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                            {isReceived ? (
-                              <span style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: '3px 8px',
-                                borderRadius: 4,
-                                background: '#ecfdf5',
-                                color: '#047857',
-                                border: '1px solid #a7f3d0',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 3
-                              }}>
-                                <CheckCheck size={11} /> Received
-                              </span>
-                            ) : isDispatched ? (
-                              <span style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: '3px 8px',
-                                borderRadius: 4,
-                                background: '#eff6ff',
-                                color: '#1d4ed8',
-                                border: '1px solid #bfdbfe',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 3
-                              }}>
-                                <Truck size={11} /> Dispatched
-                              </span>
-                            ) : isReadyToProcess ? (
-                              <span style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: '3px 8px',
-                                borderRadius: 4,
-                                background: '#f5f3ff',
-                                color: '#6d28d9',
-                                border: '1px solid #ddd6fe',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 3
-                              }}>
-                                <Play size={11} /> Ready to Process
-                              </span>
-                            ) : isAccepted ? (
-                              <span style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: '3px 8px',
-                                borderRadius: 4,
-                                background: '#dcfce7',
-                                color: '#166534',
-                                border: '1px solid #bbf7d0',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 3
-                              }}>
-                                <Lock size={11} /> Acc - Locked
-                              </span>
-                            ) : isRejected ? (
-                              <span style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: '3px 8px',
-                                borderRadius: 4,
-                                background: '#fee2e2',
-                                color: '#991b1b',
-                                border: '1px solid #fca5a5'
-                              }}>
-                                Rej
-                              </span>
-                            ) : (
-                              <>
-                                <span style={{
-                                  fontSize: 11,
-                                  fontWeight: 700,
-                                  padding: '3px 8px',
-                                  borderRadius: 4,
-                                  background: '#fef3c7',
-                                  color: '#92400e',
-                                  border: '1px solid #fde68a'
-                                }}>
-                                  Pen
-                                </span>
-                                {canModify && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenEditRequestModal(t)}
-                                    style={{
-                                      background: '#fff',
-                                      color: '#2563eb',
-                                      border: '1px solid #bfdbfe',
-                                      borderRadius: 4,
-                                      fontSize: 11,
-                                      fontWeight: 700,
-                                      padding: '2px 7px',
-                                      cursor: 'pointer',
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: 3
-                                    }}
-                                    title="Modify pending item"
-                                  >
-                                    <Edit3 size={11} /> Modify
-                                  </button>
-                                )}
-                              </>
-                            )}
-                          </div>
-                        ) : (
-                          // INCOMING REQUEST: Accept & Reject / Ready to Process buttons for supplying branch!
-                          isItemPending ? (
-                            canAcceptReject ? (
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const chosenQty = parseFloat(itemAcceptedQtys[it.id] !== undefined ? itemAcceptedQtys[it.id] : reqQty);
-                                    if (Math.abs(chosenQty - reqQty) < 0.0001) {
-                                      // Fast Accept (No modal!)
-                                      handleFastAcceptItem(t.id, it, chosenQty);
-                                    } else {
-                                      // Modified Quantity confirmation modal
-                                      setAcceptItemModal({
-                                        transferId: t.id,
-                                        item: it,
-                                        acceptedQty: chosenQty,
-                                        reason: '',
-                                        saving: false
-                                      });
-                                    }
-                                  }}
-                                  style={{
-                                    background: '#16a34a',
-                                    color: '#fff',
-                                    fontSize: 11.5,
-                                    fontWeight: 700,
-                                    padding: '4px 10px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4
-                                  }}
-                                  title="Accept item (Fast accept if unchanged, modal if modified)"
-                                >
-                                  <CheckCircle2 size={13} /> Accept
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenRejectItemModal(t.id, it)}
-                                  style={{
-                                    background: '#dc2626',
-                                    color: '#fff',
-                                    fontSize: 11.5,
-                                    fontWeight: 700,
-                                    padding: '4px 10px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4
-                                  }}
-                                  title="Reject item (requires mandatory reason)"
-                                >
-                                  <XCircle size={13} /> Reject
-                                </button>
-                              </div>
-                            ) : (
-                              <span style={{ fontSize: 11, color: '#94a3b8' }}>Awaiting Supply Branch</span>
-                            )
-                          ) : isAccepted ? (
-                            // STAGE 2 ACTION: Mark individual accepted item as Ready to Process!
-                            canAcceptReject ? (
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                <button
-                                  type="button"
-                                  onClick={() => handleItemReadyToProcess(t.id, it)}
-                                  style={{
-                                    background: '#7c3aed',
-                                    color: '#fff',
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    padding: '4px 9px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    boxShadow: '0 1px 2px rgba(124, 58, 237, 0.2)'
-                                  }}
-                                  title="Mark this accepted item as Ready to Process"
-                                >
-                                  <Play size={12} /> Ready to Process
-                                </button>
-                              </div>
-                            ) : (
-                              <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a' }}>Accepted</span>
-                            )
-                          ) : isReadyToProcess ? (
-                            // STAGE 3 ACTION: Item is Ready to Process -> Action button changes to "Dispatch"!
-                            canAcceptReject ? (
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                <button
-                                  type="button"
-                                  onClick={() => openDispatchModal(t, it.id)}
-                                  disabled={dispatching}
-                                  style={{
-                                    background: '#16a34a',
-                                    color: '#fff',
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    padding: '4px 10px',
-                                    borderRadius: 5,
-                                    border: 'none',
-                                    cursor: dispatching ? 'not-allowed' : 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    boxShadow: '0 1px 2px rgba(22, 163, 74, 0.25)'
-                                  }}
-                                  title="Dispatch this ready item"
-                                >
-                                  <Truck size={12} /> Dispatch
-                                </button>
-                              </div>
-                            ) : (
-                              <span style={{ fontSize: 11, fontWeight: 700, color: '#6d28d9' }}>Ready to Process</span>
-                            )
-                          ) : isDispatched ? (
-                            <span style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                              <Truck size={12} /> Dispatched
-                            </span>
-                          ) : isReceived ? (
-                            <span style={{ fontSize: 11, fontWeight: 700, color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                              <CheckCheck size={12} /> Received
-                            </span>
-                          ) : (
-                            <span style={{ fontSize: 11, fontWeight: 700, color: '#dc2626', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                              <XCircle size={12} /> Item Rejected
-                            </span>
-                          )
-                        )}
-                      </td>
                     </tr>
+                    </React.Fragment>
                   );
                 })
               )}
@@ -5669,7 +5732,7 @@ export default function InternalBranch() {
         {/* Tab 3: Incoming Requests */}
         <button
           type="button"
-          onClick={() => setActiveTab('incoming')}
+          onClick={() => { setActiveTab('incoming'); setAlertFilter(null); }}
           style={{
             padding: '10px 16px',
             fontSize: 13.5,
@@ -6649,8 +6712,15 @@ export default function InternalBranch() {
         <div>
           <div style={{ marginBottom: 18, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
             <div>
-              <h2 style={{ fontSize: 18, fontWeight: 800, color: '#0f172a', margin: '0 0 4px' }}>
+              <h2 style={{ fontSize: 18, fontWeight: 800, color: '#0f172a', margin: '0 0 4px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px 12px' }}>
                 Incoming Branch Requests for Dispatch
+                {alertFilter && ALERT_FILTER_LABEL[alertFilter] && (
+                  <span className="ib-filter-chip">
+                    Showing: <strong>{ALERT_FILTER_LABEL[alertFilter]}</strong>
+                    {' '}({transfers.filter(t => t && matchesAlertFilter(t, alertFilter)).length})
+                    <button type="button" onClick={() => setAlertFilter(null)} aria-label="Show all incoming requests">Show all</button>
+                  </span>
+                )}
               </h2>
               <p style={{ margin: 0, fontSize: 13, color: '#64748b' }}>
                 Review requested items from other branches, specify actual dispatched quantities, and mark as in-transit.
@@ -6697,7 +6767,7 @@ export default function InternalBranch() {
                 const uniqueIncoming = transfers.filter(t => {
                   if (!t || !t.id || seenIds.has(t.id)) return false;
                   seenIds.add(t.id);
-                  return true;
+                  return matchesAlertFilter(t, alertFilter);
                 }).sort((a, b) => {
                   const timeA = new Date(a.created_at || a.request_date).getTime() || 0;
                   const timeB = new Date(b.created_at || b.request_date).getTime() || 0;
@@ -8421,10 +8491,14 @@ export default function InternalBranch() {
                     const sentQ = it.sent_qty !== null ? parseFloat(it.sent_qty) : parseFloat(it.confirmed_qty ?? it.requested_qty);
                     const recQ = parseFloat(receiveItemQuantities[it.id] !== undefined ? receiveItemQuantities[it.id] : sentQ) || 0;
                     const variance = recQ - sentQ;
+                    const history = receiptHistory[it.id]?.receipts || [];
+                    const alreadyQ = parseFloat(it.received_qty || 0) || 0;
+                    const nowQ = Math.round((recQ - alreadyQ) * 1000) / 1000;
 
                     return (
                       <div
                         key={it.id}
+                        className="ibt-receive-item"
                         style={{
                           display: 'grid',
                           gridTemplateColumns: '28px 2fr 1fr 1.2fr 1.2fr',
@@ -8471,7 +8545,7 @@ export default function InternalBranch() {
                         </div>
 
                         <div>
-                          <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 2 }}>Received Qty</span>
+                          <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', display: 'block', marginBottom: 2 }}>{alreadyQ > 0 ? 'Total Received (incl. earlier)' : 'Received Qty'}</span>
                           <input
                             type="number"
                             step="0.5"
@@ -8513,6 +8587,35 @@ export default function InternalBranch() {
                             style={{ width: '100%', padding: '7px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12, background: isChecked ? '#fff' : '#e2e8f0' }}
                           />
                         </div>
+
+                        {alreadyQ > 0 && (
+                          <div className="ibt-receipt-history">
+                            <div className="ibt-rh-head">
+                              <span>Already received: <strong>{alreadyQ} {it.uom}</strong></span>
+                              <span>Remaining: <strong>{Math.max(0, Math.round((sentQ - alreadyQ) * 1000) / 1000)} {it.uom}</strong></span>
+                              {isChecked && (
+                                <span className={nowQ > 0 ? 'is-now' : 'is-none'}>
+                                  Now receiving: <strong>{nowQ > 0 ? `${nowQ} ${it.uom}` : `0 ${it.uom}`}</strong>
+                                  {nowQ <= 0 && sentQ - alreadyQ > 0 && (
+                                    <button type="button" onClick={() => setReceiveItemQuantities({ ...receiveItemQuantities, [it.id]: sentQ })}>
+                                      Receive remaining {Math.round((sentQ - alreadyQ) * 1000) / 1000} {it.uom}
+                                    </button>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                            {receiptHistoryQuery.isLoading ? (
+                              <div className="ibt-rh-line">Loading earlier receipts…</div>
+                            ) : history.map((h, i) => (
+                              <div key={i} className="ibt-rh-line">
+                                <span className="ibt-rh-qty">{h.qty > 0 ? '+' : ''}{h.qty} {it.uom}</span>
+                                <span>received by <strong>{h.by || 'unknown'}</strong>{h.role ? ` (${h.role})` : ''}</span>
+                                {h.at && <span className="ibt-rh-at">{new Date(h.at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>}
+                                {h.approximate && <span className="ibt-rh-at">(earlier record)</span>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   });
@@ -8670,6 +8773,21 @@ export default function InternalBranch() {
       {/* ─────────────────────────────────────────────────────────────
           5. DETAIL & AUDIT ACTIVITY HISTORY MODAL
       ───────────────────────────────────────────────────────────── */}
+      {statusModalTransfer && (
+        <ModifyTransferStatusModal
+          transfer={statusModalTransfer}
+          onClose={() => setStatusModalTransfer(null)}
+          onChanged={(updated) => {
+            if (updated?.id) {
+              setTransfers(prev => prev.map(x => String(x.id) === String(updated.id) ? { ...x, ...updated } : x));
+              if (detailModalTransfer && String(detailModalTransfer.id) === String(updated.id)) setDetailModalTransfer(updated);
+            }
+            fetchTransfers();
+            fetchStats();
+          }}
+        />
+      )}
+
       {detailModalTransfer && (
         <div className="modal-overlay" onClick={e => { if (e.target.classList.contains('modal-overlay')) setDetailModalTransfer(null); }} style={{ zIndex: 9999 }}>
           <div className="modal" style={{ maxWidth: 840, width: '95%', maxHeight: '90vh', background: '#fff', borderRadius: 12, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>

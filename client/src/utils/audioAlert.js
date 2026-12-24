@@ -116,3 +116,19 @@ export function playReceivedAlert() {
   }
 }
 
+
+/**
+ * Browsers start audio only after the user has clicked or typed on the page. Call this from a
+ * click (the "Enable sound" button, or any first tap) to allow the alert sounds.
+ */
+export function unlockAudio() {
+  const ctx = getAudioContext();
+  return ctx ? ctx.resume().then(() => ctx.state === 'running').catch(() => false) : Promise.resolve(false);
+}
+
+/** True while the browser still blocks sound (no click on the page yet). */
+export function isAudioBlocked() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return false;
+  return !window.__appAudioCtx || window.__appAudioCtx.state !== 'running';
+}

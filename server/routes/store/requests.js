@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { nextItemCode, lockItemCreation } = require('./itemRecords');
+const { requireAddItems } = require('./itemPermission');
 const pool = require('../../db');
 const { authenticateToken } = require('../../middleware/auth');
 const { requireStoreRoles, enforceBranchAccess, resolveBranchStoreId } = require('../../middleware/storeAuth');
@@ -183,7 +184,7 @@ router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer', 'st
 // -------------------------------------------------------------
 // POST /api/store/requests/:id/approve (Management Approves & Auto-Creates Item)
 // -------------------------------------------------------------
-router.post('/:id/approve', authenticateToken, requireStoreRoles(['admin', 'developer']), async (req, res) => {
+router.post('/:id/approve', authenticateToken, requireStoreRoles(['admin', 'developer']), requireAddItems, async (req, res) => {
   const { id } = req.params;
   const reqId = parseInt(id, 10);
   if (isNaN(reqId)) {

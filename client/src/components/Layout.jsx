@@ -6,6 +6,8 @@ import { formatBranchLabel } from '../pages/StoreManagement/storeUtils'
 import axios from '../api'
 import toast from 'react-hot-toast'
 import StartShiftModal from './StartShiftModal'
+import { InternalBranchTopBar, InternalBranchSidebarCounts, InternalBranchNavBadge } from './InternalBranchAlerts'
+import { useInternalBranchAlerts } from '../utils/internalBranchAlerts'
 import { socket } from '../socket'
 import { getSaudiLiveTimeString } from '../utils/timezone'
 import {
@@ -118,6 +120,13 @@ export default function Layout() {
     e.preventDefault()
     storeRequestLeave(() => navigate(to))
   }
+  // Internal Branch request alerts (top bar, sidebar): read-only, branch-scoped like the page
+  const openInternalBranch = (e, target) => {
+    setIsSidebarOpen(false)
+    const go = () => navigate('/internal-branch', { state: { ibTab: target.tab, ibFilter: target.filter || null, ibAt: Date.now(), ...(location.pathname === '/pos' ? { from: 'pos' } : {}) } })
+    if (storeRequestLeave) storeRequestLeave(go)
+    else go()
+  }
   const [alerts, setAlerts] = useState([])
   const [isNotifOpen, setIsNotifOpen] = useState(false)
   const [hasNewAlerts, setHasNewAlerts] = useState(false)
@@ -132,6 +141,7 @@ export default function Layout() {
   }, [])
   const [isProfileOpen, setIsProfileOpen] = useState(false)
   const location = useLocation()
+  const ibAlerts = useInternalBranchAlerts(user, { onInternalBranchPage: location.pathname === '/internal-branch' })
 
   // Cashier Shift & Countdown States
   const [showStartShiftModal, setShowStartShiftModal] = useState(false);
@@ -751,16 +761,19 @@ export default function Layout() {
             <div key={group.title} style={{ marginBottom: 16 }}>
               <div className="sidebar-label">{group.title}</div>
               {group.items.map(item => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.to === '/'}
-                  className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
-                  onClick={(e) => guardedNav(e, item.to)}
-                >
-                  <span className="nav-icon">{item.icon}</span>
-                  <span className="nav-label">{item.label}</span>
-                </NavLink>
+                <div key={item.to}>
+                  <NavLink
+                    to={item.to}
+                    end={item.to === '/'}
+                    className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
+                    onClick={(e) => guardedNav(e, item.to)}
+                  >
+                    <span className="nav-icon">{item.icon}</span>
+                    <span className="nav-label">{item.label}</span>
+                    {item.to === '/internal-branch' && <InternalBranchNavBadge alerts={ibAlerts} />}
+                  </NavLink>
+                  {item.to === '/internal-branch' && <InternalBranchSidebarCounts alerts={ibAlerts} onOpen={openInternalBranch} />}
+                </div>
               ))}
             </div>
           ))}
@@ -1054,6 +1067,7 @@ export default function Layout() {
           )}
 
           <div className="topbar-right">
+            {user && <InternalBranchTopBar alerts={ibAlerts} onOpen={openInternalBranch} />}
             {user && (
               <div className="notif-wrapper" style={{ position: 'relative' }}>
                 <button

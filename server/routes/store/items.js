@@ -9,6 +9,8 @@ const { pageOf, queryPage } = require('./paging');
 const { PRIMARY_STORES_SQL } = require('./stockLedger');
 const { optionalNumber, parseLevels, updateLevels } = require('./stockLevels');
 const { checkItemUnits, unitList, codeKey, nextItemCode, lockItemCreation, createItems } = require('./itemRecords');
+const { canAddItems, requireAddItems } = require('./itemPermission');
+const { recordActivityLog } = require('../activityLogs');
 
 const optionalVendor = (raw) => {
   if (raw === undefined || raw === null || String(raw).trim() === '') return { value: null };
@@ -157,7 +159,20 @@ router.get('/next-code', authenticateToken, async (req, res) => {
 // -------------------------------------------------------------
 // POST /api/store/items (Create new Store Item)
 // -------------------------------------------------------------
-router.post('/', authenticateToken, requireStoreRoles(['admin', 'developer']), async (req, res) => {
+// -------------------------------------------------------------
+// GET /api/store/items/permissions (what the signed-in user may do on the Items list)
+// -------------------------------------------------------------
+router.get('/permissions', authenticateToken, async (req, res) => {
+  try {
+    const role = String(req.user?.role || '').trim().toLowerCase();
+    res.json({ can_add_items: await canAddItems(req), can_delete_items: role === 'admin' || role === 'developer' });
+  } catch (err) {
+    console.error('Error reading item permissions:', err);
+    res.status(500).json({ error: 'Could not read your permissions' });
+  }
+});
+
+router.post('/', authenticateToken, requireAddItems, async (req, res) => {
   const {
     name, arabic_name, item_code, category_id, primary_unit,
     secondary_unit, unit_conversion_ratio, vendor_ids, reorder_quantity, notes
@@ -368,32 +383,118 @@ router.put('/:id', authenticateToken, requireStoreRoles(['admin', 'developer']),
 });
 
 // -------------------------------------------------------------
+// Removing an item. An item with any history (purchases, stock counts, stock movements, internal
+// item requests) is archived, never deleted: deleting it would remove that history with it
+// (stock movements and counts are linked ON DELETE CASCADE). Only an item without any history is
+// deleted. Returns { id, name, item_code, result: 'deleted' | 'archived' | 'not_found' | 'failed', reason }.
+// -------------------------------------------------------------
+const HISTORY_SQL = `
+  SELECT
+    (SELECT COUNT(*) FROM store_purchase_items WHERE item_id = $1)::int AS purchases,
+    (SELECT COUNT(*) FROM store_stock_entry_items WHERE item_id = $1)::int AS entries,
+    (SELECT COUNT(*) FROM store_stock_history WHERE item_id = $1)::int AS movements,
+    (SELECT COUNT(*) FROM store_item_requests WHERE approved_item_id = $1)::int AS requests
+`;
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+async function removeItem(client, id) {
+  const found = await client.query('SELECT id, name, item_code, status FROM store_items WHERE id = $1 FOR UPDATE', [id]);
+  if (found.rows.length === 0) return { id, result: 'not_found', reason: 'This item no longer exists (it may have been removed already).' };
+  const item = found.rows[0];
+  const h = (await client.query(HISTORY_SQL, [id])).rows[0];
+  const links = [
+    h.purchases && plural(h.purchases, 'purchase line'),
+    h.entries && plural(h.entries, 'stock count'),
+    h.movements && plural(h.movements, 'stock movement'),
+    h.requests && plural(h.requests, 'item request')
+  ].filter(Boolean);
+  const base = { id: item.id, name: item.name, item_code: item.item_code };
+  if (links.length > 0) {
+    if (item.status !== 'Archived') {
+      await client.query("UPDATE store_items SET status = 'Archived', updated_at = NOW() WHERE id = $1", [id]);
+    }
+    return { ...base, result: 'archived', reason: `Linked to ${links.join(', ')}. Archived instead of deleted so its history is kept.` };
+  }
+  await client.query('SAVEPOINT remove_item');
+  try {
+    await client.query('DELETE FROM store_items WHERE id = $1', [id]);
+    await client.query('RELEASE SAVEPOINT remove_item');
+    return { ...base, result: 'deleted' };
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT remove_item');
+    if (err.code === '23503') {
+      return { ...base, result: 'failed', reason: `Still linked to other records (${err.table || 'another table'}), so it was not deleted.` };
+    }
+    throw err;
+  }
+}
+
+const resultMessage = (r) => (r.result === 'deleted' ? 'Store item deleted successfully'
+  : r.result === 'archived' ? 'Item has historical transactions. It has been safely archived instead of deleted.'
+    : r.reason);
+
+// -------------------------------------------------------------
 // DELETE /api/store/items/:id (Safe archive or delete)
 // -------------------------------------------------------------
 router.delete('/:id', authenticateToken, isAdmin, async (req, res) => {
-  const { id } = req.params;
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Valid item ID is required' });
+  const client = await pool.connect();
   try {
-    // Check if item has transactions
-    const txCheck = await pool.query(`
-      SELECT 
-        (SELECT COUNT(*) FROM store_purchase_items WHERE item_id = $1) as purchases,
-        (SELECT COUNT(*) FROM store_stock_entry_items WHERE item_id = $1) as entries
-    `, [id]);
-
-    const hasPurchases = parseInt(txCheck.rows[0].purchases) > 0;
-    const hasEntries = parseInt(txCheck.rows[0].entries) > 0;
-
-    if (hasPurchases || hasEntries) {
-      // Soft-archive to preserve audit trails
-      await pool.query("UPDATE store_items SET status = 'Archived', updated_at = NOW() WHERE id = $1", [id]);
-      return res.json({ message: 'Item has historical transactions. It has been safely archived instead of deleted.' });
+    await client.query('BEGIN');
+    const r = await removeItem(client, id);
+    await client.query('COMMIT');
+    if (r.result === 'deleted' || r.result === 'archived') {
+      // After the commit: a failed log line can never undo the delete
+      await recordActivityLog(pool, {
+        module: 'Store', action: r.result === 'deleted' ? 'ITEM_DELETED' : 'ITEM_ARCHIVED', entity_id: id, entity_name: r.name,
+        description: `${r.result === 'deleted' ? 'Deleted' : 'Archived'} item ${r.item_code} ${r.name}${r.reason ? ` (${r.reason})` : ''}`,
+        performed_by: req.user?.username || 'Admin', branch: 'All'
+      });
     }
-
-    await pool.query('DELETE FROM store_items WHERE id = $1', [id]);
-    res.json({ message: 'Store item deleted successfully' });
+    if (r.result === 'not_found') return res.status(404).json({ error: r.reason, ...r });
+    if (r.result === 'failed') return res.status(409).json({ error: r.reason, ...r });
+    res.json({ message: resultMessage(r), ...r });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Error deleting store item:', err);
     res.status(500).json({ error: 'Failed to delete store item' });
+  } finally {
+    client.release();
+  }
+});
+
+// -------------------------------------------------------------
+// POST /api/store/items/bulk-delete { ids: [] } (same rules as one delete, item by item)
+// -------------------------------------------------------------
+const MAX_BULK_DELETE = 200;
+router.post('/bulk-delete', authenticateToken, isAdmin, async (req, res) => {
+  const ids = cleanIdList(req.body?.ids) || [];
+  if (ids.length === 0) return res.status(400).json({ error: 'Select at least one item' });
+  if (ids.length > MAX_BULK_DELETE) return res.status(400).json({ error: `At most ${MAX_BULK_DELETE} items can be deleted at a time` });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const results = [];
+    for (const id of ids) results.push(await removeItem(client, id));
+    await client.query('COMMIT');
+    const done = results.filter(r => r.result === 'deleted' || r.result === 'archived');
+    if (done.length > 0) {
+      await recordActivityLog(pool, {
+        module: 'Store', action: 'ITEMS_BULK_DELETED', entity_id: done[0].id, entity_name: `${done.length} items`,
+        description: `Bulk delete: ${results.filter(r => r.result === 'deleted').length} deleted, ${results.filter(r => r.result === 'archived').length} archived: ${done.slice(0, 10).map(r => r.item_code).join(', ')}${done.length > 10 ? ', …' : ''}`,
+        performed_by: req.user?.username || 'Admin', branch: 'All'
+      });
+    }
+    const count = (k) => results.filter(r => r.result === k).length;
+    res.json({ results, deleted: count('deleted'), archived: count('archived'), failed: count('failed') + count('not_found') });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Error deleting store items:', err);
+    res.status(500).json({ error: 'Failed to delete the selected items. Nothing was changed.' });
+  } finally {
+    client.release();
   }
 });
 
