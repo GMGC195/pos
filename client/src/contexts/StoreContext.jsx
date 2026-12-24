@@ -52,7 +52,13 @@ export function StoreProvider({ children }) {
   }, [isUnrestrictedRole, role, user, userBranch]);
   const isBranchLocked = allowedBranches !== null && allowedBranches.length <= 1;
 
+  // Only Store Management roles may read the store branch list (the server answers 403 to
+  // everyone else), so other users (Cashier, Employee, ...) skip the request.
+  const realRole = (authUser?.role || '').trim().toLowerCase();
+  const hasStoreAccess = ['developer', 'admin', 'management', 'management store', 'store man', 'data entry'].includes(realRole);
+
   const fetchBranches = useCallback(async () => {
+    if (!hasStoreAccess) return;
     try {
       const res = await axios.get('/api/store/locations/branches');
       const bList = res.data || ['Branch 1', 'Branch 2', 'Branch 3'];
@@ -68,7 +74,7 @@ export function StoreProvider({ children }) {
     } catch (err) {
       console.error('Error fetching branches in StoreContext:', err);
     }
-  }, [allowedBranches, selectedBranch]);
+  }, [hasStoreAccess, allowedBranches, selectedBranch]);
 
   useEffect(() => {
     fetchBranches();
