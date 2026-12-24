@@ -3,6 +3,12 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 import { initAutomaticCacheCleanup } from './utils/cacheManager'
+import { reloadForNewBuild } from './utils/reloadOnStaleBuild'
+
+// A JS file of an older/newer build failed to load (see utils/reloadOnStaleBuild.js)
+window.addEventListener('vite:preloadError', (event) => {
+  if (reloadForNewBuild()) event.preventDefault()
+})
 
 // Initialize safe automatic cache cleanup (runs daily / every 24-48h, preserves pending offline orders)
 initAutomaticCacheCleanup();

@@ -231,6 +231,17 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS employee_id INTEGER REFERENCES employ
 ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN DEFAULT TRUE;
 -- "Allow User to Add Items": NULL = role default (Admin / Developer yes)
 ALTER TABLE users ADD COLUMN IF NOT EXISTS can_add_items BOOLEAN;
+-- Menu item short code (used by item create/edit and Internal Branch SKU); older setups added it with migrate_short_code.js
+ALTER TABLE items ADD COLUMN IF NOT EXISTS short_code VARCHAR(50) DEFAULT '';
+-- Employee document fields (Employees form, expiry alerts); older setups added them with migrations/add_employee_extra_fields.js
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS iqama_id VARCHAR(100);
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS iqama_expiry DATE;
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS baladiya_card_expiry DATE;
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS insurance_expiry DATE;
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS phones VARCHAR(150);
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS address TEXT;
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS company_name VARCHAR(200);
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS reference_info TEXT;
 CREATE INDEX IF NOT EXISTS idx_users_employee_id ON users(employee_id);
 
 -- 12. CENTRAL ACTIVITY LOGS TABLE

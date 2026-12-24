@@ -1,4 +1,5 @@
-import { lazy, Suspense } from 'react'
+import { Suspense } from 'react'
+import { lazyPage } from './utils/reloadOnStaleBuild'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { Toaster } from 'react-hot-toast'
 import ToastAutoResume from './components/ToastAutoResume'
@@ -12,32 +13,32 @@ import Layout from './components/Layout'
 import './index.css'
 
 // ── Page chunks — each lazy import becomes its own JS bundle ──────────────────
-const Login                = lazy(() => import('./pages/Login'))
-const Dashboard            = lazy(() => import('./pages/Dashboard'))
-const POS                  = lazy(() => import('./pages/POS'))
-const Inventory            = lazy(() => import('./pages/Inventory'))
-const Reports              = lazy(() => import('./pages/Reports'))
-const HoldPayments         = lazy(() => import('./pages/HoldPayments'))
-const HeldDeliveries       = lazy(() => import('./pages/HeldDeliveries'))
-const Settings             = lazy(() => import('./pages/Settings'))
-const SalesItem            = lazy(() => import('./pages/SalesItem'))
-const CancelRequests       = lazy(() => import('./pages/CancelRequests'))
-const StockManagement      = lazy(() => import('./pages/StockManagement'))
-const Credit               = lazy(() => import('./pages/Credit'))
-const ProductCostManagement = lazy(() => import('./pages/ProductCostManagement'))
-const HelpSupport          = lazy(() => import('./pages/HelpSupport'))
-const Employees            = lazy(() => import('./pages/Employees'))
-const AttendanceTracker    = lazy(() => import('./pages/AttendanceTracker'))
-const AttendanceReports    = lazy(() => import('./pages/AttendanceReports'))
-const TodayAttendance      = lazy(() => import('./pages/TodayAttendance'))
-const Payroll              = lazy(() => import('./pages/Payroll'))
-const SalarySpreadsheet    = lazy(() => import('./pages/SalarySpreadsheet'))
-const SalaryLogs           = lazy(() => import('./pages/SalaryLogs'))
-const Logs                 = lazy(() => import('./pages/Logs'))
-const EditAttendanceLogs   = lazy(() => import('./pages/EditAttendanceLogs'))
-const EmployeePortal       = lazy(() => import('./pages/EmployeePortal'))
-const InternalBranch       = lazy(() => import('./pages/InternalBranch'))
-const StoreManagement      = lazy(() => import('./pages/StoreManagement/StoreManagement'))
+const Login                = lazyPage(() => import('./pages/Login'))
+const Dashboard            = lazyPage(() => import('./pages/Dashboard'))
+const POS                  = lazyPage(() => import('./pages/POS'))
+const Inventory            = lazyPage(() => import('./pages/Inventory'))
+const Reports              = lazyPage(() => import('./pages/Reports'))
+const HoldPayments         = lazyPage(() => import('./pages/HoldPayments'))
+const HeldDeliveries       = lazyPage(() => import('./pages/HeldDeliveries'))
+const Settings             = lazyPage(() => import('./pages/Settings'))
+const SalesItem            = lazyPage(() => import('./pages/SalesItem'))
+const CancelRequests       = lazyPage(() => import('./pages/CancelRequests'))
+const StockManagement      = lazyPage(() => import('./pages/StockManagement'))
+const Credit               = lazyPage(() => import('./pages/Credit'))
+const ProductCostManagement = lazyPage(() => import('./pages/ProductCostManagement'))
+const HelpSupport          = lazyPage(() => import('./pages/HelpSupport'))
+const Employees            = lazyPage(() => import('./pages/Employees'))
+const AttendanceTracker    = lazyPage(() => import('./pages/AttendanceTracker'))
+const AttendanceReports    = lazyPage(() => import('./pages/AttendanceReports'))
+const TodayAttendance      = lazyPage(() => import('./pages/TodayAttendance'))
+const Payroll              = lazyPage(() => import('./pages/Payroll'))
+const SalarySpreadsheet    = lazyPage(() => import('./pages/SalarySpreadsheet'))
+const SalaryLogs           = lazyPage(() => import('./pages/SalaryLogs'))
+const Logs                 = lazyPage(() => import('./pages/Logs'))
+const EditAttendanceLogs   = lazyPage(() => import('./pages/EditAttendanceLogs'))
+const EmployeePortal       = lazyPage(() => import('./pages/EmployeePortal'))
+const InternalBranch       = lazyPage(() => import('./pages/InternalBranch'))
+const StoreManagement      = lazyPage(() => import('./pages/StoreManagement/StoreManagement'))
 
 // Minimal full-screen spinner shown while a page chunk is loading
 function PageLoader() {

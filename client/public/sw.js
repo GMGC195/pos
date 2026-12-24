@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pizza-shop-v11';
+const CACHE_NAME = 'pizza-shop-v12';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -35,10 +35,22 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+function isHtml(response) {
+  return (response && response.headers.get('content-type') || '').includes('text/html');
+}
+
+function isPageRequest(request) {
+  const path = new URL(request.url).pathname;
+  return request.mode === 'navigate' || path === '/' || path === '/index.html';
+}
+
 // Helper: safe cache put with size-limiting and quota error handling
 function safeCachePut(request, response) {
   if (request.method !== 'GET') return;
   if (!response || response.status !== 200) return;
+  // Never store an HTML page under a JS/CSS/image URL (a missing file is answered with
+  // index.html by the host; caching that would break the app until the cache is cleared)
+  if (isHtml(response) && !isPageRequest(request)) return;
 
   try {
     caches.open(CACHE_NAME).then(async (cache) => {
@@ -144,9 +156,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // ── Stale-while-revalidate for static assets ──────────────────────────────
+  // ── Hashed build files (/assets/*): network first, cache only real files ──
+  // Their names change with every deploy, so a stale copy is never useful.
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResponse) => {
+          safeCachePut(event.request, networkResponse.clone());
+          return networkResponse;
+        })
+        .catch(() => caches.match(event.request).then(cached => cached && !isHtml(cached) ? cached : Response.error()))
+    );
+    return;
+  }
+
+  // ── Stale-while-revalidate for other static files ─────────────────────────
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
+      if (cachedResponse && isHtml(cachedResponse) && !isPageRequest(event.request)) {
+        cachedResponse = null; // an HTML page stored under a file URL by an older SW
+      }
       if (cachedResponse) {
         fetch(event.request).then((networkResponse) => {
           safeCachePut(event.request, networkResponse.clone());

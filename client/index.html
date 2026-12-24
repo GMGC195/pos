@@ -7,6 +7,20 @@
     <meta name="description" content="AL RAWAQ — Pakistan Restaurant. Premium Restaurant ERP System for Point of Sale, Inventory, Reports & more." />
     <meta name="theme-color" content="#103C43" />
     <title>AL RAWAQ — Pakistan Restaurant</title>
+    <script>
+      // If a JS/CSS file of this page cannot load (page from an older deploy), reload once
+      // to get the current page. Guarded so it cannot loop.
+      window.addEventListener('error', function (e) {
+        var el = e.target, src = el && (el.src || el.href);
+        if (!src || !/\/assets\//.test(src) || !(el.tagName === 'SCRIPT' || el.tagName === 'LINK')) return;
+        try {
+          var last = Number(sessionStorage.getItem('staleBuildReloadAt') || 0);
+          if (Date.now() - last < 30000) return;
+          sessionStorage.setItem('staleBuildReloadAt', String(Date.now()));
+        } catch (err) { return; }
+        location.reload();
+      }, true);
+    </script>
   </head>
   <body>
     <div id="root"></div>
