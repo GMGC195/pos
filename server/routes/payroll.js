@@ -5437,4 +5437,6 @@ router.post('/test-cloud-slip', authenticateToken, async (req, res) => {
   }
 });
 
+// The same calculation for My Portal (routes/employeePortal.js)
+router.computeMonthlyPayrollReport = computeMonthlyPayrollReport;
 module.exports = router;

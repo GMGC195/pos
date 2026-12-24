@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import axios from '../api';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -153,6 +153,16 @@ const calculateShiftScheduleDetailsClient = ({
   };
 };
 
+// Kind of a Khata entry for the employee
+const txLabel = (t, isDebit) => {
+  if (t.type === 'ORDER_CANCELLED') return 'Order Cancelled';
+  if (t.type === 'PAYMENT_CANCELLED') return 'Payment Cancelled';
+  if (t.classification === 'Salary Deduction' || t.payment_method === 'Salary Deduction') return 'Salary Deduction';
+  if (t.classification && /transfer/i.test(t.classification)) return t.classification;
+  if (t.type === 'CREDIT_ORDER') return 'Order';
+  return isDebit ? 'Charge' : 'Payment';
+};
+
 export default function EmployeePortal() {
   const { user } = useAuth();
 
@@ -165,6 +175,7 @@ export default function EmployeePortal() {
   // Data States
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [notLinked, setNotLinked] = useState(false);
   const [profile, setProfile] = useState(null);
   const [attendanceData, setAttendanceData] = useState(null);
   const [payrollData, setPayrollData] = useState(null);
@@ -221,14 +232,18 @@ export default function EmployeePortal() {
   }, []);
 
   // Fetch all employee portal data
-  const loadData = async (isManualRefresh = false) => {
-    if (!profile) setLoading(true);
-    else setRefreshing(true);
+  // silent: an automatic reload after the Admin changed something (no spinner, no error toast)
+  const loadData = async (isManualRefresh = false, silent = false) => {
+    if (!silent) {
+      if (!profile) setLoading(true);
+      else setRefreshing(true);
+    }
 
     try {
       // 1. Load profile
       const profRes = await axios.get('/api/employee-portal/me');
       setProfile(profRes.data);
+      setNotLinked(false);
 
       const empId = profRes.data?.id;
 
@@ -250,15 +265,7 @@ export default function EmployeePortal() {
           params: { month: selectedMonth }
         });
         if (khataRes.data) {
-          setKhataData({
-            is_registered: true,
-            current_outstanding_balance: parseFloat(khataRes.data.current_outstanding_balance || 0),
-            this_month_khata: parseFloat(khataRes.data.this_month_khata || 0),
-            prev_month_remaining_khata: parseFloat(khataRes.data.prev_month_remaining_khata || 0),
-            total_purchases: parseFloat(khataRes.data.total_purchases || 0),
-            total_payments: parseFloat(khataRes.data.total_payments || 0),
-            transactions: khataRes.data.transactions || []
-          });
+          setKhataData({ ...khataRes.data, transactions: khataRes.data.transactions || [] });
         }
       } catch (kErr) {
         console.warn('Khata fetch notice:', kErr);
@@ -294,8 +301,12 @@ export default function EmployeePortal() {
       }
 
     } catch (err) {
-      console.error('Error loading employee portal data:', err);
-      toast.error(err.response?.data?.error || 'Failed to load employee details');
+      if (err.response?.data?.code === 'NOT_LINKED') {
+        setNotLinked(true);
+      } else if (!silent) {
+        console.error('Error loading employee portal data:', err);
+        toast.error(err.response?.data?.error || 'Failed to load employee details');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -304,6 +315,37 @@ export default function EmployeePortal() {
 
   useEffect(() => {
     loadData();
+  }, [selectedMonth]);
+
+  // Live updates: a cheap check every 10 seconds (and when the page is shown again) whether
+  // any record of this employee changed - attendance, payroll, payments, adjustments, carry
+  // forwards or Khata. Only then is everything reloaded.
+  const versionRef = useRef(null);
+  useEffect(() => {
+    versionRef.current = null;
+    let stopped = false;
+    const check = async () => {
+      if (document.hidden) return;
+      try {
+        const { data } = await axios.get('/api/employee-portal/version');
+        if (stopped) return;
+        if (versionRef.current && data.version !== versionRef.current) loadData(false, true);
+        versionRef.current = data.version;
+      } catch {
+        // tried again at the next check
+      }
+    };
+    check();
+    const timer = setInterval(check, 10000);
+    const onShow = () => { if (!document.hidden) check(); };
+    document.addEventListener('visibilitychange', onShow);
+    window.addEventListener('focus', onShow);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onShow);
+      window.removeEventListener('focus', onShow);
+    };
   }, [selectedMonth]);
 
   // Attendance Action Handlers (Match My Attendance business logic)
@@ -552,6 +594,18 @@ export default function EmployeePortal() {
   );
   const isOnBreak = Boolean(todaySession?.on_break);
 
+  if (notLinked) {
+    return (
+      <div style={{ maxWidth: 560, margin: '60px auto', padding: 20, textAlign: 'center', background: 'var(--surface)', border: '1px solid var(--surface-3)', borderRadius: 14 }}>
+        <AlertCircle size={28} color="#b45309" />
+        <h3 style={{ margin: '10px 0 6px', fontSize: 16, fontWeight: 800, color: 'var(--text)' }}>Your account is not linked to an employee</h3>
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--text-muted)' }}>
+          Ask the Admin to link this login to your employee record (Settings → Users → Linked Employee). Your attendance, salary and Khata will then show here.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="employee-portal-container" style={{
       maxWidth: 1200,
@@ -733,6 +787,14 @@ export default function EmployeePortal() {
             gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
             gap: 10
           }}>
+            {attendanceData?.today && (
+              <div style={{ background: 'var(--surface)', border: '1.5px solid var(--surface-3)', padding: '12px 14px', borderRadius: 10 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700, display: 'block' }}>Today</span>
+                <div style={{ fontSize: 17, fontWeight: 900, marginTop: 2, color: attendanceData.today.status === 'Not Marked' ? '#b91c1c' : (attendanceData.today.status === 'Leave' ? '#b45309' : '#15803d') }}>
+                  {attendanceData.today.status}
+                </div>
+              </div>
+            )}
             <div style={{ background: '#f0fdf4', border: '1.5px solid #bbf7d0', padding: '12px 14px', borderRadius: 10 }}>
               <span style={{ fontSize: 11, color: '#166534', fontWeight: 700, display: 'block' }}>Present Days</span>
               <div style={{ fontSize: 20, fontWeight: 900, color: '#15803d', marginTop: 2 }}>
@@ -742,13 +804,19 @@ export default function EmployeePortal() {
             <div style={{ background: '#fef2f2', border: '1.5px solid #fecaca', padding: '12px 14px', borderRadius: 10 }}>
               <span style={{ fontSize: 11, color: '#991b1b', fontWeight: 700, display: 'block' }}>Absent Days</span>
               <div style={{ fontSize: 20, fontWeight: 900, color: '#b91c1c', marginTop: 2 }}>
-                {attendanceData?.stats?.absent_days || 0}
+                {attendanceData?.stats?.absent_days ?? '—'}
               </div>
             </div>
             <div style={{ background: '#fffbeb', border: '1.5px solid #fde68a', padding: '12px 14px', borderRadius: 10 }}>
               <span style={{ fontSize: 11, color: '#92400e', fontWeight: 700, display: 'block' }}>Leaves</span>
               <div style={{ fontSize: 20, fontWeight: 900, color: '#b45309', marginTop: 2 }}>
                 {attendanceData?.stats?.leaves || 0}
+              </div>
+            </div>
+            <div style={{ background: '#fdf2f8', border: '1.5px solid #fbcfe8', padding: '12px 14px', borderRadius: 10 }}>
+              <span style={{ fontSize: 11, color: '#9d174d', fontWeight: 700, display: 'block' }}>Late Days</span>
+              <div style={{ fontSize: 20, fontWeight: 900, color: '#be185d', marginTop: 2 }}>
+                {attendanceData?.stats?.late_days || 0}
               </div>
             </div>
             <div style={{ background: '#eff6ff', border: '1.5px solid #bfdbfe', padding: '12px 14px', borderRadius: 10 }}>
@@ -1388,7 +1456,53 @@ export default function EmployeePortal() {
                 {CURRENCY} {parseFloat(payrollData?.payroll?.net_salary || 0).toFixed(2)}
               </div>
             </div>
+            <div style={{ background: '#f0fdf4', border: '1.5px solid #bbf7d0', padding: '12px 14px', borderRadius: 10 }}>
+              <span style={{ fontSize: 11, color: '#166534', fontWeight: 700, display: 'block' }}>Salary Paid</span>
+              <div style={{ fontSize: 18, fontWeight: 900, color: '#15803d', marginTop: 2 }}>
+                {CURRENCY} {parseFloat(payrollData?.payroll?.paid_amount || 0).toFixed(2)}
+              </div>
+            </div>
+            <div style={{ background: '#fff7ed', border: '1.5px solid #fed7aa', padding: '12px 14px', borderRadius: 10 }}>
+              <span style={{ fontSize: 11, color: '#9a3412', fontWeight: 700, display: 'block' }}>Remaining Salary</span>
+              <div style={{ fontSize: 18, fontWeight: 900, color: '#c2410c', marginTop: 2 }}>
+                {CURRENCY} {parseFloat(payrollData?.payroll?.remaining_salary || 0).toFixed(2)}
+              </div>
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 600 }}>{payrollData?.payroll?.status || 'Pending'}</span>
+            </div>
           </div>
+
+          {payrollData && payrollData.in_payroll === false && (
+            <div style={{ padding: 12, borderRadius: 10, background: 'var(--surface-2)', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              You are not in the payroll of {selectedMonth}.
+            </div>
+          )}
+
+          {/* Salary calculation, line by line as in Payroll */}
+          {payrollData?.lines?.length > 0 && (
+            <div style={{ background: 'var(--surface)', borderRadius: 14, border: '1px solid var(--surface-3)', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--text)' }}>Salary Calculation ({selectedMonth})</h3>
+              <div style={{ display: 'flex', flexDirection: 'column', fontSize: 12.5 }}>
+                {payrollData.lines.map(l => (
+                  <div key={l.key} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '7px 0', borderBottom: '1px dashed var(--surface-3)' }}>
+                    <span style={{ color: 'var(--text-secondary)' }}>{l.label}</span>
+                    <strong style={{ color: l.amount < 0 ? '#b91c1c' : 'var(--text)', whiteSpace: 'nowrap' }}>
+                      {l.amount < 0 ? '-' : ''}{CURRENCY} {Math.abs(l.amount).toFixed(2)}
+                    </strong>
+                  </div>
+                ))}
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '8px 0 0', fontSize: 13.5 }}>
+                  <strong>Net Salary</strong>
+                  <strong style={{ color: '#1d4ed8' }}>{CURRENCY} {parseFloat(payrollData?.payroll?.net_salary || 0).toFixed(2)}</strong>
+                </div>
+                {(payrollData?.payroll?.carried_forward || 0) !== 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '4px 0 0', color: 'var(--text-muted)' }}>
+                    <span>Carried forward to next month</span>
+                    <strong>{CURRENCY} {parseFloat(payrollData.payroll.carried_forward).toFixed(2)}</strong>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Overtime Details Card */}
           <div style={{
@@ -1435,6 +1549,37 @@ export default function EmployeePortal() {
               </div>
             </div>
           </div>
+
+          {/* Monthly payroll history (as saved by Payroll) */}
+          {payrollData?.history?.length > 0 && (
+            <div style={{ background: 'var(--surface)', borderRadius: 14, border: '1px solid var(--surface-3)', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--text)' }}>Monthly Payroll History</h3>
+              <div style={{ width: '100%', overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 12.5, minWidth: 420 }}>
+                  <thead>
+                    <tr style={{ background: 'var(--surface-2)' }}>
+                      <th style={{ padding: '7px 8px' }}>Month</th>
+                      <th style={{ padding: '7px 8px', textAlign: 'right' }}>Net</th>
+                      <th style={{ padding: '7px 8px', textAlign: 'right' }}>Paid</th>
+                      <th style={{ padding: '7px 8px', textAlign: 'right' }}>Remaining</th>
+                      <th style={{ padding: '7px 8px' }}>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {payrollData.history.map(h => (
+                      <tr key={h.month} style={{ borderBottom: '1px solid var(--surface-2)' }}>
+                        <td style={{ padding: '7px 8px', fontWeight: 700 }}>{h.month}</td>
+                        <td style={{ padding: '7px 8px', textAlign: 'right' }}>{h.net_salary.toFixed(2)}</td>
+                        <td style={{ padding: '7px 8px', textAlign: 'right', color: '#15803d' }}>{h.paid_amount.toFixed(2)}</td>
+                        <td style={{ padding: '7px 8px', textAlign: 'right', color: '#c2410c' }}>{h.remaining.toFixed(2)}</td>
+                        <td style={{ padding: '7px 8px' }}>{h.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Payment History & Adjustments */}
           <div style={{
@@ -1526,7 +1671,27 @@ export default function EmployeePortal() {
                 {CURRENCY} {parseFloat(khataData?.total_purchases || 0).toFixed(2)}
               </div>
             </div>
+
+            <div style={{ background: 'var(--surface)', border: '1.5px solid var(--surface-3)', padding: '12px 14px', borderRadius: 10 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700, display: 'block' }}>Payments / Deductions</span>
+              <div style={{ fontSize: 18, fontWeight: 800, color: '#15803d', marginTop: 2 }}>
+                {CURRENCY} {parseFloat(khataData?.total_payments || 0).toFixed(2)}
+              </div>
+            </div>
+
+            <div style={{ background: 'var(--surface)', border: '1.5px solid var(--surface-3)', padding: '12px 14px', borderRadius: 10 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700, display: 'block' }}>Opening → Closing</span>
+              <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--text)', marginTop: 4 }}>
+                {parseFloat(khataData?.opening_balance || 0).toFixed(2)} → {parseFloat(khataData?.closing_balance || 0).toFixed(2)}
+              </div>
+            </div>
           </div>
+
+          {khataData?.is_registered === false && (
+            <div style={{ padding: 12, borderRadius: 10, background: 'var(--surface-2)', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              No Khata account is linked to you yet. The Admin links it in Khata (Employee account).
+            </div>
+          )}
 
           {/* Transactions List */}
           <div style={{
@@ -1579,7 +1744,7 @@ export default function EmployeePortal() {
                                 color: isSettlement ? '#3730a3' : (isDebit ? '#c2410c' : '#15803d'),
                                 marginRight: 6
                               }}>
-                                {isSettlement ? 'Settlement Notice' : (isDebit ? 'Purchase' : 'Payment')}
+                                {isSettlement ? 'Settlement Notice' : txLabel(t, isDebit)}
                               </span>
                               <span style={{ color: 'var(--text-secondary)' }}>
                                 {t.comments || (t.slip_number ? `Order #${t.slip_number}` : (t.type || 'Transaction'))}
@@ -1626,7 +1791,7 @@ export default function EmployeePortal() {
                             background: isSettlement ? '#e0e7ff' : (isDebit ? '#ffedd5' : '#dcfce7'),
                             color: isSettlement ? '#3730a3' : (isDebit ? '#c2410c' : '#15803d')
                           }}>
-                            {isSettlement ? 'Settlement' : (isDebit ? 'Purchase' : 'Payment')}
+                            {isSettlement ? 'Settlement' : txLabel(t, isDebit)}
                           </span>
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>

@@ -1184,12 +1184,13 @@ app.use('/api/stock', require('./routes/stock'));
 app.use('/api/upload', require('./routes/upload'));
 app.use('/api/recipes', require('./routes/recipes'));
 app.use('/api/support', require('./routes/support'));
-app.use('/api/employees', require('./routes/employees'));
-app.use('/api/attendance', require('./routes/attendance'));
-app.use('/api/payroll', require('./routes/payroll'));
+const { employeeScope } = require('./middleware/employeeScope'); // Employee accounts: own records only
+app.use('/api/employees', employeeScope.employees, require('./routes/employees'));
+app.use('/api/attendance', employeeScope.attendance, require('./routes/attendance'));
+app.use('/api/payroll', employeeScope.payroll, require('./routes/payroll'));
 app.use('/api/tables', require('./routes/tables'));
 app.use('/api/settings', require('./routes/settings'));
-app.use('/api/credit', require('./routes/credit'));
+app.use('/api/credit', employeeScope.credit, require('./routes/credit'));
 app.use('/api/employee-portal', require('./routes/employeePortal'));
 app.use('/api/logs', require('./routes/activityLogs').router);
 app.use('/api/activity-logs', require('./routes/activityLogs').router);

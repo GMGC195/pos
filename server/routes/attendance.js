@@ -3,6 +3,7 @@ const router = express.Router();
 const pool = require('../db');
 const { authenticateToken } = require('../middleware/auth');
 const { clampBreakLogsToDutyWindow } = require('../utils/attendanceHelper');
+const { resolveEmployeeId } = require('../utils/employeeIdentity');
 
 let lastIo = null;
 
@@ -174,13 +175,7 @@ router.get('/notifications', authenticateToken, async (req, res) => {
     // Find if the logged-in user is an employee
     let employeeId = null;
     if (userRole === 'employee') {
-      const empRes = await pool.query(
-        `SELECT id FROM employees WHERE LOWER(name) = LOWER($1) OR LOWER(employee_id) = LOWER($1)`,
-        [username]
-      );
-      if (empRes.rows.length > 0) {
-        employeeId = empRes.rows[0].id;
-      }
+      employeeId = await resolveEmployeeId(pool, req.user);
     }
 
     // Query active sessions running for more than 15 hours
@@ -320,7 +315,7 @@ router.get('/notifications', authenticateToken, async (req, res) => {
 
       // 2. Late or Absent status for today
       const todayRes = await pool.query(
-        `SELECT attendance_status FROM employee_attendance 
+        `SELECT status AS attendance_status FROM employee_attendance 
          WHERE employee_id = $1 AND DATE(check_in) = CURRENT_DATE`,
         [employeeId]
       );
@@ -339,7 +334,8 @@ router.get('/notifications', authenticateToken, async (req, res) => {
       } else {
         // Not checked in today, check if absent
         const empDataRes = await pool.query(`SELECT shift FROM employees WHERE id = $1`, [employeeId]);
-        const shiftsRes = await pool.query(`SELECT name, start_time, end_time FROM shifts`);
+        // Older databases have no shifts table: then there is simply no absent warning
+        const shiftsRes = await pool.query(`SELECT name, start_time, end_time FROM shifts`).catch(() => ({ rows: [] }));
         
         if (empDataRes.rows.length > 0) {
           const empShift = empDataRes.rows[0].shift;
@@ -431,7 +427,11 @@ router.get('/today', authenticateToken, async (req, res) => {
     `;
     const queryParams = [];
     const userRole = req.user.role?.toLowerCase();
-    if (userRole === 'operator') {
+    if (userRole === 'employee') {
+      // An employee gets only its own row
+      queryStr += ` AND e.id = $1`;
+      queryParams.push(await resolveEmployeeId(pool, req.user) || 0);
+    } else if (userRole === 'operator') {
       if (req.user.shift) {
         queryStr += ` AND COALESCE(e.shift, 'Day') = ANY($1)`;
         queryParams.push(req.user.shift.split(',').map(s => s.trim()));
@@ -2014,17 +2014,10 @@ router.get('/edited-logs', authenticateToken, async (req, res) => {
 
 // Get personal attendance stats for currently logged in employee
 router.get('/personal-stats', authenticateToken, async (req, res) => {
-  const usernameLower = req.user.username.toLowerCase();
   
   try {
     // Find employee by employee_id linkage or employee_code or by name
-    const empRes = await pool.query(
-      `SELECT * FROM employees 
-       WHERE id = (SELECT employee_id FROM users WHERE id = $1)
-          OR LOWER(employee_id) = $2 
-          OR LOWER(name) = $2`,
-      [req.user.id, usernameLower]
-    );
+    const empRes = await pool.query('SELECT * FROM employees WHERE id = $1', [await resolveEmployeeId(pool, req.user) || 0]);
     
     if (empRes.rows.length === 0) {
       return res.status(404).json({ error: 'Employee profile not found' });
@@ -2160,8 +2153,8 @@ router.post('/edit-requests', authenticateToken, async (req, res) => {
     // Find employee_id from current user
     const username = req.user.username;
     const empRes = await pool.query(
-      `SELECT id FROM employees WHERE LOWER(name) = LOWER($1) OR LOWER(employee_id) = LOWER($1) OR id = (SELECT employee_id FROM users WHERE id = $2)`,
-      [username, req.user.id]
+      'SELECT id FROM employees WHERE id = $1',
+      [await resolveEmployeeId(pool, req.user) || 0]
     );
 
     if (empRes.rows.length === 0) {
@@ -2229,8 +2222,8 @@ router.get('/edit-requests', authenticateToken, async (req, res) => {
     if (req.query.my_requests === 'true') {
       // Show user's own employee requests regardless of role
       const empRes = await pool.query(
-        `SELECT id FROM employees WHERE LOWER(name) = LOWER($1) OR LOWER(employee_id) = LOWER($1) OR id = (SELECT employee_id FROM users WHERE id = $2)`,
-        [username, req.user.id]
+        'SELECT id FROM employees WHERE id = $1',
+        [await resolveEmployeeId(pool, req.user) || 0]
       );
       if (empRes.rows.length === 0) {
         return res.json([]);
@@ -2257,8 +2250,8 @@ router.get('/edit-requests', authenticateToken, async (req, res) => {
       // Employee role: show their own requests
       // Find employee ID
       const empRes = await pool.query(
-        `SELECT id FROM employees WHERE LOWER(name) = LOWER($1) OR LOWER(employee_id) = LOWER($1) OR id = (SELECT employee_id FROM users WHERE id = $2)`,
-        [username, req.user.id]
+        'SELECT id FROM employees WHERE id = $1',
+        [await resolveEmployeeId(pool, req.user) || 0]
       );
       if (empRes.rows.length === 0) {
         return res.json([]);

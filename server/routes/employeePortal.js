@@ -2,45 +2,61 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../db');
 const { authenticateToken } = require('../middleware/auth');
+const { resolveEmployeeId } = require('../utils/employeeIdentity');
+const { clampBreakLogsToDutyWindow } = require('../utils/attendanceHelper');
+const payrollRouter = require('./payroll');
+const creditRouter = require('./credit');
 
 router.use(express.json());
 router.use(authenticateToken);
 
-// KSA Current Month Helper (UTC+3)
-const getKsaCurrentMonthStr = () => {
-  const now = new Date();
-  const ksaDate = new Date(now.getTime() + (3 * 60 + now.getTimezoneOffset()) * 60000);
-  const year = ksaDate.getFullYear();
-  const month = String(ksaDate.getMonth() + 1).padStart(2, '0');
-  return `${year}-${month}`;
-};
+// My Portal shows the signed-in employee the same records the Admin sees for that employee:
+// attendance from employee_attendance, salary from the Payroll calculation
+// (computeMonthlyPayrollReport) and Khata from the Khata ledger. Nothing is calculated
+// separately here, and the employee always comes from the signed-in account, never from
+// an id in the request.
 
-// Helper: strictly resolve logged-in employee record
+const TZ = 'Asia/Riyadh';
+const ksaParts = (d = new Date()) => Object.fromEntries(
+  new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(d).filter(p => p.type !== 'literal').map(p => [p.type, p.value])
+);
+const ksaToday = () => { const p = ksaParts(); return `${p.year}-${p.month}-${p.day}`; };
+const getKsaCurrentMonthStr = () => ksaToday().slice(0, 7);
+const ksaTime = (t) => t ? new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(t)) : null;
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const monthOf = (q, fallback) => (typeof q === 'string' && MONTH_RE.test(q.trim()) ? q.trim() : fallback);
+
 async function getAuthEmployee(user) {
-  let empId = user?.employee_id;
-  if (!empId) {
-    const uRes = await pool.query('SELECT employee_id FROM users WHERE id = $1', [user.id]);
-    empId = uRes.rows[0]?.employee_id;
-  }
+  const empId = await resolveEmployeeId(pool, user);
   if (!empId) return null;
   const empRes = await pool.query('SELECT * FROM employees WHERE id = $1', [empId]);
   return empRes.rows[0] || null;
 }
 
+const NOT_LINKED = { error: 'This account is not linked to an employee yet. Ask the Admin to link it under Users.', code: 'NOT_LINKED' };
+
+// The Payroll row of this employee and month, exactly as the Payroll page calculates it
+// (read only: skipSync leaves the saved records alone).
+async function payrollRowOf(empId, month) {
+  const rows = await payrollRouter.computeMonthlyPayrollReport(month, null, { employeeId: Number(empId), skipSync: true });
+  return rows.find(r => Number(r.id) === Number(empId)) || null;
+}
+
+async function khataAccountOf(empId) {
+  const res = await pool.query('SELECT * FROM credit_customers WHERE employee_id = $1 ORDER BY id LIMIT 1', [empId]);
+  return res.rows[0] || null;
+}
+
 // --------------------------------------------------------------------------
-// 1. GET /api/employee-portal/me - Profile
+// GET /api/employee-portal/me - Profile
 // --------------------------------------------------------------------------
 router.get('/me', async (req, res) => {
   try {
     const emp = await getAuthEmployee(req.user);
-    if (!emp) {
-      return res.status(404).json({ error: 'No employee record linked to this user account.' });
-    }
-
-    // Check if employee is registered in Khata
-    const khataRes = await pool.query('SELECT id, balance, status FROM credit_customers WHERE employee_id = $1', [emp.id]);
-    const khataCust = khataRes.rows[0] || null;
-
+    if (!emp) return res.status(404).json(NOT_LINKED);
+    const khataCust = await khataAccountOf(emp.id);
     res.json({
       id: emp.id,
       employee_id: emp.employee_id || `EMP-${String(emp.id).padStart(4, '0')}`,
@@ -56,10 +72,7 @@ router.get('/me', async (req, res) => {
       created_at: emp.created_at,
       is_khata_registered: !!khataCust,
       khata_balance: khataCust ? parseFloat(khataCust.balance || 0) : 0,
-      user: {
-        username: req.user.username,
-        role: req.user.role
-      }
+      user: { username: req.user.username, role: req.user.role }
     });
   } catch (err) {
     console.error('Error in employee-portal/me:', err);
@@ -68,115 +81,146 @@ router.get('/me', async (req, res) => {
 });
 
 // --------------------------------------------------------------------------
-// 2. GET /api/employee-portal/attendance - My Attendance
+// GET /api/employee-portal/version?month= - changes whenever any record of this employee
+// changes, so the portal reloads only then (attendance, payroll, payments, adjustments,
+// carry forwards, Khata).
 // --------------------------------------------------------------------------
+const FINGERPRINTS = [
+  ['employees', 'SELECT md5(t::text) FROM employees t WHERE id = $1'],
+  ['employee_attendance', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_attendance t WHERE employee_id = $1"],
+  ['employee_payroll_records', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_payroll_records t WHERE employee_id = $1"],
+  ['employee_payroll_payments', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_payroll_payments t WHERE employee_id = $1"],
+  ['employee_financial_adjustments', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_financial_adjustments t WHERE employee_id = $1"],
+  ['employee_recurring_adjustments', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_recurring_adjustments t WHERE employee_id = $1"],
+  ['employee_carry_forwards', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM employee_carry_forwards t WHERE employee_id = $1"],
+  ['employee_payroll_settings', "SELECT md5(COALESCE(string_agg(t::text, '|'), '')) FROM employee_payroll_settings t WHERE employee_id = $1"],
+  ['attendance_edit_requests', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM attendance_edit_requests t WHERE employee_id = $1"],
+  ['credit_customers', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM credit_customers t WHERE employee_id = $1"],
+  ['credit_transactions', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.id), '')) FROM credit_transactions t WHERE credit_customer_id IN (SELECT id FROM credit_customers WHERE employee_id = $1)"],
+  ['payroll_settings', "SELECT md5(COALESCE(string_agg(t::text, '|' ORDER BY t.key), '')) FROM payroll_settings t WHERE $1::int IS NOT NULL"],
+];
+router.get('/version', async (req, res) => {
+  try {
+    const empId = await resolveEmployeeId(pool, req.user);
+    if (!empId) return res.json({ version: 'not-linked' });
+    const present = await pool.query('SELECT relname FROM pg_class WHERE relkind = \'r\' AND relname = ANY($1)', [FINGERPRINTS.map(f => f[0])]);
+    const have = new Set(present.rows.map(r => r.relname));
+    const parts = [String(empId), ksaToday()];
+    for (const [table, sql] of FINGERPRINTS) {
+      if (!have.has(table)) continue;
+      // One table that is older than expected must not stop the others
+      const r = await pool.query(sql, [empId]).catch(() => null);
+      parts.push(r ? Object.values(r.rows[0] || {})[0] || '' : 'x');
+    }
+    res.json({ version: parts.join('.') });
+  } catch (err) {
+    console.error('Error in employee-portal/version:', err);
+    res.status(500).json({ error: 'Failed to check for changes' });
+  }
+});
+
+// --------------------------------------------------------------------------
+// GET /api/employee-portal/attendance?month= - My Attendance
+// --------------------------------------------------------------------------
+function sessionOf(s) {
+  const shiftHours = parseFloat(s.shift_hours || s.emp_shift_hours || 12);
+  let hours = 0;
+  let breakSecs = parseInt(s.total_break_duration_seconds, 10) || 0;
+  if (s.status !== 'Holiday' && s.status !== 'Leave' && s.check_in) {
+    const logs = Array.isArray(s.break_logs) ? s.break_logs : (typeof s.break_logs === 'string' ? JSON.parse(s.break_logs || '[]') : []);
+    const inMs = new Date(s.check_in).getTime();
+    const outMs = s.check_out ? new Date(s.check_out).getTime() : Date.now();
+    // Same break rule as the Attendance reports
+    if (logs.length > 0 && s.check_out) breakSecs = clampBreakLogsToDutyWindow(logs, s.check_in, s.check_out).totalBreakSecs;
+    else breakSecs = Math.min(breakSecs, Math.max(0, Math.floor((outMs - inMs) / 1000)));
+    hours = Math.max(0, (outMs - inMs - breakSecs * 1000) / 3600000);
+  }
+  return {
+    id: s.id,
+    date: s.date,
+    status: s.status || 'Present',
+    check_in: s.check_in,
+    check_out: s.check_out,
+    check_in_time_formatted: s.status === 'Leave' || s.status === 'Holiday' ? '--:--' : ksaTime(s.check_in),
+    check_out_time_formatted: s.status === 'Leave' || s.status === 'Holiday' ? '--:--' : (s.check_out ? ksaTime(s.check_out) : null),
+    on_break: s.on_break,
+    total_break_duration_seconds: breakSecs,
+    shift_name: s.shift_name,
+    shift_hours: shiftHours,
+    working_hours: round2(hours),
+    overtime_hours: round2(Math.max(0, hours - shiftHours)),
+    remarks: s.remarks,
+    branch: s.branch
+  };
+}
+
+function todayStatusOf(todaySessions) {
+  if (todaySessions.length === 0) return 'Not Marked';
+  const statuses = todaySessions.map(s => s.status);
+  if (statuses.includes('Leave')) return 'Leave';
+  if (statuses.includes('Holiday')) return 'Holiday';
+  const open = todaySessions.some(s => s.check_in && !s.check_out);
+  const late = statuses.includes('Late');
+  if (open) return late ? 'On Duty (Late)' : 'On Duty';
+  return late ? 'Late' : 'Present';
+}
+
 router.get('/attendance', async (req, res) => {
   try {
     const emp = await getAuthEmployee(req.user);
-    if (!emp) {
-      return res.status(404).json({ error: 'No employee record linked to this user account.' });
-    }
+    if (!emp) return res.status(404).json(NOT_LINKED);
+    const month = monthOf(req.query.month, getKsaCurrentMonthStr());
 
-    const month = (req.query.month && req.query.month.trim()) ? req.query.month.trim() : getKsaCurrentMonthStr();
-
-    // Query employee attendance sessions for this month
     const sessionsRes = await pool.query(
-      `SELECT ea.id, ea.employee_id, ea.check_in, ea.check_out, ea.status, ea.on_break, ea.break_start, 
-              ea.total_break_duration_seconds, ea.break_logs, ea.remarks, TO_CHAR(ea.date, 'YYYY-MM-DD') as date, 
-              ea.shift_name, ea.shift_hours, ea.created_by, ea.checked_out_by, COALESCE(ea.branch, e.branch, 'Branch 1') as branch
+      `SELECT ea.id, ea.check_in, ea.check_out, ea.status, ea.on_break, ea.total_break_duration_seconds, ea.break_logs,
+              ea.remarks, TO_CHAR(ea.date, 'YYYY-MM-DD') AS date, ea.shift_name, ea.shift_hours, e.shift_hours AS emp_shift_hours,
+              COALESCE(ea.branch, e.branch, 'Branch 1') AS branch
        FROM employee_attendance ea
        JOIN employees e ON ea.employee_id = e.id
        WHERE ea.employee_id = $1 AND TO_CHAR(ea.date, 'YYYY-MM') = $2
        ORDER BY ea.date ASC, ea.check_in ASC`,
       [emp.id, month]
     );
+    const sessions = sessionsRes.rows.map(sessionOf);
+    const today = ksaToday();
 
-    // Compute session details and daily summaries
-    const daysMap = {};
-    let presents = 0;
-    let absents = 0;
-    let leaves = 0;
-    let holidays = 0;
-    let lateCount = 0;
-    let totalDutyWorkedHours = 0;
-    let onlyOtHours = 0;
-    let otherOtHours = 0;
-    const standardShift = parseFloat(emp.shift_hours || 12.0);
-
-    sessionsRes.rows.forEach(s => {
-      const dKey = s.date;
-      if (!daysMap[dKey]) daysMap[dKey] = [];
-
-      let hoursWorked = 0;
-      if (s.status !== 'Holiday' && s.status !== 'Leave') {
-        const inMs = s.check_in ? new Date(s.check_in).getTime() : 0;
-        const outMs = s.check_out ? new Date(s.check_out).getTime() : (s.check_in ? Date.now() : 0);
-        const breakSecs = parseInt(s.total_break_duration_seconds) || 0;
-        const netMs = outMs - inMs - (breakSecs * 1000);
-        hoursWorked = Math.max(0, netMs / (1000 * 60 * 60));
-      }
-
-      daysMap[dKey].push({
-        ...s,
-        hours_worked: parseFloat(hoursWorked.toFixed(2))
-      });
-    });
-
-    // Calculate monthly totals across dates
-    Object.keys(daysMap).forEach(dKey => {
-      const daySessions = daysMap[dKey];
-      const dayHours = Math.min(24, daySessions.reduce((sum, s) => sum + (s.hours_worked || 0), 0));
-      const firstStatus = daySessions[0]?.status;
-
-      if (firstStatus === 'Holiday') {
-        holidays++;
-      } else if (firstStatus === 'Leave') {
-        leaves++;
-      } else if (dayHours > 0 && dayHours < 6.0) {
-        onlyOtHours += dayHours;
-      } else if (dayHours >= 6.0) {
-        presents++;
-        totalDutyWorkedHours += Math.min(standardShift, dayHours);
-        if (dayHours > standardShift) {
-          otherOtHours += (dayHours - standardShift);
-        }
-      }
-
-      if (daySessions.some(s => s.status === 'Late')) {
-        lateCount++;
-      }
-    });
-
-    // Calculate days in month to determine absents up to current date
-    const [yS, mS] = month.split('-');
-    const totalDaysInMonth = new Date(parseInt(yS, 10), parseInt(mS, 10), 0).getDate();
-    const currentKsaDay = new Date().getDate();
-    const isCurrentMonth = month === getKsaCurrentMonthStr();
-    const elapsedDays = isCurrentMonth ? currentKsaDay : totalDaysInMonth;
-
-    const markedDaysCount = Object.keys(daysMap).length;
-    absents = Math.max(0, elapsedDays - presents - leaves - holidays);
-
-    const totalHoursWorked = Math.round((totalDutyWorkedHours + onlyOtHours + otherOtHours) * 100) / 100;
-    const expectedMonthlyHours = Math.round((totalDaysInMonth * standardShift) * 100) / 100;
-    const attendancePercentage = elapsedDays > 0 ? Math.round((presents / elapsedDays) * 100) : 0;
+    // The monthly totals are the ones the Payroll page uses for this employee
+    const row = await payrollRowOf(emp.id, month);
+    const totalHours = round2(sessions.reduce((s, x) => s + x.working_hours, 0));
+    const stats = row ? {
+      present_days: row.presents,
+      absent_days: row.absents,
+      leaves: row.leaves,
+      paid_leaves: row.paid_leaves,
+      unpaid_leaves: row.unpaid_leaves,
+      holidays: row.holidays,
+      late_days: row.late_days,
+      only_overtime_days: row.only_overtime_days,
+      total_hours: row.actual_hours,
+      overtime_hours: row.net_overtime_hours,
+      expected_hours: row.expected_hours,
+      source: 'payroll'
+    } : {
+      // Not in this month's payroll (inactive for payroll and nothing saved): count the days only
+      present_days: new Set(sessions.filter(s => !['Leave', 'Holiday'].includes(s.status)).map(s => s.date)).size,
+      absent_days: null,
+      leaves: new Set(sessions.filter(s => s.status === 'Leave').map(s => s.date)).size,
+      holidays: new Set(sessions.filter(s => s.status === 'Holiday').map(s => s.date)).size,
+      late_days: new Set(sessions.filter(s => s.status === 'Late').map(s => s.date)).size,
+      total_hours: totalHours,
+      overtime_hours: round2(sessions.reduce((s, x) => s + x.overtime_hours, 0)),
+      source: 'attendance'
+    };
 
     res.json({
       month,
       employee_id: emp.id,
       employee_name: emp.name,
-      metrics: {
-        presents,
-        absents,
-        leaves,
-        holidays,
-        late_arrivals: lateCount,
-        overtime_hours: parseFloat((onlyOtHours + otherOtHours).toFixed(2)),
-        total_hours: totalHoursWorked,
-        expected_hours: expectedMonthlyHours,
-        attendance_percentage: attendancePercentage
-      },
-      daily_records: daysMap
+      today: month === today.slice(0, 7) ? { date: today, status: todayStatusOf(sessions.filter(s => s.date === today)) } : null,
+      stats,
+      metrics: stats,
+      sessions,
+      leave_records: sessions.filter(s => s.status === 'Leave').map(s => ({ date: s.date, remarks: s.remarks }))
     });
   } catch (err) {
     console.error('Error in employee-portal/attendance:', err);
@@ -185,138 +229,105 @@ router.get('/attendance', async (req, res) => {
 });
 
 // --------------------------------------------------------------------------
-// 3. GET /api/employee-portal/payroll - My Salary & Calculation Breakdown
+// GET /api/employee-portal/payroll?month= - My Salary (the Payroll page's figures)
 // --------------------------------------------------------------------------
 router.get('/payroll', async (req, res) => {
   try {
     const emp = await getAuthEmployee(req.user);
-    if (!emp) {
-      return res.status(404).json({ error: 'No employee record linked to this user account.' });
+    if (!emp) return res.status(404).json(NOT_LINKED);
+    const month = monthOf(req.query.month, getKsaCurrentMonthStr());
+    const row = await payrollRowOf(emp.id, month);
+
+    // Earlier months as saved by Payroll (newest first)
+    const historyRes = await pool.query(
+      `SELECT month, base_salary, payable_salary, net_salary, paid_amount, status, khata_deduction,
+              COALESCE(carried_forward_to_next, 0) AS carried_forward_to_next
+       FROM employee_payroll_records WHERE employee_id = $1 ORDER BY month DESC LIMIT 24`,
+      [emp.id]
+    ).catch(() => pool.query(
+      `SELECT month, base_salary, payable_salary, net_salary, paid_amount, status, khata_deduction, 0 AS carried_forward_to_next
+       FROM employee_payroll_records WHERE employee_id = $1 ORDER BY month DESC LIMIT 24`, [emp.id]));
+    const history = historyRes.rows.map(h => {
+      const net = round2(h.net_salary);
+      const paid = round2(h.paid_amount);
+      const carried = round2(h.carried_forward_to_next);
+      return { month: h.month, base_salary: round2(h.base_salary), payable_salary: round2(h.payable_salary), net_salary: net, paid_amount: paid,
+        khata_deduction: round2(h.khata_deduction), carried_forward: carried, remaining: round2(net - paid - carried), status: h.status || 'Pending' };
+    });
+
+    if (!row) {
+      return res.json({ month, employee_id: emp.id, employee_name: emp.name, in_payroll: false, payroll: null, lines: [], payments: [], history });
     }
 
-    const month = (req.query.month && req.query.month.trim()) ? req.query.month.trim() : getKsaCurrentMonthStr();
+    // The salary lines of Payroll's net salary: Payable + adjustments - Khata
+    const known = row.last_month_balance + row.bonus + row.last_month_adjustment - row.advance_deduction - row.internet - row.kafalat;
+    // The selected month as Payroll shows it now (a saved copy can be older)
+    const live = { month, base_salary: row.base_salary, payable_salary: row.payable_salary, net_salary: row.net_salary, paid_amount: row.paid_amount,
+      khata_deduction: row.khata_deduction, carried_forward: row.carried_out, remaining: row.remaining_amount, status: row.status };
+    const at = history.findIndex(h => h.month === month);
+    if (at >= 0) history[at] = live;
+    else if (row.paid_amount > 0 || history.length > 0) { history.push(live); history.sort((x, y) => y.month.localeCompare(x.month)); }
 
-    // 1. Fetch saved payroll record if exists
-    const recordRes = await pool.query(
-      'SELECT * FROM employee_payroll_records WHERE employee_id = $1 AND month = $2',
-      [emp.id, month]
-    );
-    const savedRec = recordRes.rows[0] || null;
+    const lines = [
+      { key: 'payable_salary', label: 'Payable Salary (by attendance)', amount: row.payable_salary },
+      { key: 'last_month_balance', label: 'Previous Month Balance / Carry Forward', amount: row.last_month_balance },
+      { key: 'bonus', label: 'Bonus', amount: row.bonus },
+      { key: 'last_month_adjustment', label: 'Last Month Adjustment', amount: row.last_month_adjustment },
+      { key: 'other', label: 'Other Allowances / Deductions', amount: round2(row.total_adjustments - known) },
+      { key: 'advance_deduction', label: 'Loan / Advance Deduction', amount: -row.advance_deduction },
+      { key: 'kafalat', label: 'Kafalat', amount: -row.kafalat },
+      { key: 'internet', label: 'Internet', amount: -row.internet },
+      { key: 'khata_deduction', label: 'Khata Deduction', amount: -row.khata_deduction },
+    ].map(l => ({ ...l, amount: round2(l.amount) })).filter(l => l.key === 'payable_salary' || l.amount !== 0);
+    const additions = round2(lines.filter(l => l.key !== 'payable_salary' && l.amount > 0).reduce((s, l) => s + l.amount, 0));
+    const lineDeductions = round2(-lines.filter(l => l.amount < 0).reduce((s, l) => s + l.amount, 0));
 
-    // 2. Fetch installment payment logs
-    const payRes = await pool.query(
-      'SELECT id, payment_method, amount, paid_by, notes, created_at FROM employee_payroll_payments WHERE employee_id = $1 AND month = $2 ORDER BY created_at ASC',
-      [emp.id, month]
-    );
-    const paymentLogs = payRes.rows.map(p => ({
-      ...p,
-      amount: parseFloat(p.amount || 0)
+    const payments = (row.payments || []).map(p => ({
+      id: p.id,
+      date: p.created_at ? new Date(p.created_at).toLocaleDateString('en-CA', { timeZone: TZ }) : null,
+      created_at: p.created_at,
+      payment_method: p.payment_method,
+      amount: round2(p.amount),
+      paid_by: p.paid_by,
+      notes: p.notes,
+      status: 'Paid'
     }));
-
-    // 3. Fetch Khata breakdown for this employee
-    let thisMonthKhata = 0;
-    let prevMonthKhata = 0;
-    let totalKhata = 0;
-    let isKhataReg = false;
-
-    const custRes = await pool.query('SELECT id, balance FROM credit_customers WHERE employee_id = $1', [emp.id]);
-    if (custRes.rows.length > 0) {
-      isKhataReg = true;
-      const custId = custRes.rows[0].id;
-      totalKhata = parseFloat(custRes.rows[0].balance || 0);
-
-      const kBreakdown = await pool.query(
-        `SELECT 
-           COALESCE(SUM(CASE 
-             WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1 THEN
-               CASE 
-                 WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-                 WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') AND classification != 'Salary Deduction' THEN -amount
-                 ELSE 0
-               END
-             ELSE 0
-           END), 0) AS this_month_khata,
-           COALESCE(SUM(CASE 
-             WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $1 THEN
-               CASE 
-                 WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-                 WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -amount
-                 ELSE 0
-               END
-             ELSE 0
-           END), 0) AS prev_month_remaining_khata
-         FROM credit_transactions
-         WHERE credit_customer_id = $2`,
-        [month, custId]
-      );
-
-      thisMonthKhata = parseFloat(kBreakdown.rows[0]?.this_month_khata || 0);
-      prevMonthKhata = parseFloat(kBreakdown.rows[0]?.prev_month_remaining_khata || 0);
-    }
-
-    const baseSalary = parseFloat(savedRec?.base_salary || emp.salary || 0);
-    const payableSalary = parseFloat(savedRec?.payable_salary || baseSalary);
-    const bonus = parseFloat(savedRec?.bonus || 0);
-    const advanceDeduction = parseFloat(savedRec?.advance_deduction || 0);
-    const otherAdjustments = parseFloat(savedRec?.other_adjustments || 0);
-    const recurringAdjustments = parseFloat(savedRec?.recurring_adjustments || 0);
-    const kafalat = parseFloat(savedRec?.kafalat || 0);
-    const internet = parseFloat(savedRec?.internet || 0);
-    const lastMonthAdj = parseFloat(savedRec?.last_month_adjustment || 0);
-    const lastMonthBal = parseFloat(savedRec?.last_month_balance || 0);
-
-    const totalAdjustments = Math.round((lastMonthBal + bonus + lastMonthAdj - advanceDeduction - kafalat - internet + otherAdjustments + recurringAdjustments) * 100) / 100;
-    
-    const khataDeduction = savedRec?.khata_deduction !== undefined && savedRec?.khata_deduction !== null
-      ? parseFloat(savedRec.khata_deduction)
-      : Math.round(totalKhata * 100) / 100;
-
-    const netSalary = savedRec?.net_salary !== undefined && savedRec?.net_salary !== null
-      ? parseFloat(savedRec.net_salary)
-      : Math.round((payableSalary + totalAdjustments - khataDeduction) * 100) / 100;
-
-    const cashPaid = parseFloat(savedRec?.cash_paid || 0);
-    const bankPaid = parseFloat(savedRec?.bank_paid || 0);
-    const totalPaid = parseFloat(savedRec?.paid_amount || (cashPaid + bankPaid));
-    const remainingSalary = Math.round((netSalary - totalPaid) * 100) / 100;
-    const status = savedRec?.status || (totalPaid >= netSalary && netSalary > 0 ? 'Paid' : (totalPaid > 0 ? 'Partial' : 'Pending'));
 
     res.json({
       month,
       employee_id: emp.id,
       employee_name: emp.name,
-      base_salary: baseSalary,
-      payable_salary: payableSalary,
-      expected_hours: parseFloat(savedRec?.expected_hours || (parseFloat(emp.shift_hours || 12) * 30).toFixed(2)),
-      actual_hours: parseFloat(savedRec?.actual_hours || 0),
-      overtime_hours: parseFloat(savedRec?.overtime_hours || 0),
-      overtime_amount: parseFloat(savedRec?.overtime_pay || 0),
-      deductions: parseFloat(savedRec?.deductions || 0),
-      adjustments: {
-        last_month_balance: lastMonthBal,
-        bonus,
-        last_month_adjustment: lastMonthAdj,
-        advance_deduction: advanceDeduction,
-        kafalat,
-        internet,
-        other_adjustments: otherAdjustments,
-        recurring_adjustments: recurringAdjustments,
-        total_adjustments: totalAdjustments
+      in_payroll: true,
+      payroll: {
+        base_salary: row.base_salary,
+        payable_salary: row.payable_salary,
+        attendance_deductions: row.deductions,
+        overtime_pay: row.overtime_pay,
+        overtime_amount: row.overtime_pay,
+        total_additions: additions,
+        total_deductions: lineDeductions,
+        total_adjustments: row.total_adjustments,
+        khata_deduction: row.khata_deduction,
+        advance_deduction: row.advance_deduction,
+        advance_balance: row.advance_balance,
+        net_salary: row.net_salary,
+        paid_amount: row.paid_amount,
+        cash_paid: row.cash_paid,
+        bank_paid: row.bank_paid,
+        carried_forward: row.carried_out,
+        remaining_salary: row.remaining_amount,
+        status: row.status
       },
-      khata: {
-        is_registered: isKhataReg,
-        this_month_khata: thisMonthKhata,
-        prev_month_remaining_khata: prevMonthKhata,
-        total_khata_balance: totalKhata,
-        deduction_amount: khataDeduction
+      lines,
+      overtime_breakdown: {
+        overtime_days: row.only_overtime_days,
+        total_overtime_hours: row.net_overtime_hours,
+        hourly_rate: row.per_hour_rate,
+        total_overtime_pay: row.overtime_pay
       },
-      net_salary: netSalary,
-      paid_amount: totalPaid,
-      cash_paid: cashPaid,
-      bank_paid: bankPaid,
-      remaining_salary: remainingSalary,
-      status,
-      payment_history: paymentLogs
+      carry_forwards: row.carry_forwards || [],
+      payments,
+      history
     });
   } catch (err) {
     console.error('Error in employee-portal/payroll:', err);
@@ -325,156 +336,55 @@ router.get('/payroll', async (req, res) => {
 });
 
 // --------------------------------------------------------------------------
-// 4. GET /api/employee-portal/khata - My Live Khata Ledger
+// GET /api/employee-portal/khata?month= - My Khata (the Khata ledger of the linked account)
 // --------------------------------------------------------------------------
 router.get('/khata', async (req, res) => {
   try {
     const emp = await getAuthEmployee(req.user);
-    if (!emp) {
-      return res.status(404).json({ error: 'No employee record linked to this user account.' });
+    if (!emp) return res.status(404).json(NOT_LINKED);
+    const month = req.query.month === 'All' ? 'All' : monthOf(req.query.month, getKsaCurrentMonthStr());
+
+    // Only the account the Admin linked to this employee; nothing is matched by name or created
+    const customer = await khataAccountOf(emp.id);
+    if (!customer) {
+      return res.json({ is_registered: false, month, transactions: [], current_outstanding_balance: 0, this_month_khata: 0,
+        prev_month_remaining_khata: 0, opening_balance: 0, closing_balance: 0, total_purchases: 0, total_payments: 0 });
     }
 
-    const month = (req.query.month && req.query.month.trim()) ? req.query.month.trim() : 'All';
+    const ledger = await creditRouter.khataLedger(customer.id, { month });
+    const fresh = (await pool.query('SELECT balance FROM credit_customers WHERE id = $1', [customer.id])).rows[0];
+    // This month / earlier months exactly as Payroll counts them for the salary
+    const row = month !== 'All' ? await payrollRowOf(emp.id, month) : null;
 
-    // 1. Find credit customer by employee_id
-    let custRes = await pool.query('SELECT * FROM credit_customers WHERE employee_id = $1', [emp.id]);
-
-    // 2. Fallback: match by name, phone, or employee reference code
-    if (custRes.rows.length === 0) {
-      const matchRes = await pool.query(
-        `SELECT * FROM credit_customers 
-         WHERE employee_id IS NULL -- never take over a Khata that is already linked to another employee
-           AND ((category = 'Employee' AND (LOWER(TRIM(name)) = LOWER(TRIM($1)) OR (phone IS NOT NULL AND phone != '' AND phone = $2)))
-            OR LOWER(TRIM(name)) = LOWER(TRIM($1))
-            OR reference = $3)
-         ORDER BY (category = 'Employee') DESC, id ASC
-         LIMIT 1`,
-        [emp.name, emp.phone || '', emp.employee_id || `EMP-${emp.id}`]
-      );
-
-      if (matchRes.rows.length > 0) {
-        const matched = matchRes.rows[0];
-        await pool.query("UPDATE credit_customers SET employee_id = $1, category = 'Employee' WHERE id = $2", [emp.id, matched.id]);
-        custRes = await pool.query('SELECT * FROM credit_customers WHERE id = $1', [matched.id]);
-      } else {
-        // 3. Auto-create staff credit customer record so employee is ALWAYS registered
-        const createRes = await pool.query(
-          `INSERT INTO credit_customers (
-             name, phone, category, is_extra_pay, employee_id, status, balance, available_branches, reference
-           ) VALUES (
-             $1, $2, 'Employee', FALSE, $3, 'Active', 0, $4, $5
-           ) RETURNING *`,
-          [
-            emp.name,
-            emp.phone || null,
-            emp.id,
-            ['Branch 1', 'Branch 2', 'Branch 3'],
-            emp.employee_id || `EMP-${emp.id}`
-          ]
-        );
-        custRes = createRes;
-      }
-    }
-
-    const customer = custRes.rows[0];
-
-    // Compute monthly breakdown
-    const curMonthKey = getKsaCurrentMonthStr();
-    const breakdownRes = await pool.query(
-      `SELECT 
-         COALESCE(SUM(CASE 
-           WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) = $1 THEN
-             CASE 
-               WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-               WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') AND classification != 'Salary Deduction' THEN -amount
-               ELSE 0
-             END
-           ELSE 0
-         END), 0) AS this_month_khata,
-         COALESCE(SUM(CASE 
-           WHEN COALESCE(billing_month, TO_CHAR(created_at, 'YYYY-MM')) < $1 THEN
-             CASE 
-               WHEN type IN ('CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED') THEN amount
-               WHEN type IN ('PAYMENT', 'ORDER_CANCELLED') THEN -amount
-               ELSE 0
-             END
-           ELSE 0
-         END), 0) AS prev_month_remaining_khata
-       FROM credit_transactions
-       WHERE credit_customer_id = $2`,
-      [curMonthKey, customer.id]
-    );
-
-    const thisMonthKhata = parseFloat(breakdownRes.rows[0]?.this_month_khata || 0);
-    const prevMonthKhata = parseFloat(breakdownRes.rows[0]?.prev_month_remaining_khata || 0);
-
-    // Fetch transactions with order details and running balance
-    let txQuery = `
-      SELECT ct.*, o.slip_number, o.order_type,
-             (
-               SELECT jsonb_agg(
-                 jsonb_build_object('item_name', oi.item_name, 'qty', oi.qty, 'unit_price', oi.unit_price)
-               )
-               FROM order_items oi
-               WHERE oi.order_id = ct.order_id
-             ) AS order_items
-      FROM credit_transactions ct
-      LEFT JOIN orders o ON ct.order_id = o.id
-      WHERE ct.credit_customer_id = $1
-    `;
-    const params = [customer.id];
-
-    if (month && month !== 'All') {
-      params.push(month);
-      txQuery += ` AND COALESCE(ct.billing_month, TO_CHAR(ct.created_at, 'YYYY-MM')) = $${params.length}`;
-    }
-
-    txQuery += ' ORDER BY ct.created_at ASC, ct.id ASC';
-
-    const txRes = await pool.query(txQuery, params);
-
-    // Calculate running balance and totals
-    let runningBalance = 0;
-    let totalPurchases = 0;
-    let totalPayments = 0;
-
-    const formattedTxs = txRes.rows.map(t => {
-      const amt = parseFloat(t.amount || 0);
-      const isCharge = ['CHARGE', 'CREDIT_ORDER', 'PAYMENT_CANCELLED'].includes(t.type);
-      if (isCharge) {
-        runningBalance += amt;
-        totalPurchases += amt;
-      } else {
-        runningBalance -= amt;
-        totalPayments += amt;
-      }
-      return {
+    res.json({
+      is_registered: true,
+      month,
+      customer_id: customer.id,
+      name: customer.name,
+      current_outstanding_balance: round2(fresh?.balance),
+      opening_balance: round2(ledger.opening_balance),
+      closing_balance: round2(ledger.closing_balance),
+      this_month_khata: round2(row ? row.this_month_khata : ledger.period_debit - ledger.period_credit),
+      prev_month_remaining_khata: round2(row ? row.prev_month_remaining_khata : 0),
+      khata_deduction: row ? round2(row.khata_deduction) : null,
+      total_purchases: round2(ledger.period_debit),
+      total_payments: round2(ledger.period_credit),
+      transactions: ledger.transactions.map(t => ({
         id: t.id,
         order_id: t.order_id,
         slip_number: t.slip_number,
         type: t.type,
-        amount: amt,
-        running_balance: Math.round(runningBalance * 100) / 100,
-        billing_month: t.billing_month,
+        amount: round2(t.amount),
+        running_balance: round2(t.running_balance),
+        billing_month: t.effective_billing_month,
         classification: t.classification,
         payment_method: t.payment_method,
         comments: t.comments,
         branch: t.branch,
         created_at: t.created_at,
+        date: t.created_at ? new Date(t.created_at).toLocaleDateString('en-CA', { timeZone: TZ }) : null,
         order_items: t.order_items || []
-      };
-    });
-
-    res.json({
-      is_registered: true,
-      customer_id: customer.id,
-      name: customer.name,
-      current_outstanding_balance: parseFloat(customer.balance || 0),
-      this_month_khata: thisMonthKhata,
-      prev_month_remaining_khata: prevMonthKhata,
-      total_purchases: Math.round(totalPurchases * 100) / 100,
-      total_payments: Math.round(totalPayments * 100) / 100,
-      transactions: formattedTxs.reverse() // Return newest first for customer readability
+      }))
     });
   } catch (err) {
     console.error('Error in employee-portal/khata:', err);

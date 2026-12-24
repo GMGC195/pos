@@ -177,9 +177,9 @@ export default function AttendanceTracker() {
   const [isEditingRequestTime, setIsEditingRequestTime] = useState(false)
   const [editingRequestTimeValue, setEditingRequestTimeValue] = useState('')
 
-  const loadPersonalStats = () => {
+  const loadPersonalStats = (showSpinner = true) => {
     if (user?.role?.toLowerCase() !== 'employee') return;
-    setPersonalLoading(true);
+    if (showSpinner) setPersonalLoading(true);
     axios.get(`/api/attendance/personal-stats`, { params: { month: personalMonth } })
       .then(res => setPersonalStats(res.data))
       .catch(() => {
@@ -840,27 +840,9 @@ export default function AttendanceTracker() {
   // Filter employees by search query, department, shift, and status
   const filteredEmployees = employees.filter(emp => {
     if (user?.role?.toLowerCase() === 'employee') {
-      if (user?.employee_id && user.employee_id === emp.employee_id) {
-        return true;
-      }
-      
-      const emailName = (user?.email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
-      const usernameLower = (user?.username || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const codeNoSpaces = (emp.employee_code || emp.employee_id || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const nameNoSpaces = (emp.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      
-      const isMatch = 
-        (emailName && nameNoSpaces.includes(emailName)) ||
-        (usernameLower && nameNoSpaces.includes(usernameLower)) ||
-        (emailName && codeNoSpaces.includes(emailName)) ||
-        (usernameLower && codeNoSpaces.includes(usernameLower)) ||
-        (nameNoSpaces && usernameLower.includes(nameNoSpaces)) ||
-        (nameNoSpaces && emailName.includes(nameNoSpaces));
-
-      if (!isMatch) {
-        return false;
-      }
-      return true;
+      // The server sends an employee only its own row (resolved from the signed-in account).
+      // A longer list can only be an old cached copy of another user's view on this device.
+      return employees.length === 1 || (user?.employee_id && Number(user.employee_id) === Number(emp.employee_id));
     }
 
     const matchesSearch = (emp.name || '').toLowerCase().includes(searchQuery.toLowerCase()) || 

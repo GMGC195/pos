@@ -960,10 +960,21 @@ router.get('/:id/monthly-summary', async (req, res) => {
 
 // Get ledger (transactions) for a customer with optional month, date range & classification filtering
 router.get('/:id/ledger', async (req, res) => {
-  const { id } = req.params;
-  const { month, classification, from_date, to_date, with_meta } = req.query;
-
+  const { from_date, with_meta } = req.query;
   try {
+    const ledger = await khataLedger(req.params.id, req.query);
+    if (from_date || with_meta === 'true') res.json(ledger);
+    else res.json(ledger.transactions);
+  } catch (error) {
+    console.error('Error fetching ledger:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Ledger of one Khata account, newest first, with the running balance and the opening /
+// closing balance of the period. Also used by My Portal, so employees see the same ledger.
+async function khataLedger(id, { month, classification, from_date, to_date } = {}) {
+  {
     await syncKhataTransfers(id);
     let query = `
       SELECT 
@@ -1091,22 +1102,15 @@ router.get('/:id/ledger', async (req, res) => {
     // Reverse for descending display in table
     rowsWithRunningBalance.reverse();
 
-    if (from_date || with_meta === 'true') {
-      res.json({
-        transactions: rowsWithRunningBalance,
-        opening_balance: openingBalance,
-        period_debit: periodDebit,
-        period_credit: periodCredit,
-        closing_balance: closingBalance
-      });
-    } else {
-      res.json(rowsWithRunningBalance);
-    }
-  } catch (error) {
-    console.error('Error fetching ledger:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    return {
+      transactions: rowsWithRunningBalance,
+      opening_balance: openingBalance,
+      period_debit: periodDebit,
+      period_credit: periodCredit,
+      closing_balance: closingBalance
+    };
   }
-});
+}
 
 // Get detailed order history for a customer
 router.get('/:id/history', async (req, res) => {
@@ -1686,4 +1690,5 @@ router.get('/audit-logs', async (req, res) => {
   }
 });
 
+router.khataLedger = khataLedger;
 module.exports = router;
